@@ -1,0 +1,740 @@
+" ZLLM_CHAT 的本地视图：根据一次刷新所需的数据生成 HTML。
+" SAP GUI 控件、模型客户端和工具执行都由调用方管理。
+CLASS lcl_chat_view DEFINITION FINAL CREATE PRIVATE.
+  PUBLIC SECTION.
+    CLASS-METHODS build_page
+      IMPORTING it_messages   TYPE zllm_msgs
+                iv_session_no TYPE i
+                iv_status     TYPE string
+                iv_registered_tools TYPE string OPTIONAL
+      RETURNING VALUE(rv_html) TYPE string.
+
+  PRIVATE SECTION.
+    CLASS-METHODS styles RETURNING VALUE(rv_html) TYPE string.
+    CLASS-METHODS client_script RETURNING VALUE(rv_html) TYPE string.
+    CLASS-METHODS composer_script RETURNING VALUE(rv_html) TYPE string.
+    CLASS-METHODS reply_markdown_script RETURNING VALUE(rv_html) TYPE string.
+    CLASS-METHODS reply_inline_script RETURNING VALUE(rv_html) TYPE string.
+    CLASS-METHODS reply_table_script RETURNING VALUE(rv_html) TYPE string.
+    CLASS-METHODS page_header RETURNING VALUE(rv_html) TYPE string.
+
+    CLASS-METHODS navigation
+      IMPORTING iv_session_no TYPE i
+                iv_count      TYPE i
+      RETURNING VALUE(rv_html) TYPE string.
+
+    CLASS-METHODS history
+      IMPORTING it_messages TYPE zllm_msgs
+      RETURNING VALUE(rv_html) TYPE string.
+
+    CLASS-METHODS tool_round
+      IMPORTING is_message TYPE zllm_msg
+                iv_round   TYPE i
+      RETURNING VALUE(rv_html) TYPE string.
+
+    CLASS-METHODS input_area
+      IMPORTING iv_status_html TYPE string
+      RETURNING VALUE(rv_html) TYPE string.
+
+    CLASS-METHODS context_panel
+      IMPORTING iv_session_no  TYPE i
+                iv_count       TYPE i
+                iv_status_html TYPE string
+                iv_registered_tools TYPE string
+      RETURNING VALUE(rv_html) TYPE string.
+
+    CLASS-METHODS escape_text
+      IMPORTING iv_text       TYPE string
+                iv_line_break TYPE string DEFAULT '<br>'
+      RETURNING VALUE(rv_html) TYPE string.
+ENDCLASS.
+
+CLASS lcl_chat_view IMPLEMENTATION.
+
+  METHOD build_page.
+    DATA lv_count TYPE i.
+    DATA lv_status_html TYPE string.
+
+    lv_count = lines( it_messages ).
+    IF iv_status IS INITIAL.
+      lv_status_html = 'Ready'.
+    ELSE.
+      " 状态可能来自模型或 HTTP 错误消息。两个显示位置都按普通文字输出。
+      lv_status_html = escape_text( iv_text = iv_status ).
+    ENDIF.
+
+    rv_html =
+      '<!DOCTYPE html><html><head>'
+      && '<meta http-equiv="Content-Type" content="text/html; charset=utf-8">'
+      && '<title>SAP AI Assistant</title>'
+      && styles( )
+      && client_script( )
+      && '</head><body onload="initChat()" onresize="fitChat()" onkeydown="chatPanelKey(event)">'
+      && '<div class="layout" id="chatLayout">'
+      && navigation( iv_session_no = iv_session_no iv_count = lv_count )
+      && '<div class="middle" id="chatMain" role="main">'
+      && '<table class="mainTable" width="100%" cellspacing="0" cellpadding="0" border="0">'
+      && page_header( )
+      && '<tr><td class="chatCell" valign="top"><div class="chat" id="chatHistory"><div class="chatInner">'
+      && history( it_messages )
+      && '</div></div></td></tr>'
+      && input_area( lv_status_html )
+      && '</table></div>'
+      && context_panel( iv_session_no  = iv_session_no
+                        iv_count       = lv_count
+                        iv_status_html = lv_status_html
+                        iv_registered_tools = iv_registered_tools )
+      && '</div></body></html>'.
+  ENDMETHOD.
+
+  METHOD navigation.
+    rv_html =
+      '<div class="left" id="chatNav" role="navigation" aria-label="会话导航" tabindex="-1">'
+      && '<div class="leftInner">'
+      && '<div class="brand">SAP AI</div>'
+      && '<div class="brandSub">Developer Assistant</div>'
+      && '<a class="menuPrimary" href="SAPEVENT:NEW">+ 新建会话</a>'
+      && '<a class="menu" href="SAPEVENT:CLEAR">清空当前对话</a>'
+      && '<div class="section">Quick Actions</div>'
+      && '<button type="button" class="menu quickButton" onclick="chooseQuick(&quot;Q1&quot;)">读取 SAP 源码</button>'
+      && '<button type="button" class="menu quickButton" onclick="chooseQuick(&quot;Q2&quot;)">分析程序</button>'
+      && '<button type="button" class="menu quickButton" onclick="chooseQuick(&quot;Q3&quot;)">分析错误</button>'
+      && '<div class="section">Current</div>'
+      && '<div class="menu">Session: '
+      && iv_session_no
+      && '</div>'
+      && '<div class="menu">Messages: '
+      && iv_count
+      && '</div>'
+      && '<a class="menuDanger" href="SAPEVENT:EXIT">退出</a>'
+      && '</div></div>'.
+  ENDMETHOD.
+
+  METHOD page_header.
+    rv_html =
+      '<tr>'
+      && '<td class="header" id="chatHeader">'
+      && '<table width="100%" cellspacing="0" cellpadding="0" border="0">'
+      && '<tr>'
+      && '<td class="headerInfo" valign="middle">'
+      && '<div class="headerTitle">SAP AI Assistant</div>'
+      && '<div class="headerSub">ABAP Developer Assistant</div>'
+      && '</td>'
+      && '<td class="headerModel" valign="middle">'
+      && '<span class="modelName">DEEPSEEK_LOCAL&nbsp;&nbsp;|&nbsp;&nbsp;GPUStack</span>'
+      && '<span class="panelControls">'
+      && '<button type="button" id="navToggle" aria-controls="chatNav" aria-expanded="false"'
+      && ' onclick="toggleChatPanel(this)">导航</button> '
+      && '<button type="button" id="contextToggle" aria-controls="chatContext" aria-expanded="false"'
+      && ' onclick="toggleChatPanel(this)">上下文</button></span>'
+      && '</td>'
+      && '</tr>'
+      && '</table>'
+      && '</td>'
+      && '</tr>'.
+  ENDMETHOD.
+
+  METHOD history.
+    DATA lv_round TYPE i.
+    DATA lv_bubble TYPE string.
+    DATA lv_content TYPE string.
+    FIELD-SYMBOLS <message> LIKE LINE OF it_messages.
+
+    LOOP AT it_messages ASSIGNING <message>.
+      CASE <message>-role.
+        WHEN zif_llm_client=>role_user.
+          " 每次遇到新的用户问题，下一批工具请求重新从第 1 轮计数。
+          CLEAR lv_round.
+          lv_content = escape_text( iv_text = <message>-content ).
+          lv_bubble = '<div class="msg msgUser"><div class="role">YOU</div><div class="bubble bubbleUser">'.
+
+        WHEN zif_llm_client=>role_assistant.
+          IF <message>-tool_calls IS NOT INITIAL.
+            " 同一条助手消息中的多个工具共用同一轮次。
+            ADD 1 TO lv_round.
+            rv_html = rv_html && tool_round( is_message = <message> iv_round = lv_round ).
+            IF <message>-content IS INITIAL.
+              CONTINUE.
+            ENDIF.
+          ENDIF.
+          " 先让 PRE 保护模型原文的缩进，再按 Markdown 排版。SPAN 保留正文开头的换行。
+          " 换行用字符引用穿过 HTML Viewer 的固定宽度传输行，与源码行号无关。
+          lv_content = escape_text( iv_text = <message>-content iv_line_break = '&#10;' ).
+          lv_content = '<pre class="replyRaw"><span>' && lv_content && '</span></pre>'.
+          lv_bubble = '<div class="msg msgAi"><div class="role">DEEPSEEK</div><div class="bubble bubbleAi markdownReply">'.
+
+        WHEN OTHERS.
+          " 系统消息和原始工具回传留在框架历史中，聊天区只展示原有的可见角色。
+          CONTINUE.
+      ENDCASE.
+      rv_html = rv_html && lv_bubble && lv_content && '</div></div>'.
+    ENDLOOP.
+    " 新会话已有一条内部系统消息，按可见内容判断是否给出输入提示。
+    IF rv_html IS INITIAL.
+      rv_html = '<div class="empty"><div>请输入问题开始对话。</div>'
+        && '<div>也可以从导航选择快捷操作，填写程序名或错误描述。</div></div>'.
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD tool_round.
+    DATA lv_name TYPE string.
+    DATA lv_args TYPE string.
+    FIELD-SYMBOLS <call> LIKE LINE OF is_message-tool_calls.
+
+    rv_html = '<div class="msg msgAi"><div class="role">'
+      && |第 { iv_round } 轮工具请求|
+      && '</div><div class="bubble bubbleAi">'.
+
+    LOOP AT is_message-tool_calls ASSIGNING <call>.
+      lv_name = <call>-function-name.
+      lv_name = escape_text( iv_text = lv_name ).
+      " json_response 保留模型发出的原始参数，包括引号、换行以及 ABAP 字段符号。
+      lv_args = <call>-function-json_response.
+      IF lv_args IS INITIAL.
+        lv_args = '（参数为空）'.
+      ELSE.
+        lv_args = escape_text( iv_text = lv_args ).
+      ENDIF.
+      rv_html = rv_html
+        && '<div><strong>' && lv_name && '</strong></div>'
+        && '<div style="font-family:monospace;white-space:pre-wrap;word-break:break-all;margin:2px 0 6px;">'
+        && lv_args && '</div>'.
+    ENDLOOP.
+    rv_html = rv_html && '</div></div>'.
+  ENDMETHOD.
+
+  METHOD input_area.
+    rv_html =
+      '<tr>'
+      && '<td id="inputArea" class="inputArea" valign="top">'
+      && '<form id="chatForm" method="post" action="SAPEVENT:SEND" onsubmit="return prepareSubmit();">'
+      && '<input type="hidden" id="quick_mode" name="quick_mode" value="">'
+      && '<input type="hidden" id="program_b64" name="program_b64" value="">'
+      && '<div id="quickOptions" class="quickOptions" style="display:none">'
+      && '<div class="quickHeading"><strong id="quickTitle"></strong>'
+      && '<button type="button" class="quickCancel" onclick="chooseQuick(&quot;&quot;)">返回普通聊天</button></div>'
+      && '<label for="programName" id="programLabel">程序名</label> '
+      && '<input type="text" id="programName" class="programName" maxlength="40" placeholder="例如 ZLLM_CHAT">'
+      && '</div>'
+      && '<label for="prompt" id="promptLabel" class="promptLabel" style="display:none"></label>'
+      && '<textarea id="prompt" class="prompt" aria-label="聊天消息" placeholder="请输入问题……"></textarea>'
+      && '<input type="hidden" id="prompt_b64" name="prompt_b64" value="">'
+      && '<div class="buttonRow">'
+      && '<button class="sendButton" type="submit">发送</button>'
+      && '<a class="smallButton" href="SAPEVENT:NEW">新会话</a>'
+      && '<span id="quickError" class="quickError" role="alert"></span>'
+      && '<span class="status">'
+      && iv_status_html
+      && '</span>'
+      && '</div>'
+      && '</form>'
+      && '</td>'
+      && '</tr>'.
+  ENDMETHOD.
+
+  METHOD context_panel.
+    DATA: names TYPE string_table, name TYPE string, tool_html TYPE string.
+    " 显示本次会话实际注册的工具，初始化失败时不会出现已就绪标记。
+    SPLIT iv_registered_tools AT ',' INTO TABLE names.
+    LOOP AT names INTO name.
+      CONDENSE name.
+      CHECK name IS NOT INITIAL.
+      tool_html = tool_html && '<span class="ok">' && escape_text( iv_text = name ) && ' ✓</span><br>'.
+    ENDLOOP.
+    rv_html =
+      '<div class="right" id="chatContext" role="complementary" aria-label="上下文" tabindex="-1">'
+      && '<div class="rightInner">'
+      && '<div class="contextTitle">Context</div>'
+      && '<div class="card">'
+      && '<div class="cardTitle">Session</div>'
+      && '<div class="cardValue">Session '
+      && iv_session_no
+      && '</div>'
+      && '</div>'
+      && '<div class="card">'
+      && '<div class="cardTitle">Model</div>'
+      && '<div class="cardValue">'
+      && 'DEEPSEEK_LOCAL<br>deepseek-v4-flash-0731'
+      && '</div>'
+      && '</div>'
+      && '<div class="card">'
+      && '<div class="cardTitle">Provider</div>'
+      && '<div class="cardValue">'
+      && 'ZLLM_DEEPSEEK<br><span class="ok">llm_client 702</span>'
+      && '</div>'
+      && '</div>'
+      && '<div class="card">'
+      && '<div class="cardTitle">SAP System</div>'
+      && '<div class="cardValue">ECC 6.0<br>BASIS 7.40 SP03</div>'
+      && '</div>'
+      && '<div class="card">'
+      && '<div class="cardTitle">Conversation</div>'
+      && '<div class="cardValue">Messages: '
+      && iv_count
+      && '</div>'
+      && '</div>'
+      && '<div class="card">'
+      && '<div class="cardTitle">Status</div>'
+      && '<div class="cardValue ok">'
+      && iv_status_html
+      && '</div>'
+      && '</div>'
+      && '<div class="card">'
+      && '<div class="cardTitle">Connection</div>'
+      && '<div class="cardValue">'
+      && 'SAP<br>↓<br>llm_client<br>↓<br>GPUStack / DeepSeek'
+      && '</div>'
+      && '</div>'
+      && '<div class="card">'
+      && '<div class="cardTitle">Planned</div>'
+      && '<div class="cardValue">'
+      && tool_html
+      && '<span class="ok">Tool Calling ✓</span><br>'
+      && 'Session Persistence — Later'
+      && '</div>'
+      && '</div>'
+      && '</div></div>'.
+  ENDMETHOD.
+
+  METHOD escape_text.
+    DATA lv_cr TYPE c LENGTH 1.
+    lv_cr = cl_abap_char_utilities=>cr_lf.
+    rv_html = iv_text.
+    REPLACE ALL OCCURRENCES OF '&'
+      IN rv_html WITH '&amp;'.
+    REPLACE ALL OCCURRENCES OF '<'
+      IN rv_html WITH '&lt;'.
+    REPLACE ALL OCCURRENCES OF '>'
+      IN rv_html WITH '&gt;'.
+    REPLACE ALL OCCURRENCES OF '"'
+      IN rv_html WITH '&quot;'.
+    REPLACE ALL OCCURRENCES OF ''''
+      IN rv_html WITH '&#39;'.
+    " 先替换 CRLF，再处理单独的 CR 和 LF，每个物理换行只输出一次。
+    REPLACE ALL OCCURRENCES OF cl_abap_char_utilities=>cr_lf
+      IN rv_html WITH iv_line_break.
+    REPLACE ALL OCCURRENCES OF lv_cr
+      IN rv_html WITH iv_line_break.
+    REPLACE ALL OCCURRENCES OF cl_abap_char_utilities=>newline
+      IN rv_html WITH iv_line_break.
+  ENDMETHOD.
+
+  METHOD styles.
+    rv_html =
+      '<style type="text/css">'
+      && 'html,body{width:100%;height:100%;margin:0;padding:0;'
+      && 'overflow:hidden;background:#eef1f5;color:#202733;'
+      && 'font-family:Arial,"Microsoft YaHei",sans-serif;font-size:13px;}'
+      && 'table{border-collapse:collapse;}'
+      && '.layout{position:relative;width:100%;height:100%;overflow:hidden;}'
+      && '.left,.middle,.right{position:absolute;top:0;height:100%;overflow:auto;}'
+      && '.left{left:0;width:16%;background:#172235;color:#fff;}'
+      && '.middle{left:16%;width:64%;background:#f5f7fa;}'
+      && '.right{right:0;width:20%;background:#f3f5f8;}'
+      && '.compact .middle{left:0;width:100%;}'
+      && '.compact .left,.compact .right{display:none;width:78%;max-width:22em;z-index:2;height:auto;bottom:0;}'
+      && '.navOpen .left,.contextOpen .right{display:block;}'
+      && '.leftInner{padding:18px 14px;}'
+      && '.brand{font-size:19px;font-weight:bold;margin-bottom:3px;}'
+      && '.brandSub{font-size:11px;color:#a6b2c5;margin-bottom:18px;}'
+      && '.section{font-size:10px;color:#93a1b7;margin:18px 3px 7px 3px;}'
+      && '.menu{display:block;color:#dbe4f1;text-decoration:none;'
+      && 'padding:9px 10px;margin:3px 0;}'
+      && '.menuPrimary{display:block;color:#fff;text-decoration:none;'
+      && 'padding:10px;margin:3px 0;background:#2a5bd7;font-weight:bold;}'
+      && '.menuDanger{display:block;color:#dce5f2;text-decoration:none;'
+      && 'padding:9px 10px;margin:3px 0;background:#263348;}'
+      && '.menu:hover{background:#26364d;color:#fff;}'
+      && '.mainTable{width:100%;table-layout:fixed;}'
+      && '.header{background:#fff;border-bottom:1px solid #dce2e9;vertical-align:middle;}'
+      && '.headerInfo{padding:1em 0 1em 1.5em;}'
+      && '.headerTitle{font-size:18px;font-weight:bold;color:#202733;}'
+      && '.headerSub{font-size:11px;color:#778397;margin-top:3px;}'
+      && '.headerModel{text-align:right;font-size:11px;color:#778397;padding-right:1.5em;}'
+      && '.panelControls,.compact .modelName{display:none;}'
+      && '.compact .panelControls{display:inline;white-space:nowrap;}'
+      && '.panelControls button{font:inherit;font-size:12px;background:#e9edf3;color:#263241;'
+      && 'border:1px solid #c6cfdb;padding:5px 7px;cursor:pointer;}'
+      && '.slim .headerSub{display:none;}'
+      && '.slim .headerTitle{font-size:15px;}'
+      && '.slim .headerInfo,.shortView .headerInfo{padding:.5em 0 .5em .7em;}'
+      && '.slim .headerModel,.shortView .headerModel{padding-right:.7em;}'
+      && '.chatCell{vertical-align:top;padding:0;}'
+      " 外层只负责滚动和高度，内边距单独放在内层，避免重复计算。
+      && '.chat{overflow:auto;background:#f5f7fa;}'
+      && '.chatInner{padding:18px 22px;}'
+      && '.empty{text-align:center;color:#8793a5;padding:2.5em 0;}'
+      && '.emptyTitle{font-size:22px;color:#59667b;font-weight:bold;margin-bottom:8px;}'
+      && '.msg{margin-bottom:16px;clear:both;}'
+      && '.msgUser{text-align:right;}'
+      && '.msgAi{text-align:left;}'
+      && '.role{font-size:11px;font-weight:bold;color:#6f7c90;margin-bottom:5px;}'
+      && '.bubble{display:inline-block;max-width:82%;'
+      && 'padding:11px 14px;border-radius:9px;'
+      && 'font-size:13px;line-height:1.55;'
+      && 'word-wrap:break-word;text-align:left;}'
+      && '.bubbleUser{background:#dbeafe;border:1px solid #c7dcfb;}'
+      && '.bubbleAi{background:#fff;border:1px solid #dce2e9;}'
+      && '.markdownReply{overflow:hidden;}'
+      && '.markdownReply .replyRaw{margin:0;white-space:pre-wrap;overflow:auto;}'
+      && '.markdownReply h1,.markdownReply h2,.markdownReply h3,.markdownReply h4,.markdownReply h5,.markdownReply h6'
+      && '{margin:.65em 0 .25em;color:#24354b;line-height:1.35;}'
+      && '.markdownReply h1{font-size:1.5em;}.markdownReply h2{font-size:1.3em;}'
+      && '.markdownReply h3{font-size:1.15em;}.markdownReply h4,.markdownReply h5,.markdownReply h6{font-size:1em;}'
+      && '.markdownReply ul,.markdownReply ol{margin:.3em 0;padding-left:2em;}'
+      && '.markdownReply code{font-family:Consolas,"Courier New",monospace;background:#edf1f5;padding:1px 3px;}'
+      && '.replyCode{margin:6px 0;background:#f5f7fa;border:1px solid #d8dee8;}'
+      && '.replyCodeLang{padding:3px 8px;color:#556477;border-bottom:1px solid #d8dee8;font-size:11px;}'
+      && '.replyCode pre{margin:0;padding:8px 10px;overflow:auto;white-space:pre;word-wrap:normal;word-break:normal;}'
+      && '.replyCode pre code{padding:0;background:transparent;white-space:pre;}'
+      && '.replyTableWrap{max-width:100%;overflow-x:auto;margin:6px 0;}'
+      && '.replyTable{border-collapse:collapse;font-size:inherit;line-height:1.45;}'
+      && '.replyTable th,.replyTable td{border:1px solid #cbd5e1;padding:5px 9px;vertical-align:top;text-align:left;}'
+      && '.replyTable th{background:#edf2f7;font-weight:bold;}'
+      && '.inputArea{background:#fff;'
+      && 'border-top:1px solid #dce2e9;vertical-align:top;padding:13px 16px;}'
+      && '#chatForm{margin:0;}'
+      && '.prompt{width:100%;height:5.5em;'
+      && 'border:1px solid #c6cfdb;padding:9px;'
+      && 'box-sizing:border-box;font-family:Arial,"Microsoft YaHei",sans-serif;'
+      && 'font-size:13px;color:#202733;}'
+      && '.buttonRow{padding-top:8px;}'
+      && '.shortView .prompt{height:3em;}'
+      && '.shortView .inputArea{padding:5px 10px;}'
+      && '.shortView .buttonRow{padding-top:3px;}'
+      && '.shortView .empty,.slim .chatInner{padding:.8em;}'
+      && '.sendButton{background:#2563eb;color:#fff;border:0;'
+      && 'padding:8px 18px;font-weight:bold;}'
+      && '.smallButton{display:inline-block;background:#e9edf3;'
+      && 'color:#344154;padding:8px 14px;margin-left:6px;'
+      && 'text-decoration:none;}'
+      && '.status{margin-left:12px;color:#6d788a;font-size:11px;}'
+      && '.quickButton{width:100%;text-align:left;border:0;background:transparent;font:inherit;cursor:pointer;}'
+      && '.quickOptions{margin-bottom:6px;}.quickHeading{margin-bottom:5px;color:#203b63;}'
+      && '.quickCancel{margin-left:12px;border:0;background:transparent;color:#2457b8;cursor:pointer;}'
+      && '.programName{width:56%;max-width:32em;box-sizing:border-box;padding:4px 6px;border:1px solid #9eafc4;}'
+      && '.promptLabel{font-size:12px;color:#394c63;margin:3px 0;}.quickError{margin-left:10px;color:#a32b32;}'
+      && '.rightInner{padding:17px 14px;}'
+      && '.contextTitle{font-size:17px;font-weight:bold;'
+      && 'color:#263241;margin-bottom:13px;}'
+      && '.card{background:#fff;border:1px solid #dce2e9;'
+      && 'padding:10px 11px;margin-bottom:9px;}'
+      && '.cardTitle{font-size:10px;color:#7a8798;'
+      && 'margin-bottom:5px;text-transform:uppercase;}'
+      && '.cardValue{font-size:12px;color:#263241;line-height:1.5;'
+      && 'word-wrap:break-word;}'
+      && '.ok{color:#238636;font-weight:bold;}'
+      && '.muted{color:#7b8797;}'
+      && '</style>'.
+  ENDMETHOD.
+
+  METHOD reply_inline_script.
+    rv_html =
+      " 只通过文本节点写入内容，字段符号、引号和形似 HTML 的源码均按原文显示。
+      '  function putText(parent,text){'
+      && '    if(text){parent.appendChild(document.createTextNode(text));}'
+      && '  }'
+      && '  function inline(parent,text){'
+      && '    var tokens=/\\([\\*\x60])|\x60+|\*\*/g, from=0, host=parent, strong=null, m;'
+      && '    while((m=tokens.exec(text))!==null){'
+      && '      putText(host,text.slice(from,m.index));'
+      && '      from=tokens.lastIndex;'
+      && '      if(m[1]){putText(host,m[1]);continue;}'
+      && '      if(m[0]!=="**"){'
+      " 反引号长度必须配对；行内代码里的星号没有格式含义。
+      && '        var ends=/\x60+/g, end;'
+      && '        ends.lastIndex=from;'
+      && '        while((end=ends.exec(text))!==null&&end[0]!==m[0]){}'
+      && '        if(!end){putText(host,m[0]);continue;}'
+      && '        var code=document.createElement("code");'
+      && '        putText(code,text.slice(from,end.index));'
+      && '        host.appendChild(code);'
+      && '        from=tokens.lastIndex=ends.lastIndex;'
+      && '      }else if(strong&&m.index>0&&!/\s/.test(text.charAt(m.index-1))){'
+      && '        parent.appendChild(strong);strong=null;host=parent;'
+      && '      }else if(!strong&&from<text.length&&!/\s/.test(text.charAt(from))){'
+      && '        strong=document.createElement("strong");host=strong;'
+      && '      }else{'
+      && '        putText(host,m[0]);'
+      && '      }'
+      && '    }'
+      && '    putText(host,text.slice(from));'
+      " 单独出现的粗体标记和其后的内容按原文保留。
+      && '    if(strong){'
+      && '      putText(parent,"**");'
+      && '      while(strong.firstChild){parent.appendChild(strong.firstChild);}'
+      && '    }'
+      && '  }'.
+  ENDMETHOD.
+
+  METHOD reply_table_script.
+    rv_html =
+      '  function cells(line){'
+      && '    if(line.indexOf("|")<0||/^( {4}|\t)/.test(line)){return null;}'
+      && '    var s=trim(line), out=[], value="", pipe=false, lastPipe=false;'
+      && '    for(var i=0;i<s.length;i++){'
+      && '      var ch=s.charAt(i), next=s.charAt(i+1);'
+      && '      if(ch==="\\"&&(next==="|"||next==="\\")){value+=next;i++;lastPipe=false;}'
+      && '      else if(ch==="|"){out.push(trim(value));value="";pipe=true;lastPipe=true;}'
+      && '      else{value+=ch;lastPipe=false;}'
+      && '    }'
+      && '    if(!pipe){return null;}'
+      && '    if(!lastPipe){out.push(trim(value));}'
+      && '    if(s.charAt(0)==="|"){out.shift();}'
+      && '    return out.length?out:null;'
+      && '  }'
+      && '  function alignments(line,count){'
+      && '    var parts=cells(line), align=[];'
+      && '    if(!parts||parts.length!==count){return null;}'
+      && '    for(var i=0;i<count;i++){'
+      && '      var marker=parts[i];'
+      && '      if(!/^:?-+:?$/.test(marker)){return null;}'
+      && '      var right=marker.charAt(marker.length-1)===":";'
+      && '      align.push(right?(marker.charAt(0)===":"?"center":"right"):"left");'
+      && '    }'
+      && '    return align;'
+      && '  }'
+      && '  function addRow(section,values,align,tag){'
+      && '    var tr=document.createElement("tr");'
+      && '    for(var i=0;i<align.length;i++){'
+      && '      var cell=document.createElement(tag);'
+      && '      if(tag==="th"){cell.setAttribute("scope","col");}'
+      && '      cell.style.textAlign=align[i];'
+      && '      inline(cell,values[i]||"");'
+      && '      tr.appendChild(cell);'
+      && '    }'
+      && '    section.appendChild(tr);'
+      && '  }'
+      && '  function addTable(parent,lines,i,head,align){'
+      && '    var wrap=document.createElement("div"), table=document.createElement("table");'
+      && '    var thead=document.createElement("thead"), tbody=document.createElement("tbody");'
+      && '    wrap.className="replyTableWrap";table.className="replyTable";'
+      && '    addRow(thead,head,align,"th");i+=2;'
+      && '    while(i<lines.length&&!fenceStart(lines[i])&&!heading(lines[i])&&!itemStart(lines[i])){'
+      && '      var row=cells(lines[i]);'
+      && '      if(!row||row.length>align.length){break;}'
+      && '      addRow(tbody,row,align,"td");i++;'
+      && '    }'
+      && '    table.appendChild(thead);table.appendChild(tbody);wrap.appendChild(table);parent.appendChild(wrap);'
+      && '    return i;'
+      && '  }'.
+  ENDMETHOD.
+
+  METHOD reply_markdown_script.
+    rv_html =
+      'function renderReplyMarkdown(history){'
+      && '  function trim(s){return s.replace(/^\s+|\s+$/g,"");}'
+      && reply_inline_script( )
+      && reply_table_script( )
+      && '  function fenceStart(s){return /^ {0,3}(\x60{3,}|~{3,})(.*)$/.exec(s);}'
+      && '  function heading(s){return /^ {0,3}(#{1,6})(?:[ \t]+(.*)|$)/.exec(s);}'
+      && '  function itemStart(s){return /^( *)([-+*]|\d{1,9}[.)])[ \t]+(.*)$/.exec(s);}'
+      " 先消费整段围栏，再处理其余块。源码的缩进、空行、竖线与星号都按原样输出。
+      && '  function addFence(parent,lines,i,open){'
+      && '    var marker=open[1], begin=++i;'
+      && '    while(i<lines.length){'
+      && '      var close=fenceStart(lines[i]);'
+      && '      if(close&&close[1].charAt(0)===marker.charAt(0)&&close[1].length>=marker.length&&!trim(close[2])){break;}'
+      && '      i++;'
+      && '    }'
+      && '    var block=document.createElement("div"), pre=document.createElement("pre"), code=document.createElement("code");'
+      && '    block.className="replyCode";'
+      && '    var language=/^([a-z0-9_#+.-]{1,32})(?:\s|$)/i.exec(trim(open[2]));'
+      && '    if(language){'
+      && '      var label=document.createElement("div");label.className="replyCodeLang";'
+      && '      putText(label,language[1]);block.appendChild(label);'
+      && '    }'
+      " 旧版 MSHTML 会把文本节点中的 LF 显示在同一行。每个真实行界显式放一个 BR。
+      && '    for(var n=begin;n<i;n++){'
+      && '      putText(code,lines[n]);'
+      && '      if(n+1<i||i<lines.length){code.appendChild(document.createElement("br"));}'
+      && '    }'
+      && '    pre.appendChild(code);block.appendChild(pre);parent.appendChild(block);'
+      && '    return i<lines.length?i+1:i;'
+      && '  }'
+      " 用缩进确定同级和子级列表，并保留有序列表的起始编号。
+      && '  function addList(parent,lines,i){'
+      && '    var levels=[];'
+      && '    while(i<lines.length){'
+      && '      var m=itemStart(lines[i]);'
+      && '      if(!m){break;}'
+      && '      var indent=m[1].length, tag=/^\d/.test(m[2])?"ol":"ul";'
+      && '      while(levels.length&&levels[levels.length-1].indent>indent){levels.pop();}'
+      && '      var top=levels[levels.length-1];'
+      && '      if(top&&top.indent===indent&&top.tag!==tag){levels.pop();top=levels[levels.length-1];}'
+      && '      if(!top||top.indent<indent){'
+      && '        var list=document.createElement(tag);'
+      && '        if(tag==="ol"){list.start=parseInt(m[2],10);}'
+      && '        (top?top.list.lastChild:parent).appendChild(list);'
+      && '        top={indent:indent,tag:tag,list:list};levels.push(top);'
+      && '      }'
+      && '      var li=document.createElement("li");inline(li,m[3]);top.list.appendChild(li);i++;'
+      && '    }'
+      && '    return i;'
+      && '  }'
+      && '  function renderBubble(bubble){'
+      && '    var text=[], child;'
+      " 新页面从预格式化原文读取；旧气泡的文本和 BR 也可继续读取。
+      && '    var source=bubble, raw=bubble.firstChild;'
+      && '    if(raw&&raw.nodeName==="PRE"&&raw.className==="replyRaw"&&raw.firstChild){source=raw.firstChild;}'
+      && '    for(child=source.firstChild;child;child=child.nextSibling){'
+      && '      if(child.nodeType===3){text.push(child.nodeValue);}'
+      && '      else if(child.nodeName==="BR"){text.push("\n");}'
+      && '      else{return;}'
+      && '    }'
+      " 输入来自已转义的助手正文。已排版过的气泡在上面的节点检查处直接返回。
+      " 旧版 JScript 用正则 split 时会丢失空行。统一换行符后按字符串拆分。
+      && '    var lines=text.join("").split(/\r\n|\r|\n/), i=0, plain=null;'
+      && '    var lines=text.join("").replace(/\r\n?/g,"\n").split("\n"), i=0, plain=null;'
+      && '    var result=document.createDocumentFragment();'
+      && '    while(i<lines.length){'
+      && '      var line=lines[i], fence=fenceStart(line);'
+      && '      if(fence){plain=null;i=addFence(result,lines,i,fence);continue;}'
+      && '      var head=cells(line), align=head&&i+1<lines.length&&alignments(lines[i+1],head.length);'
+      && '      if(align){plain=null;i=addTable(result,lines,i,head,align);continue;}'
+      && '      var title=heading(line);'
+      && '      if(title){'
+      && '        var h=document.createElement("h"+title[1].length);'
+      && '        inline(h,(title[2]||"").replace(/[ \t]+#+[ \t]*$/,""));'
+      && '        result.appendChild(h);plain=null;i++;continue;'
+      && '      }'
+      && '      var item=itemStart(line);'
+      && '      if(item&&item[1].length<=3){plain=null;i=addList(result,lines,i);continue;}'
+      && '      if(!plain){plain=document.createElement("div");result.appendChild(plain);}'
+      && '      else{plain.appendChild(document.createElement("br"));}'
+      && '      inline(plain,line);i++;'
+      && '    }'
+      && '    while(bubble.firstChild){bubble.removeChild(bubble.firstChild);}'
+      && '    bubble.appendChild(result);'
+      && '  }'
+      && '  var divs=history.getElementsByTagName("div");'
+      && '  for(var i=0;i<divs.length;i++){'
+      && '    if((" "+divs[i].className+" ").indexOf(" markdownReply ")>=0){renderBubble(divs[i]);}'
+      && '  }'
+      && '}'.
+  ENDMETHOD.
+
+  METHOD composer_script.
+    " 切换模式只影响当前文档。保留草稿和程序名，最终由原生表单发出一次 POST。
+    rv_html =
+      'function field(id){return document.getElementById(id);}'
+      && 'function labelText(el,s){while(el.firstChild){el.removeChild(el.firstChild);}el.appendChild(document.createTextNode(s));}'
+      && 'function chooseQuick(mode){'
+      && '  var titles={Q1:"读取 SAP 源码",Q2:"分析程序",Q3:"分析错误"};'
+      && '  if(mode!==""&&!titles[mode]){return;}'
+      && '  var p=field("prompt"),label=field("promptLabel"),errorMode=mode==="Q3";'
+      && '  var desc=errorMode?"错误描述（必填）":"补充说明（可选）";'
+      && '  field("quick_mode").value=mode;field("quickOptions").style.display=mode?"block":"none";'
+      && '  labelText(field("quickTitle"),titles[mode]||"");labelText(field("quickError"),"");'
+      && '  labelText(field("programLabel"),errorMode?"程序名（可选）":"程序名（必填）");'
+      && '  field("programName").setAttribute("aria-required",mode&&!errorMode?"true":"false");'
+      && '  label.style.display=mode?"block":"none";labelText(label,mode?desc:"");'
+      && '  p.setAttribute("aria-label",mode?desc:"聊天消息");'
+      && '  p.setAttribute("placeholder",errorMode?"请粘贴错误原文，可包含多行":(mode?"可填写行号、方法或关注点":"请输入问题……"));'
+      && '  if(typeof closeChatPanels==="function"){closeChatPanels();}fitChat();'
+      && '  (mode&&!errorMode?field("programName"):p).focus();'
+      && '}'
+      && 'function inputError(el,text){labelText(field("quickError"),text);fitChat();el.focus();return false;}'
+      && 'function prepareSubmit(){'
+      && '  var p=field("prompt"),hidden=field("prompt_b64");if(!p||!hidden){return false;}'
+      && '  var mode=field("quick_mode").value,pr=field("programName"),name=pr.value.replace(/^\s+|\s+$/g,"").toUpperCase();'
+      && '  field("program_b64").value="";hidden.value="";labelText(field("quickError"),"");'
+      && '  if((mode==="Q1"||mode==="Q2")&&!name){return inputError(pr,"请输入程序名。");}'
+      && '  if(mode&&name&&(name.length>40||/\s/.test(name))){return inputError(pr,"程序名最多 40 个字符，不能含空白。");}'
+      && '  if((!mode||mode==="Q3")&&!/\S/.test(p.value)){return inputError(p,mode?"请输入错误描述。":"请输入消息。");}'
+      && '  if(mode){field("program_b64").value=utf8ToBase64Url(name);}'
+      && '  hidden.value=utf8ToBase64Url(p.value);return true;'
+      && '}'.
+  ENDMETHOD.
+
+  METHOD client_script.
+    " 两个独立的 script 标签：先加载表单和布局，再加载助手正文排版。
+    " 这样即使第二个脚本解析失败，中文 POST 和窗口大小调整仍可使用。
+    rv_html =
+      '<script type="text/javascript">'
+      && 'function utf8ToBase64Url(s){'
+      && 'var x=unescape(encodeURIComponent(s));'
+      && 'var t="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=";'
+      && 'var out="",i=0,c1,c2,c3,e1,e2,e3,e4;'
+      && 'while(i<x.length){'
+      && 'c1=x.charCodeAt(i++);'
+      && 'c2=x.charCodeAt(i++);'
+      && 'c3=x.charCodeAt(i++);'
+      && 'e1=c1>>2;'
+      && 'e2=((c1&3)<<4)|(c2>>4);'
+      && 'e3=((c2&15)<<2)|(c3>>6);'
+      && 'e4=c3&63;'
+      && 'if(isNaN(c2)){e3=64;e4=64;}'
+      && 'else if(isNaN(c3)){e4=64;}'
+      && 'out+=t.charAt(e1)+t.charAt(e2)+t.charAt(e3)+t.charAt(e4);'
+      && '}'
+      && 'return out.replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/g,"");'
+      && '}'
+      && 'var chatPanel="",chatPanelButton=null,chatFitting=false;'
+      && 'function closeChatPanels(restoreFocus){'
+      && '  if(!chatPanel){return;}'
+      && '  var button=chatPanelButton;chatPanel="";chatPanelButton=null;fitChat();'
+      && '  if(restoreFocus===true&&button){button.focus();}'
+      && '}'
+      && 'function toggleChatPanel(button){'
+      && '  var id=button.getAttribute("aria-controls");'
+      && '  if(chatPanel===id){closeChatPanels(true);return;}'
+      && '  chatPanel=id;chatPanelButton=button;fitChat();'
+      && '  if(chatPanel){document.getElementById(chatPanel).focus();}'
+      && '}'
+      && 'function chatPanelKey(e){'
+      && '  e=e||window.event;'
+      && '  if(chatPanel&&e&&e.keyCode===27){'
+      && '    closeChatPanels(true);if(e.preventDefault){e.preventDefault();}e.returnValue=false;'
+      && '  }'
+      && '}'
+      " 按控件实际视口测量。主区在极矮窗口允许滚动，以便仍能到达发送按钮。
+      && 'function fitChat(){'
+      && '  var h=document.getElementById("chatHistory"), input=document.getElementById("inputArea");'
+      && '  var layout=document.getElementById("chatLayout"), main=document.getElementById("chatMain");'
+      && '  var root=document.compatMode==="CSS1Compat"?document.documentElement:document.body;'
+      && '  if(chatFitting||!h||!input||!layout||!main||!root||!root.clientHeight||!root.clientWidth){return;}'
+      && '  chatFitting=true;try{'
+      && '    var w=root.clientWidth,ht=root.clientHeight,compact=w<900;'
+      && '    var atEnd=h.scrollHeight-h.scrollTop-h.clientHeight<=2;'
+      && '    if(!compact){chatPanel="";chatPanelButton=null;}'
+      && '    var cls="layout"+(compact?" compact":"")+(w<540?" slim":"")+(ht<480?" shortView":"");'
+      && '    if(chatPanel){cls+=chatPanel==="chatNav"?" navOpen":" contextOpen";}'
+      && '    if(layout.className!==cls){layout.className=cls;}'
+      " MSHTML 7 不支持 textarea 的 border-box，按表单内宽扣除输入框两侧的边框及内边距。
+      && '    if(document.documentMode&&document.documentMode<8){'
+      && '      var p=document.getElementById("prompt"),bounds=document.getElementById("chatForm").getBoundingClientRect();'
+      && '      var s=p.currentStyle,extra=parseInt(s.paddingLeft,10)+parseInt(s.paddingRight,10)'
+      && '        +parseInt(s.borderLeftWidth,10)+parseInt(s.borderRightWidth,10);'
+      && '      var pw=Math.max(1,Math.floor(bounds.right-bounds.left-extra))+"px";if(p.style.width!==pw){p.style.width=pw;}'
+      && '    }'
+      && '    var top=Math.round(h.getBoundingClientRect().top-main.getBoundingClientRect().top+main.scrollTop);'
+      && '    var remaining=ht-top-input.offsetHeight, size=Math.max(32,remaining-1)+"px";'
+      && '    if(h.style.height!==size){h.style.height=size;}'
+      && '    var ids=["chatNav","chatContext"],buttons=["navToggle","contextToggle"];'
+      && '    for(var i=0;i<ids.length;i++){'
+      && '      var pane=document.getElementById(ids[i]),button=document.getElementById(buttons[i]);'
+      && '      var offset=compact?top+"px":"",bottom=compact&&remaining>=80?input.offsetHeight+"px":"";'
+      && '      if(pane.style.top!==offset){pane.style.top=offset;}'
+      && '      if(pane.style.bottom!==bottom){pane.style.bottom=bottom;}'
+      && '      button.setAttribute("aria-expanded",!compact||chatPanel===ids[i]?"true":"false");'
+      && '    }'
+      && '    if(atEnd){h.scrollTop=h.scrollHeight;}'
+      && '  }finally{chatFitting=false;}'
+      && '}'
+      && 'function initChat(){'
+      && '  fitChat();'
+      && '  var h=document.getElementById("chatHistory");'
+      && '  if(!h){return;}'
+      && '  try{'
+      && '    if(typeof renderReplyMarkdown==="function"){renderReplyMarkdown(h);}'
+      && '  }finally{fitChat();h.scrollTop=h.scrollHeight;window.setTimeout(fitChat,0);}'
+      && '}'
+      && composer_script( )
+      && '</script>'
+      && '<script type="text/javascript">'
+      && reply_markdown_script( )
+      && '</script>'.
+  ENDMETHOD.
+
+ENDCLASS.

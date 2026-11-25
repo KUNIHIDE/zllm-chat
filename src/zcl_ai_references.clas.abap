@@ -1,0 +1,400 @@
+CLASS zcl_ai_references DEFINITION PUBLIC CREATE PUBLIC.
+  PUBLIC SECTION.
+    TYPES: BEGIN OF ty_input,
+             object_type TYPE string, object_name TYPE string, package_name TYPE string, max_results TYPE i,
+           END OF ty_input,
+           BEGIN OF ty_hit,
+             relation TYPE string, binding TYPE string, caller_type TYPE string, caller_name TYPE string, package_name TYPE string,
+             start_line TYPE i, end_line TYPE i, operand_line TYPE i, operand_column TYPE i,
+             read_source_args TYPE zcl_ai_repository=>ty_source_target,
+           END OF ty_hit,
+           ty_hits TYPE STANDARD TABLE OF ty_hit WITH EMPTY KEY,
+           BEGIN OF ty_unverified,
+             caller_type TYPE string, caller_name TYPE string, package_name TYPE string, reason TYPE string,
+           END OF ty_unverified,
+           ty_unverified_list TYPE STANDARD TABLE OF ty_unverified WITH EMPTY KEY,
+           BEGIN OF ty_coverage,
+             index_name TYPE string, scanned_callers TYPE i, verified_sites TYPE i,
+             index_only_callers TYPE i, unresolved_sites TYPE i, complete TYPE abap_bool, stop_reason TYPE string,
+           END OF ty_coverage,
+           BEGIN OF ty_result,
+             status TYPE string, message TYPE string, target TYPE zcl_ai_repository=>ty_object_info,
+             candidates TYPE zcl_ai_repository=>ty_object_infos,
+             references TYPE ty_hits, index_only TYPE ty_unverified_list, coverage TYPE ty_coverage,
+           END OF ty_result.
+    METHODS find_references IMPORTING input TYPE ty_input RETURNING VALUE(result) TYPE ty_result.
+    " 两个静态分析工具共用同一条活动源码调用判定规则。
+    CLASS-METHODS classify_site IMPORTING ref TYPE scr_ref source TYPE seop_source_string
+                                   target TYPE zcl_ai_repository=>ty_object_info
+                          RETURNING VALUE(relation) TYPE string.
+  PROTECTED SECTION.
+    METHODS scan_sites IMPORTING source TYPE seop_source_string target TYPE zcl_ai_repository=>ty_object_info
+                                 caller TYPE zcl_ai_repository=>ty_object_info
+                                 remaining TYPE i
+                       EXPORTING hits TYPE ty_hits reason TYPE string overflow TYPE abap_bool.
+  PRIVATE SECTION.
+    TYPES: BEGIN OF ty_context,
+             master TYPE progname, refs TYPE scr_refs, reason TYPE string,
+           END OF ty_context,
+           ty_contexts TYPE HASHED TABLE OF ty_context WITH UNIQUE KEY master.
+    METHODS scan_oo IMPORTING full_name TYPE string target TYPE zcl_ai_repository=>ty_object_info
+                              caller TYPE zcl_ai_repository=>ty_object_info source TYPE seop_source_string
+                              remaining TYPE i
+                    EXPORTING hits TYPE ty_hits reason TYPE string overflow TYPE abap_bool unresolved TYPE i
+                    CHANGING contexts TYPE ty_contexts.
+    METHODS compile_context IMPORTING master TYPE progname full_name TYPE string RETURNING VALUE(ctx) TYPE ty_context.
+    METHODS bound_to_target IMPORTING compiler TYPE REF TO cl_abap_compiler ref TYPE scr_ref full_name TYPE string
+                            RETURNING VALUE(bound) TYPE abap_bool.
+
+    CONSTANTS max_candidates TYPE i VALUE 1024.
+    CONSTANTS max_callers TYPE i VALUE 64.
+ENDCLASS.
+
+CLASS zcl_ai_references IMPLEMENTATION.
+  METHOD find_references.
+    DATA: names TYPE STANDARD TABLE OF progname WITH EMPTY KEY, physical TYPE progname,
+          subc TYPE trdir-subc, kind TYPE string, cross_type TYPE cross-type, idx_name TYPE cross-name,
+          source TYPE seop_source_string, hits TYPE ty_hits, reason TYPE string, overflow TYPE abap_bool.
+    DATA: oo_key TYPE wbcrossgt-name, oo_type TYPE wbcrossgt-otype, full_name TYPE string,
+          owner TYPE string, member TYPE string, iface TYPE string, contexts TYPE ty_contexts, unresolved TYPE i.
+    DATA(repo) = NEW zcl_ai_repository( ).
+    DATA(pkg) = to_upper( condense( input-package_name ) ).
+    DATA(limit) = input-max_results.
+    result-status = 'INVALID_INPUT'.
+    IF limit < 0 OR limit > 100 OR strlen( pkg ) > 30 OR pkg CA '*+?% '.
+      result-message = 'Use an exact caller package and max_results between 1 and 100 (0 = 20).'. RETURN.
+    ENDIF.
+    IF limit = 0. limit = 20. ENDIF.
+    " 包限定引用方。标准函数允许作为客户包的查询目标。
+    DATA(identity) = repo->get_object_info( VALUE #( object_type = input-object_type object_name = input-object_name ) ).
+    result-status = identity-status. result-message = identity-message.
+    IF identity-status <> 'OK'.
+      IF identity-status = 'AMBIGUOUS'. result-candidates = identity-objects. ENDIF.
+      RETURN.
+    ENDIF.
+    result-target = identity-objects[ 1 ].
+    DATA(target_name) = result-target-object_name.
+    DATA(fetch) = max_candidates + 1.
+    CASE result-target-object_type.
+      WHEN 'FUNC' OR 'PROG'.
+        IF result-target-object_type = 'PROG'.
+          SELECT SINGLE subc INTO subc FROM trdir WHERE name = target_name.
+          IF sy-subrc <> 0 OR subc <> '1'.
+            result-status = 'UNSUPPORTED'. result-message = 'SUBMIT lookup requires an executable report.'. RETURN.
+          ENDIF.
+          cross_type = 'R'.
+        ELSE.
+          cross_type = 'F'.
+        ENDIF.
+        idx_name = target_name.
+        IF idx_name <> target_name.
+          result-status = 'UNSUPPORTED'. result-message = 'The active CROSS index key cannot represent this full name.'. RETURN.
+        ENDIF.
+        result-coverage-index_name = 'CROSS'.
+        SELECT DISTINCT include INTO TABLE names UP TO fetch ROWS FROM cross
+          WHERE type = cross_type AND name = idx_name AND state = space ORDER BY include.
+      WHEN 'INCL'.
+        result-coverage-index_name = 'WBCROSSI'.
+        " INCLUDE 是直接引用方；MASTER 可以是上层编译主程序。
+        SELECT DISTINCT include INTO TABLE names UP TO fetch ROWS FROM wbcrossi
+          WHERE otype = 'IC' AND name = target_name AND state = space ORDER BY include.
+      WHEN 'CLAS' OR 'INTF' OR 'METH'.
+        oo_type = 'TY'. oo_key = target_name.
+        IF result-target-object_type = 'METH'.
+          oo_type = 'ME'.
+          SPLIT target_name AT '=>' INTO owner member.
+          IF member CS '~'.
+            SPLIT member AT '~' INTO iface member.
+            oo_key = owner && '\IN:' && iface && '\ME:' && member.
+          ELSE.
+            oo_key = owner && '\ME:' && member.
+          ENDIF.
+        ENDIF.
+        full_name = '\TY:' && oo_key.
+        result-coverage-index_name = 'WBCROSSGT'.
+        " ED1 的 OO 索引只给出候选 Include，没有活动标志或源代码行号。
+        SELECT DISTINCT include INTO TABLE names UP TO fetch ROWS FROM wbcrossgt
+          WHERE otype = oo_type AND name = oo_key ORDER BY include.
+      WHEN OTHERS.
+        result-status = 'UNSUPPORTED'. RETURN.
+    ENDCASE.
+    result-coverage-stop_reason = 'INDEX_EXHAUSTED'.
+    IF lines( names ) > max_candidates.
+      DELETE names INDEX fetch. result-coverage-stop_reason = 'INDEX_LIMIT'.
+    ENDIF.
+    LOOP AT names INTO physical.
+      " 在读取正文或公开名称前，按活动物理对象检查自身归属和权限。
+      SELECT SINGLE subc INTO subc FROM trdir WHERE name = physical.
+      CHECK sy-subrc = 0.
+      IF subc = 'I'. kind = 'INCL'. ELSE. kind = 'PROG'. ENDIF.
+      DATA(resolved) = repo->get_object_info( VALUE #( object_type = kind object_name = physical package_name = pkg ) ).
+      CHECK resolved-status = 'OK'.
+      DATA(caller) = resolved-objects[ 1 ].
+      IF result-coverage-scanned_callers >= max_callers.
+        result-coverage-stop_reason = 'SCAN_LIMIT'. EXIT.
+      ENDIF.
+      ADD 1 TO result-coverage-scanned_callers.
+      CLEAR: source, hits, overflow, reason.
+      READ REPORT physical INTO source STATE 'A'.
+      IF sy-subrc <> 0.
+        reason = 'READ_FAILURE'.
+      ELSEIF lines( source ) > 50000.
+        reason = 'SOURCE_LINE_LIMIT'.
+      ELSEIF full_name IS NOT INITIAL.
+        scan_oo( EXPORTING full_name = full_name source = source target = result-target caller = caller
+                           remaining = limit - lines( result-references )
+                 IMPORTING hits = hits reason = reason overflow = overflow unresolved = unresolved
+                 CHANGING contexts = contexts ).
+        ADD unresolved TO result-coverage-unresolved_sites.
+      ELSE.
+        scan_sites( EXPORTING source = source target = result-target caller = caller
+                              remaining = limit - lines( result-references )
+                    IMPORTING hits = hits reason = reason overflow = overflow ).
+      ENDIF.
+      APPEND LINES OF hits TO result-references.
+      IF reason IS NOT INITIAL.
+        APPEND VALUE #( caller_type = kind caller_name = physical package_name = caller-package_name reason = reason )
+          TO result-index_only.
+      ENDIF.
+      IF overflow = abap_true. result-coverage-stop_reason = 'RESULT_LIMIT'. EXIT. ENDIF.
+    ENDLOOP.
+    result-coverage-verified_sites = lines( result-references ).
+    result-coverage-index_only_callers = lines( result-index_only ).
+    IF result-coverage-stop_reason = 'INDEX_EXHAUSTED'.
+      IF result-index_only IS INITIAL. result-coverage-complete = abap_true.
+      ELSE. result-coverage-stop_reason = 'UNVERIFIED_INDEX_ENTRIES'. ENDIF.
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD compile_context.
+    DATA compiler TYPE REF TO cl_abap_compiler.
+    DATA: error TYPE abap_bool, abort TYPE abap_bool, inactive TYPE progname.
+    ctx-master = master.
+    " 不混用活动源码与可能含草稿的编译上下文。这里不保存或重新生成索引。
+    SELECT SINGLE progname INTO inactive FROM reposrc WHERE progname = master AND r3state = 'I'.
+    IF sy-subrc <> 0.
+      SELECT SINGLE r~progname INTO inactive FROM d010inc AS i INNER JOIN reposrc AS r
+        ON r~progname = i~include WHERE i~master = master AND r~r3state = 'I'.
+    ENDIF.
+    IF inactive IS NOT INITIAL. ctx-reason = 'INACTIVE_COMPILER_CONTEXT'. RETURN. ENDIF.
+    CREATE OBJECT compiler EXPORTING p_name = master EXCEPTIONS OTHERS = 1.
+    IF sy-subrc <> 0. ctx-reason = 'COMPILER_UNAVAILABLE'. RETURN. ENDIF.
+    DATA(grade) = cl_abap_compiler=>grade_direct.
+    IF full_name CS '\ME:'. grade = cl_abap_compiler=>grade_properties. ENDIF.
+    compiler->get_single_ref( EXPORTING p_full_name = full_name p_grade = grade
+                              IMPORTING p_result = ctx-refs p_error = error p_abort = abort
+                              EXCEPTIONS object_not_found = 1 ref_not_found = 2 OTHERS = 3 ).
+    IF sy-subrc <> 0 OR error = abap_true OR abort = abap_true.
+      CLEAR ctx-refs. ctx-reason = 'COMPILER_BINDING_UNAVAILABLE'. RETURN.
+    ENDIF.
+    " SP03 将别名调用归为 properties；仅在该操作数可沿编译器绑定链回到目标时采信。
+    DATA checks TYPE i.
+    LOOP AT ctx-refs ASSIGNING FIELD-SYMBOL(<ref>) WHERE grade = cl_abap_compiler=>grade_properties.
+      ADD 1 TO checks.
+      IF checks > 256 OR bound_to_target( compiler = compiler ref = <ref> full_name = full_name ) IS INITIAL.
+        <ref>-tag = cl_abap_compiler=>tag_unknown.
+      ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD bound_to_target.
+    DATA: current TYPE string, parent TYPE string, error TYPE abap_bool, abort TYPE abap_bool.
+    CHECK ref-statement IS BOUND AND ref-statement->source_info IS BOUND.
+    CHECK ref-line > 0 AND ref-column >= 0.
+    compiler->get_full_name_for_position(
+      EXPORTING p_include = CONV #( ref-statement->source_info->name ) p_line = ref-line p_column = ref-column
+      IMPORTING p_full_name = current p_error = error p_abort = abort EXCEPTIONS OTHERS = 1 ).
+    CHECK sy-subrc = 0 AND error IS INITIAL AND abort IS INITIAL.
+    DO 8 TIMES.
+      IF current = full_name. bound = abap_true. RETURN. ENDIF.
+      IF current IS INITIAL. RETURN. ENDIF.
+      CLEAR parent.
+      compiler->get_alias_full_name( EXPORTING p_full_name = current IMPORTING p_alias_full_name = parent
+                                     EXCEPTIONS OTHERS = 1 ).
+      IF sy-subrc <> 0 OR parent IS INITIAL OR parent = current. RETURN. ENDIF.
+      current = parent.
+    ENDDO.
+  ENDMETHOD.
+
+  METHOD scan_oo.
+    DATA: masters TYPE STANDARD TABLE OF progname WITH EMPTY KEY, master TYPE progname,
+          program TYPE progname, binding TYPE string, seen TYPE abap_bool.
+    FIELD-SYMBOLS <ctx> TYPE ty_context.
+    CLEAR: hits, reason, overflow, unresolved.
+    program = caller-object_name. master = program.
+    IF caller-owner_type = 'CLAS'.
+      master = cl_oo_classname_service=>get_classpool_name( CONV #( caller-owner_name ) ).
+    ELSEIF caller-owner_type = 'INTF'.
+      master = cl_oo_classname_service=>get_interfacepool_name( CONV #( caller-owner_name ) ).
+    ELSEIF caller-object_type = 'INCL'.
+      SELECT DISTINCT master INTO TABLE masters UP TO 2 ROWS FROM d010inc WHERE include = program ORDER BY master.
+      IF lines( masters ) <> 1. reason = 'NO_UNIQUE_COMPILER_CONTEXT'. RETURN. ENDIF.
+      master = masters[ 1 ].
+    ENDIF.
+    READ TABLE contexts ASSIGNING <ctx> WITH TABLE KEY master = master.
+    IF sy-subrc <> 0.
+      IF lines( contexts ) >= 32. reason = 'COMPILER_CONTEXT_LIMIT'. RETURN. ENDIF.
+      IF zcl_ai_repository=>may_read_program( master ) <> abap_true.
+        reason = 'COMPILER_CONTEXT_UNAVAILABLE'. RETURN.
+      ENDIF.
+      INSERT compile_context( master = master full_name = full_name ) INTO TABLE contexts ASSIGNING <ctx>.
+    ENDIF.
+    IF <ctx>-reason IS NOT INITIAL. reason = <ctx>-reason. RETURN. ENDIF.
+    binding = 'STATIC_TYPE'.
+    IF target-object_type = 'METH'.
+      IF target-owner_type = 'INTF'. binding = 'INTERFACE_DECLARATION'.
+      ELSE. binding = 'CLASS_DECLARATION'. ENDIF.
+    ENDIF.
+    LOOP AT <ctx>-refs INTO DATA(ref).
+      CHECK ref-statement IS BOUND AND ref-statement->source_info IS BOUND.
+      CHECK ref-statement->source_info->name = program.
+      seen = abap_true.
+      CHECK ref-grade <> cl_abap_compiler=>grade_definition.
+      DATA(relation) = classify_site( ref = ref source = source target = target ).
+      IF relation = 'DECLARATION_ONLY'. CONTINUE. ENDIF.
+      IF relation IS INITIAL. ADD 1 TO unresolved. CONTINUE. ENDIF.
+      DATA(column) = ref-column + 1.
+      IF line_exists( hits[ operand_line = ref-line operand_column = column relation = relation ] ). CONTINUE. ENDIF.
+      IF lines( hits ) >= remaining. overflow = abap_true. EXIT. ENDIF.
+      DATA(args) = caller-source_target.
+      args-start_line = ref-statement->start_line. args-end_line = ref-statement->end_line.
+      APPEND VALUE #( relation = relation binding = binding caller_type = caller-object_type caller_name = program
+                      package_name = caller-package_name start_line = args-start_line end_line = args-end_line
+                      operand_line = ref-line operand_column = column read_source_args = args ) TO hits.
+    ENDLOOP.
+    IF unresolved > 0. reason = 'UNVERIFIED_SOURCE_POSITIONS'.
+    ELSEIF seen IS INITIAL. reason = 'NO_VERIFIED_STATIC_SITE'. ENDIF.
+  ENDMETHOD.
+
+  METHOD classify_site.
+    DATA: token TYPE string, prefix TYPE string, suffix TYPE string, keyword TYPE string, idx TYPE i.
+    CHECK ref-statement IS BOUND.
+    DATA(first) = ref-statement->start_line.
+    DATA(last) = ref-statement->end_line.
+    CHECK first >= 1 AND last <= lines( source ) AND ref-line >= first AND ref-line <= last.
+    DATA(line) = to_upper( source[ ref-line ] ).
+    CHECK ref-column >= 0 AND ref-column < strlen( line ).
+    DATA(head) = to_upper( source[ first ] ).
+    idx = ref-statement->start_column. CHECK idx >= 0 AND idx < strlen( head ).
+    head = substring( val = head off = idx ).
+    FIND FIRST OCCURRENCE OF REGEX '^ *([A-Z-]+)' IN head SUBMATCHES keyword.
+    IF target-object_type = 'METH' AND
+       ( keyword = 'METHOD' OR keyword = 'METHODS' OR keyword = 'CLASS-METHODS' OR keyword = 'ALIASES' ).
+      relation = 'DECLARATION_ONLY'. RETURN.
+    ENDIF.
+    suffix = substring( val = line off = ref-column ).
+    FIND FIRST OCCURRENCE OF REGEX '^([A-Z0-9_/#]+)' IN suffix SUBMATCHES token.
+    CHECK sy-subrc = 0.
+    " 核对活动物理行上的操作数。不同接收者的同名方法由编译器区分。
+    IF target-object_type = 'METH'.
+      CHECK ref-tag = 'ME' AND token = to_upper( ref-name ).
+      DATA(after) = substring( val = suffix off = strlen( token ) ).
+      IF after CP '(*'.
+        relation = 'METHOD_CALL'.
+      ELSEIF keyword = 'CALL'.
+        " 经典 CALL METHOD / CALL BADI 允许关键字之间换行、出现行尾注释。
+        DATA(words) = head.
+        idx = first.
+        DO.
+          SPLIT words AT '"' INTO words DATA(comment).
+          CONDENSE words.
+          IF ( words <> 'CALL' AND words <> 'CALL:' ) OR idx >= ref-line. EXIT. ENDIF.
+          ADD 1 TO idx.
+          DATA(next_line) = to_upper( source[ idx ] ).
+          IF next_line CP '#**'. CONTINUE. ENDIF.
+          words = words && ' ' && next_line.
+        ENDDO.
+        " 冒号可紧跟 METHOD 或 CALL。操作数仍须通过上面的编译器绑定和列号核对。
+        FIND REGEX '^CALL[ :]+(METHOD|BADI)([ :]|$)' IN words.
+        IF sy-subrc = 0.
+          relation = 'METHOD_CALL'.
+        ENDIF.
+      ENDIF.
+      RETURN.
+    ENDIF.
+    " 编译器无法确认的绑定也可能恰巧同名，不应计作已验证的类型引用。
+    CHECK ref-tag = 'TY'.
+    DATA(type_key) = '\TY:' && target-object_name.
+    CHECK token = target-object_name OR token = '#' AND ref-full_name = type_key.
+    DATA(static_access) = token && '=>*'.
+    DATA(interface_access) = token && '~*'.
+    prefix = substring( val = line len = ref-column ).
+    IF ref-line > first.
+      idx = ref-line - 1. prefix = to_upper( source[ idx ] ) && ' ' && prefix.
+    ENDIF.
+    CONDENSE prefix.
+    IF keyword = 'INTERFACES'.
+      " 同一条语句也可出现在接口内；此时是包含父接口。
+      relation = 'INTERFACE_INCLUSION'.
+      idx = first.
+      WHILE idx > 0.
+        DATA(enclosing) = to_upper( condense( source[ idx ] ) ).
+        IF enclosing CP 'INTERFACE *' AND enclosing NP '* LOAD.'. EXIT. ENDIF.
+        IF enclosing CP 'CLASS *' AND enclosing CS ' DEFINITION'.
+          relation = 'INTERFACE_IMPLEMENTATION'. EXIT.
+        ENDIF.
+        idx = idx - 1.
+      ENDWHILE.
+    ELSEIF prefix CP '*INHERITING FROM'. relation = 'INHERITANCE'.
+    ELSEIF prefix CP '* NEW' OR prefix = 'NEW' OR keyword = 'CREATE' AND prefix CP '* TYPE'.
+      relation = 'CREATE_INSTANCE'.
+    ELSEIF suffix CP static_access OR suffix CP interface_access.
+      relation = 'MEMBER_QUALIFIER'.
+    ELSEIF token <> '#'. relation = 'TYPE_REFERENCE'.
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD scan_sites.
+    DATA: tokens TYPE STANDARD TABLE OF stokes WITH EMPTY KEY, statements TYPE STANDARD TABLE OF sstmnt WITH EMPTY KEY,
+          macro TYPE abap_bool, idx TYPE i, relation TYPE string, remote TYPE abap_bool.
+    CLEAR: hits, reason, overflow.
+    SCAN ABAP-SOURCE source TOKENS INTO tokens STATEMENTS INTO statements WITHOUT TRMAC.
+    IF sy-subrc > 1. reason = 'SCAN_FAILURE'. RETURN. ENDIF.
+    LOOP AT statements INTO DATA(stmt).
+      CHECK stmt-from > 0 AND stmt-to >= stmt-from.
+      DATA(first) = tokens[ stmt-from ].
+      IF first-str = 'DEFINE'. macro = abap_true. CONTINUE. ENDIF.
+      IF first-str = 'END-OF-DEFINITION'. CLEAR macro. CONTINUE. ENDIF.
+      CHECK macro IS INITIAL.
+      idx = stmt-from + 1.
+      CHECK idx <= stmt-to.
+      CASE target-object_type.
+        WHEN 'FUNC'.
+          CHECK first-str = 'CALL' AND tokens[ idx ]-str = 'FUNCTION'.
+          ADD 1 TO idx. CHECK idx <= stmt-to.
+          CHECK to_upper( tokens[ idx ]-str ) = |'{ target-object_name }'|.
+          " 显式 RFC 目的地只证明调用同名远端函数。形参名 DESTINATION 不算目的地。
+          CLEAR remote.
+          DATA(tail) = idx + 1.
+          LOOP AT tokens INTO DATA(tok) FROM tail TO stmt-to.
+            CASE tok-str.
+              WHEN 'EXPORTING' OR 'IMPORTING' OR 'CHANGING' OR 'TABLES' OR 'EXCEPTIONS' OR 'PARAMETER-TABLE'. EXIT.
+              WHEN 'DESTINATION'. remote = abap_true. EXIT.
+            ENDCASE.
+          ENDLOOP.
+          IF remote = abap_true. CONTINUE. ENDIF.
+          relation = 'CALL_FUNCTION'.
+        WHEN 'PROG'.
+          CHECK first-str = 'SUBMIT' AND tokens[ idx ]-str = target-object_name.
+          relation = 'SUBMIT'.
+        WHEN 'INCL'.
+          CHECK first-str = 'INCLUDE' AND tokens[ idx ]-str = target-object_name.
+          IF idx <> stmt-to.
+            CHECK stmt-to = idx + 2.
+            CHECK tokens[ idx + 1 ]-str = 'IF' AND tokens[ idx + 2 ]-str = 'FOUND'.
+          ENDIF.
+          relation = 'INCLUDE'.
+      ENDCASE.
+      " 多读一个已核实的位置才能认定结果溢出；列号用于区分同一行的两处引用。
+      IF lines( hits ) >= remaining. overflow = abap_true. RETURN. ENDIF.
+      DATA(operand) = tokens[ idx ].
+      DATA(args) = caller-source_target.
+      args-start_line = first-row. args-end_line = stmt-trow.
+      APPEND VALUE #( relation = relation caller_type = caller-object_type caller_name = caller-object_name
+                      package_name = caller-package_name start_line = first-row end_line = stmt-trow
+                      operand_line = operand-row operand_column = operand-col + 1 read_source_args = args ) TO hits.
+    ENDLOOP.
+    IF hits IS INITIAL. reason = 'NO_VERIFIED_STATIC_SITE'. ENDIF.
+  ENDMETHOD.
+ENDCLASS.
+
