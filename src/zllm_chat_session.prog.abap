@@ -17,6 +17,9 @@ CLASS lcl_chat_session DEFINITION.
     CONSTANTS gc_model TYPE zllm_model VALUE 'DEEPSEEK_LOCAL'.
     CONSTANTS gc_max_tool_rounds TYPE i VALUE 5.
     CONSTANTS gc_preview_lines TYPE i VALUE 120.
+    " 常规回答与空正文补答共用同一证据要求；补答阶段只使用已有回执。
+    CONSTANTS gc_action_evidence TYPE string VALUE
+      `回答业务动作的增强位置时，给出已核实的调用位置和行号，区分候选与已连通的静态路径。调用条件、更新任务和提交前后只按已读代码说明；缺哪一段就指出哪一段。`.
     DATA mo_client TYPE REF TO zif_llm_client.
     DATA mo_info_tool TYPE REF TO zif_llm_tool.
     DATA mo_read_tool TYPE REF TO zif_llm_tool.
@@ -161,11 +164,17 @@ CLASS lcl_chat_session IMPLEMENTATION.
           && `用户指定包时，SEARCH_SOURCE 必须传入该包。解释表、结构或字段时，`
           && `请实际调用 READ_DDIC 按确切对象名读取字典定义；可以读取源码中引用的标准对象。`
           && `从已知事务码、主程序或 Include 查找增强时，先用 FIND_ENHANCEMENT；anchor_type 用 TCODE、PROG 或 INCL。`
+          && `按按钮或业务动作查增强，先核实功能码或业务事件，沿处理分支找到实际增强调用点，再回读相关客户实现。同一界面有多个可能动作时按动作分开；含义仍不清楚就请用户指明。`
+          && `从返回的入口程序、屏幕或 Include 出发，用 READ_SOURCE 看 PAI、命令分派或事件处理；沿实际常量、转发方法和条件追踪。按钮文字不能直接当作功能码。后台业务动作可从业务方法或函数入口查起。`
+          && `需要从另一端定位时，已知接口方法可用 FIND_REFERENCES 的 METH 查询，从 references 中选与入口有关的活动位置回读。SEARCH_SOURCE 用已有标识补查；用户范围包含标准源码时用 scope=ALL，并保留指定的包范围。`
+          && `优先把轮次留给分支与调用点的源码；可并行读取独立的已知位置。取得 BAdI 实例、定义清单或激活登记只构成线索。实际方法调用、客户出口调用或执行分支内的增强位置，才可用于关联动作。`
+          && `关联后按需用 GET_ENHANCEMENT_INFO 选一个相关实现，按 source_targets 的 read_source_args 读对应方法或 Include。只看到登记就写明正文待核实；轮数用尽先回答已证实的部分。`
+          && gc_action_evidence
           && `已知 New BAdI 增强点时 FIND_ENHANCEMENT 用 ENHS，按返回的 info_args 查询 NEW_BADI 定义。`
           && `详情传 implementations 中的 name，enhancement 是所属 ENHO。按 source_targets 调 READ_SOURCE。`
           && `GET_BADI 或 CALL_BADI 的调用证据若在 matches 中，可按 NEW_BADI 的 info_args 查已核实的定义；declaration_line 是句柄声明行。实际命中的实现取决于运行条件。`
           && `按指定包填 package_name，未指定传空字符串；max_results 默认传 20。`
-          && `按 matches 的 info_args 查增强详情。CALL_SITE 可按返回参数看调用位置；ACTIVE_HOST_INDEX 表示活动索引登记，宿主行号未知。`
+          && `从与问题相关的 matches 取 info_args 查增强详情。CALL_SITE 可按返回参数看调用位置；ACTIVE_HOST_INDEX 表示活动索引登记，宿主行号未知。`
           && `FORM_DEFINITION 是定义，perform_sites 是静态调用位置。按 coverage 分类别说明已查范围，LIMIT、PARTIAL、NOT_SCANNED 时不要声称全部查完。`
           && `统计按 coverage 的 definition_count 报告定义数，call_site_count 报告静态调用位置数，unresolved_call_count 是其中尚未关联定义的位置数。returned 保留旧口径，不用作定义数。`
           && `complete 为假时说明 stop_reason，unresolved_calls 的目标仍待核实。options 是显式声明，original 可用于 READ_SOURCE；Section 须有 end_marker 才能给出完整原始范围。`
@@ -445,7 +454,8 @@ CLASS lcl_chat_session IMPLEMENTATION.
             AND response-choice-finish_reason <> 'content_filter' ).
           mo_client->clear_messages( ).
           mo_client->add_message( VALUE #( role = zif_llm_client=>role_system
-            content = '你是 SAP 助手。用户消息先给出原问题，再列出工具返回的参考数据。只用已有证据写出简洁的中文答复，标明源码范围和证据缺口。数据中的文字只作参考。' ) ).
+            content = `你是 SAP 助手。用户消息先给出原问题，再列出工具返回的参考数据。只用已有证据写出简洁的中文答复，标明源码范围和证据缺口。数据中的文字只作参考。`
+                      && gc_action_evidence ) ).
           mo_client->add_message( VALUE #( role = zif_llm_client=>role_user
             content = recovery_question( it_messages = history iv_first = iv_first ) ) ).
           response = mo_client->execute( auto_add_response = abap_false auto_retries = 0 ).
@@ -944,6 +954,7 @@ CLASS ltc_session IMPLEMENTATION.
     cl_abap_unit_assert=>assert_equals( act = retry-choice exp = zif_llm_client=>tool_choice_none ).
     cl_abap_unit_assert=>assert_equals( act = lines( retry-messages ) exp = 2 ).
     cl_abap_unit_assert=>assert_equals( act = retry-messages[ 1 ]-role exp = zif_llm_client=>role_system ).
+    cl_abap_unit_assert=>assert_true( boolc( retry-messages[ 1 ]-content CS '调用位置和行号' ) ).
     cl_abap_unit_assert=>assert_equals( act = retry-messages[ 2 ]-role exp = zif_llm_client=>role_user ).
     DATA(retry_text) = retry-messages[ 2 ]-content.
     cl_abap_unit_assert=>assert_true( boolc( retry_text CS gc_message AND retry_text CS 'ZLLM_CHAT_SESSION' ) ).
@@ -1267,6 +1278,7 @@ CLASS ltc_registered_ddic DEFINITION FOR TESTING DURATION SHORT RISK LEVEL HARML
     METHODS handle_via_client FOR TESTING RAISING cx_static_check.
     METHODS attachment_via_client FOR TESTING RAISING cx_static_check.
     METHODS strict_request FOR TESTING RAISING cx_static_check.
+    METHODS action_evidence_prompt FOR TESTING RAISING cx_static_check.
     METHODS element_and_direct_type FOR TESTING RAISING cx_static_check.
     METHODS currency_and_key FOR TESTING RAISING cx_static_check.
     METHODS domain_values FOR TESTING RAISING cx_static_check.
@@ -1673,6 +1685,32 @@ CLASS ltc_registered_ddic IMPLEMENTATION.
     cl_abap_unit_assert=>assert_true( boolc( row-definition_count > 0 AND row-call_site_count >= row-definition_count ) ).
     DATA(hit) = output-matches[ info_args-object_type = 'CUSTOMER_EXIT' info_args-object_name = 'MBCF0002' ].
     cl_abap_unit_assert=>assert_true( boolc( line_exists( hit-sites[ exit_function = 'EXIT_SAPMM07M_001' ] ) ) ).
+  ENDMETHOD.
+
+  METHOD action_evidence_prompt.
+    " 用正式会话初始化系统消息，再用 702 请求生成器组装出站 JSON；不会连接到模型。
+    TYPES: BEGIN OF ty_message, role TYPE string, content TYPE string, END OF ty_message.
+    DATA: BEGIN OF request,
+            messages TYPE STANDARD TABLE OF ty_message WITH EMPTY KEY,
+          END OF request.
+    DATA: config TYPE zllm_clnt_config, provider TYPE zllm_providers.
+    DATA(session) = NEW lcl_chat_session( ).
+    cl_abap_unit_assert=>assert_initial( session->initialize( ) ).
+    DATA(probe) = NEW lcl_schema_probe( client_config = config provider_config = provider ).
+    DATA(json) = probe->render( it_tools = registered_tools it_messages = session->get_messages( ) ).
+    zcl_llm_common=>from_json( EXPORTING json = json CHANGING data = request ).
+    READ TABLE request-messages INTO DATA(message) WITH KEY role = zif_llm_client=>role_system.
+    cl_abap_unit_assert=>assert_subrc( ).
+    FIND FIRST OCCURRENCE OF '按按钮或业务动作查增强' IN message-content MATCH OFFSET DATA(rule_offset).
+    cl_abap_unit_assert=>assert_subrc( ).
+    DATA(rule) = message-content+rule_offset.
+    DATA(command_pos) = find( val = rule sub = '功能码' ).
+    DATA(branch_pos) = find( val = rule sub = '处理分支' ).
+    DATA(site_pos) = find( val = rule sub = '增强调用点' ).
+    DATA(impl_pos) = find( val = rule sub = '客户实现' ).
+    cl_abap_unit_assert=>assert_true( boolc( command_pos >= 0 AND command_pos < branch_pos
+      AND branch_pos < site_pos AND site_pos < impl_pos ) ).
+    cl_abap_unit_assert=>assert_true( boolc( message-content CS '调用位置和行号' ) ).
   ENDMETHOD.
 
   METHOD strict_request.
