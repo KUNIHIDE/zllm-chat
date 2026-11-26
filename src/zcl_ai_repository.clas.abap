@@ -28,6 +28,14 @@ CLASS zcl_ai_repository DEFINITION
         next_start_line TYPE i,
       END OF ty_read_result.
 
+    TYPES: BEGIN OF ty_source_target,
+             object_type TYPE string,
+             object_name TYPE string,
+             start_line TYPE i,
+             end_line TYPE i,
+             max_lines TYPE i,
+           END OF ty_source_target.
+
     TYPES:
       BEGIN OF ty_search_match,
         object_type   TYPE string,
@@ -36,6 +44,7 @@ CLASS zcl_ai_repository DEFINITION
         line_number   TYPE i,
         source_line   TYPE string,
         context       TYPE string,
+         read_source_args TYPE ty_source_target,
       END OF ty_search_match.
 
     TYPES:
@@ -57,7 +66,10 @@ CLASS zcl_ai_repository DEFINITION
         package_name     TYPE string,
         read_objects     TYPE i,
         failed_objects   TYPE i,
+        unavailable_objects TYPE i,
         stop_reason      TYPE string,
+        main_program     TYPE string,
+        physical_include TYPE string,
       END OF ty_search_result.
 
     TYPES: BEGIN OF ty_ddic_field,
@@ -118,13 +130,6 @@ CLASS zcl_ai_repository DEFINITION
              object_name TYPE string,
              package_name TYPE string,
            END OF ty_info_input,
-           BEGIN OF ty_source_target,
-             object_type TYPE string,
-             object_name TYPE string,
-             start_line TYPE i,
-             end_line TYPE i,
-             max_lines TYPE i,
-           END OF ty_source_target,
            BEGIN OF ty_object_info,
              object_type TYPE string,
              object_name TYPE string,
@@ -166,8 +171,10 @@ CLASS zcl_ai_repository DEFINITION
         iv_query          TYPE string
         iv_search_mode    TYPE string DEFAULT 'TEXT'
         iv_object_type    TYPE string DEFAULT 'ALL'
-        iv_scope          TYPE string DEFAULT 'CUSTOMER'
+        iv_scope          TYPE string DEFAULT ''
         iv_package        TYPE string DEFAULT ''
+        iv_main_program   TYPE string DEFAULT ''
+        iv_physical_include TYPE string DEFAULT ''
         iv_max_results    TYPE i DEFAULT 20
         iv_context_before TYPE i DEFAULT 3
         iv_context_after  TYPE i DEFAULT 5
@@ -192,6 +199,9 @@ CLASS zcl_ai_repository DEFINITION
       ty_programs TYPE STANDARD TABLE OF ty_program
                    WITH DEFAULT KEY.
 
+    METHODS scoped_search_programs
+      IMPORTING iv_main TYPE progname iv_include TYPE progname
+      RETURNING VALUE(rt_programs) TYPE ty_programs.
 
     METHODS read_ddic_fields
       IMPORTING iv_name TYPE tabname iv_field TYPE string
@@ -312,6 +322,8 @@ CLASS zcl_ai_repository DEFINITION
         iv_object_type    TYPE string
         iv_scope          TYPE string
         iv_package        TYPE string
+        iv_main_program   TYPE string
+        iv_physical_include TYPE string
         iv_max_results    TYPE i
         iv_context_before TYPE i
         iv_context_after  TYPE i
@@ -1556,6 +1568,8 @@ ENDMETHOD.
         iv_object_type    = iv_object_type
         iv_scope          = iv_scope
         iv_package        = iv_package
+        iv_main_program   = iv_main_program
+        iv_physical_include = iv_physical_include
         iv_max_results    = iv_max_results
         iv_context_before = iv_context_before
         iv_context_after  = iv_context_after
@@ -1563,6 +1577,31 @@ ENDMETHOD.
 
   ENDMETHOD.
 
+
+  METHOD scoped_search_programs.
+    DATA unit TYPE ty_program.
+    IF iv_main IS NOT INITIAL.
+      SELECT SINGLE name subc INTO unit FROM trdir
+        WHERE name = iv_main AND subc <> 'I'.
+      IF sy-subrc <> 0 OR may_read_program( iv_main ) = abap_false. RETURN. ENDIF.
+      IF iv_include IS INITIAL.
+        SELECT DISTINCT p~name p~subc INTO TABLE rt_programs
+          FROM d010inc AS d INNER JOIN trdir AS p ON p~name = d~include
+          WHERE d~master = iv_main AND p~subc = 'I'.
+        APPEND unit TO rt_programs.
+        RETURN.
+      ENDIF.
+      SELECT SINGLE p~name p~subc INTO unit
+        FROM d010inc AS d INNER JOIN trdir AS p ON p~name = d~include
+        WHERE d~master = iv_main AND d~include = iv_include AND p~subc = 'I'.
+    ELSE.
+      SELECT SINGLE name subc INTO unit FROM trdir
+        WHERE name = iv_include AND subc = 'I'.
+    ENDIF.
+    IF sy-subrc = 0 AND may_read_program( iv_include ) = abap_true.
+      APPEND unit TO rt_programs.
+    ENDIF.
+  ENDMETHOD.
 
   METHOD search_native.
 
@@ -1597,6 +1636,12 @@ ENDMETHOD.
 
     CLEAR rs_result.
 
+    DATA(main_text) = to_upper( condense( iv_main_program ) ).
+    DATA(include_text) = to_upper( condense( iv_physical_include ) ).
+    DATA scoped TYPE abap_bool.
+    scoped = boolc( main_text IS NOT INITIAL OR include_text IS NOT INITIAL ).
+    rs_result-main_program = main_text.
+    rs_result-physical_include = include_text.
 
     rs_result-success       = abap_true.
     rs_result-query         = iv_query.
@@ -1622,7 +1667,7 @@ ENDMETHOD.
       lv_search_mode = 'TEXT'.
     ENDIF.
     IF lv_scope IS INITIAL.
-      lv_scope = 'CUSTOMER'.
+      IF scoped = abap_true. lv_scope = 'ALL'. ELSE. lv_scope = 'CUSTOMER'. ENDIF.
     ENDIF.
     IF lv_object_type IS INITIAL.
       lv_object_type = 'ALL'.
@@ -1635,6 +1680,12 @@ ENDMETHOD.
     rs_result-object_type = lv_object_type.
     rs_result-package_name = lv_package_text.
 
+    IF strlen( main_text ) > 40 OR strlen( include_text ) > 40
+        OR main_text CA '*+?% ' OR include_text CA '*+?% '.
+      rs_result-success = abap_false.
+      rs_result-message = 'Use an exact main program or physical Include name.'.
+      RETURN.
+    ENDIF.
 
     IF iv_query IS INITIAL.
 
@@ -1757,19 +1808,30 @@ ENDMETHOD.
       ENDIF.
       APPEND ls_subc TO lt_subc_range.
     ENDIF.
-    IF iv_package IS INITIAL.
-      SELECT name subc
-        INTO TABLE lt_programs
-        FROM trdir
-        WHERE name IN lt_name_range AND subc IN lt_subc_range.
-    ELSE.
+    IF iv_package IS NOT INITIAL.
       lv_package = lv_package_text.
       IF lv_package IS INITIAL OR lv_package <> lv_package_text.
         rs_result-success = abap_false.
         rs_result-message = 'Invalid package name.'.
         RETURN.
       ENDIF.
+    ENDIF.
 
+    IF scoped = abap_true.
+      lt_programs = scoped_search_programs( iv_main = CONV #( main_text )
+                                            iv_include = CONV #( include_text ) ).
+      IF lt_programs IS INITIAL.
+        rs_result-success = abap_false.
+        rs_result-stop_reason = 'ANCHOR_NOT_AVAILABLE'.
+        rs_result-message = 'The source anchor is unavailable in the requested program context.'.
+        RETURN.
+      ENDIF.
+    ELSEIF iv_package IS INITIAL.
+      SELECT name subc
+        INTO TABLE lt_programs
+        FROM trdir
+        WHERE name IN lt_name_range AND subc IN lt_subc_range.
+    ELSE.
       " 有独立 R3TR PROG 登记的 Include，按该登记的包筛选。
       SELECT p~name p~subc
         INTO TABLE lt_programs
@@ -1782,7 +1844,7 @@ ENDMETHOD.
     ENDIF.
 
 
-    IF lv_object_type <> 'PROG'.
+    IF scoped IS INITIAL AND lv_object_type <> 'PROG'.
       " 无包 ALL 已覆盖全部物理名称；Z/Y 范围还需按函数组归属补齐。
       IF lv_package IS NOT INITIAL OR lt_name_range IS NOT INITIAL.
         me->add_fugr_includes(
@@ -1805,6 +1867,16 @@ ENDMETHOD.
     "---------------------------------------------------------------
 
     LOOP AT lt_programs INTO ls_program.
+      IF scoped = abap_true.
+        CHECK ls_program-subc IN lt_subc_range.
+        DATA(owner) = visible_program_owner( ls_program-name ).
+        IF owner-object IS INITIAL OR owner-delflag IS NOT INITIAL.
+          ADD 1 TO rs_result-unavailable_objects.
+          CONTINUE.
+        ENDIF.
+        CHECK lv_package IS INITIAL OR owner-devclass = lv_package.
+        CHECK ls_program-name IN lt_name_range OR owner-obj_name IN lt_name_range.
+      ENDIF.
       " 到这里才算一个符合对象类型的候选。仅当仍有候选待扫描时才标记截断。
       IF rs_result-scanned_objects >= lv_scan_limit.
         rs_result-truncated = abap_true.
@@ -1898,6 +1970,9 @@ ENDMETHOD.
         ls_match-line_number =
           lv_line_number.
 
+        ls_match-read_source_args = VALUE #( object_type = ls_match-object_type object_name = ls_match-object_name
+          start_line = nmax( val1 = 1 val2 = lv_line_number - 8 )
+          end_line = nmin( val1 = lines( lt_source ) val2 = lv_line_number + 8 ) max_lines = 17 ).
         ls_match-source_line =
           lv_line.
 
@@ -1930,9 +2005,9 @@ ENDMETHOD.
     " 汇总本次搜索结果
     "---------------------------------------------------------------
 
-    IF rs_result-failed_objects > 0.
+    IF rs_result-failed_objects > 0 OR rs_result-unavailable_objects > 0.
       rs_result-stop_reason = 'READ_FAILURES'.
-      rs_result-message = 'Some source objects could not be read. Search coverage is incomplete.'.
+      rs_result-message = 'Search coverage is incomplete. Unavailable candidates were not scanned; failed objects failed during reading.'.
       RETURN.
     ENDIF.
     rs_result-stop_reason = 'COMPLETE'.

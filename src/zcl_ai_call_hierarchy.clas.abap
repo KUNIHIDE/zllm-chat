@@ -3,10 +3,13 @@ CLASS zcl_ai_call_hierarchy DEFINITION PUBLIC FINAL CREATE PUBLIC.
     TYPES: BEGIN OF ty_input,
              object_type TYPE string, object_name TYPE string, direction TYPE string, package_name TYPE string,
              depth TYPE i, max_results TYPE i,
+             main_program TYPE string, physical_include TYPE string,
+             source_line TYPE i,
            END OF ty_input,
            BEGIN OF ty_node,
              id TYPE string, object_type TYPE string, object_name TYPE string, package_name TYPE string,
              physical_include TYPE string, level TYPE i, state TYPE string, source_status TYPE string,
+             main_program TYPE string, source_target TYPE zcl_ai_repository=>ty_source_target,
            END OF ty_node,
            ty_nodes TYPE STANDARD TABLE OF ty_node WITH EMPTY KEY,
            BEGIN OF ty_edge,
@@ -29,6 +32,7 @@ CLASS zcl_ai_call_hierarchy DEFINITION PUBLIC FINAL CREATE PUBLIC.
     METHODS get_call_hierarchy IMPORTING input TYPE ty_input RETURNING VALUE(result) TYPE ty_result.
     TYPES: BEGIN OF ty_scope,
              first TYPE i, last TYPE i, col_from TYPE i, col_to TYPE i, kind TYPE string, name TYPE string,
+              name_row TYPE i, name_col TYPE i,
            END OF ty_scope,
            ty_scopes TYPE STANDARD TABLE OF ty_scope WITH EMPTY KEY,
            ty_tokens TYPE STANDARD TABLE OF stokes WITH EMPTY KEY,
@@ -61,12 +65,16 @@ CLASS zcl_ai_call_hierarchy DEFINITION PUBLIC FINAL CREATE PUBLIC.
            END OF ty_compiler,
            BEGIN OF ty_class_role,
              name TYPE string, role TYPE string,
-           END OF ty_class_role.
+            END OF ty_class_role,
+            BEGIN OF ty_local_binding,
+              full_name TYPE string, node TYPE ty_node,
+            END OF ty_local_binding.
     DATA repo TYPE REF TO zcl_ai_repository.
     DATA refs TYPE REF TO zcl_ai_references.
     DATA identities TYPE HASHED TABLE OF ty_identity WITH UNIQUE KEY kind name.
     DATA sources TYPE ty_sources.
     DATA compilers TYPE HASHED TABLE OF ty_compiler WITH UNIQUE KEY master.
+    DATA local_bindings TYPE HASHED TABLE OF ty_local_binding WITH UNIQUE KEY full_name.
     DATA graph TYPE ty_result.
     DATA options TYPE ty_input.
     DATA current TYPE ty_node.
@@ -95,8 +103,16 @@ CLASS zcl_ai_call_hierarchy DEFINITION PUBLIC FINAL CREATE PUBLIC.
     METHODS node_for IMPORTING info TYPE zcl_ai_repository=>ty_object_info RETURNING VALUE(node) TYPE ty_node.
     METHODS load_source IMPORTING physical TYPE progname kind TYPE string RETURNING VALUE(doc) TYPE REF TO ty_source.
     METHODS outline IMPORTING doc TYPE ty_source RETURNING VALUE(scopes) TYPE ty_scopes.
-    METHODS owner_at IMPORTING doc TYPE ty_source hit TYPE zcl_ai_references=>ty_hit RETURNING VALUE(node) TYPE ty_node.
+    METHODS owner_at IMPORTING doc TYPE ty_source hit TYPE zcl_ai_references=>ty_hit
+      main TYPE progname OPTIONAL RETURNING VALUE(node) TYPE ty_node.
+    METHODS local_node IMPORTING doc TYPE ty_source block TYPE ty_scope main TYPE progname
+      RETURNING VALUE(node) TYPE ty_node.
+    METHODS local_full_name IMPORTING node TYPE ty_node RETURNING VALUE(full) TYPE string.
+    METHODS local_target IMPORTING ctx TYPE ty_compiler full TYPE string RETURNING VALUE(node) TYPE ty_node.
+    METHODS local_caller IMPORTING doc TYPE ty_source block TYPE ty_scope RETURNING VALUE(node) TYPE ty_node.
+    METHODS local_root RETURNING VALUE(node) TYPE ty_node.
     METHODS incoming.
+    METHODS incoming_local.
     METHODS outgoing.
     METHODS compiler_for IMPORTING doc TYPE ty_source RETURNING VALUE(context) TYPE ty_compiler.
     METHODS method_calls IMPORTING doc TYPE ty_source block TYPE ty_scope.
@@ -108,40 +124,54 @@ ENDCLASS.
 
 CLASS zcl_ai_call_hierarchy IMPLEMENTATION.
   METHOD get_call_hierarchy.
-    CLEAR: graph, identities, sources, compilers, halted, current, binding_queries, source_lines,
+    CLEAR: graph, identities, sources, compilers, local_bindings, halted, current, binding_queries, source_lines,
            unit_master, unit_doc, unit_sites, unit_tests, unit_skipped, unit_site_count, unit_type_checks, unit_compiler, unit_compiler_ready,
            role_by_class, role_queue, role_next.
     repo = NEW #( ). refs = NEW #( ). options = input.
     options-direction = to_upper( condense( input-direction ) ).
     options-object_type = to_upper( condense( input-object_type ) ).
     options-package_name = to_upper( condense( input-package_name ) ).
+    options-main_program = to_upper( condense( input-main_program ) ).
+    options-physical_include = to_upper( condense( input-physical_include ) ).
     IF options-depth = 0. options-depth = 1. ENDIF.
     IF options-max_results = 0. options-max_results = 20. ENDIF.
     graph-direction = options-direction.
     graph-status = 'INVALID_INPUT'.
     IF ( options-direction <> 'INCOMING' AND options-direction <> 'OUTGOING' )
        OR options-depth < 1 OR options-depth > 2 OR options-max_results < 1 OR options-max_results > 100
-       OR strlen( options-package_name ) > 30 OR options-package_name CA '*+?% ' OR input-object_name IS INITIAL.
+        OR strlen( options-package_name ) > 30 OR options-package_name CA '*+?% '
+        OR ( input-object_name IS INITIAL AND ( options-object_type <> 'LOCAL_METH' OR options-source_line <= 0 ) )
+        OR options-source_line < 0.
       graph-message = 'Choose INCOMING or OUTGOING, an exact object and caller package, depth 1..2 and max_results 1..100.'.
       result = graph. RETURN.
     ENDIF.
     IF options-object_type <> 'METH' AND options-object_type <> 'FUNC'
+        AND options-object_type <> 'LOCAL_METH'
        AND NOT ( options-object_type = 'PROG' AND options-direction = 'INCOMING' ).
-      graph-status = 'UNSUPPORTED'. graph-message = 'Use METH or FUNC, or INCOMING for an executable PROG.'.
+      graph-status = 'UNSUPPORTED'. graph-message = 'Use METH, LOCAL_METH, FUNC, or INCOMING for an executable PROG.'.
       result = graph. RETURN.
     ENDIF.
-    DATA(identity) = repo->get_object_info( VALUE #( object_type = options-object_type object_name = input-object_name ) ).
-    graph-status = identity-status. graph-message = identity-message.
-    IF graph-status <> 'OK'. result = graph. RETURN. ENDIF.
-    DATA(root) = identity-objects[ 1 ].
-    IF root-object_type = 'PROG'.
-      DATA subc TYPE trdir-subc.
-      SELECT SINGLE subc INTO subc FROM trdir WHERE name = root-object_name.
-      IF subc <> '1'. graph-status = 'UNSUPPORTED'. graph-message = 'SUBMIT requires an executable report.'. result = graph. RETURN. ENDIF.
+    DATA node TYPE ty_node.
+    IF options-object_type = 'LOCAL_METH'.
+      node = local_root( ).
+      IF node IS INITIAL. result = graph. RETURN. ENDIF.
+      graph-status = 'OK'.
+      graph-coverage-evidence_basis = 'VISIBLE_ACTIVE_COMPILER_AND_SOURCE'.
+    ELSE.
+      DATA(identity) = repo->get_object_info( VALUE #( object_type = options-object_type object_name = input-object_name ) ).
+      graph-status = identity-status. graph-message = identity-message.
+      IF graph-status <> 'OK'. result = graph. RETURN. ENDIF.
+      DATA(root) = identity-objects[ 1 ].
+      IF root-object_type = 'PROG'.
+        DATA subc TYPE trdir-subc.
+        SELECT SINGLE subc INTO subc FROM trdir WHERE name = root-object_name.
+        IF subc <> '1'. graph-status = 'UNSUPPORTED'. graph-message = 'SUBMIT requires an executable report.'. result = graph. RETURN. ENDIF.
+      ENDIF.
+      IF options-direction = 'INCOMING'. graph-coverage-evidence_basis = 'VISIBLE_ACTIVE_INDEX_AND_SOURCE'.
+      ELSE. graph-coverage-evidence_basis = 'VISIBLE_ACTIVE_CALLER_SOURCE'. ENDIF.
+      node = node_for( root ).
     ENDIF.
-    IF options-direction = 'INCOMING'. graph-coverage-evidence_basis = 'VISIBLE_ACTIVE_INDEX_AND_SOURCE'.
-    ELSE. graph-coverage-evidence_basis = 'VISIBLE_ACTIVE_CALLER_SOURCE'. ENDIF.
-    DATA(node) = node_for( root ). graph-root_id = node-id.
+    graph-root_id = node-id.
     APPEND node TO graph-nodes.
     " 广度优先，同一节点只展开一次；边始终按实际 caller -> callee 存放。
     DATA idx TYPE i.
@@ -149,7 +179,8 @@ CLASS zcl_ai_call_hierarchy IMPLEMENTATION.
       ADD 1 TO idx. current = graph-nodes[ idx ].
       IF current-state IS INITIAL.
         IF current-level >= options-depth. current-state = 'DEPTH_REACHED'.
-        ELSEIF current-object_type <> 'METH' AND current-object_type <> 'FUNC' AND current-object_type <> 'PROG'.
+        ELSEIF current-object_type <> 'METH' AND current-object_type <> 'FUNC' AND current-object_type <> 'PROG'
+            AND NOT ( current-object_type = 'LOCAL_METH' AND current-main_program IS NOT INITIAL ).
           current-state = 'LOCAL_LEAF'.
         ELSEIF options-direction = 'OUTGOING' AND options-package_name IS NOT INITIAL AND current-package_name <> options-package_name.
           current-state = 'PACKAGE_BOUNDARY'.
@@ -189,7 +220,7 @@ CLASS zcl_ai_call_hierarchy IMPLEMENTATION.
 
   METHOD scan_unit.
     IF repo IS NOT BOUND OR unit_master <> master OR options-package_name <> package_name.
-      CLEAR: identities, sources, compilers, binding_queries, source_lines, unit_type_checks, unit_site_count,
+      CLEAR: identities, sources, compilers, local_bindings, binding_queries, source_lines, unit_type_checks, unit_site_count,
              role_by_class, role_queue, role_next.
       repo = NEW #( ). options-package_name = package_name.
     ENDIF.
@@ -391,7 +422,9 @@ CLASS zcl_ai_call_hierarchy IMPLEMENTATION.
         WHEN 'METHOD' OR 'FUNCTION' OR 'FORM'.
           CHECK st-to > st-from.
           CLEAR block. block-first = first-row. block-col_from = first-col.
-          block-name = doc-tokens[ st-from + 1 ]-str.
+          DATA(name_token) = doc-tokens[ st-from + 1 ].
+          block-name = name_token-str.
+          block-name_row = name_token-row. block-name_col = name_token-col.
           CASE first-str.
             WHEN 'METHOD'.
               IF cls IS NOT INITIAL. block-kind = 'LOCAL_METH'. block-name = cls && '=>' && block-name.
@@ -417,8 +450,9 @@ CLASS zcl_ai_call_hierarchy IMPLEMENTATION.
         DATA(info) = identify( kind = block-kind name = block-name ).
         IF info-physical_include = doc-physical. node = node_for( info ). ENDIF.
       ELSEIF block-kind = 'LOCAL_METH' OR block-kind = 'FORM'.
-        node-object_type = block-kind. node-object_name = block-name. node-physical_include = doc-physical.
-        node-package_name = doc-info-package_name. node-id = |{ block-kind }:{ doc-physical }:{ block-name }|.
+        node = local_node( doc = doc block = block main = main ).
+      ELSEIF block-kind = 'UNKNOWN' AND main IS NOT INITIAL.
+        node = local_caller( doc = doc block = block ).
       ENDIF.
       RETURN.
     ENDLOOP.
@@ -429,7 +463,147 @@ CLASS zcl_ai_call_hierarchy IMPLEMENTATION.
     ENDIF.
   ENDMETHOD.
 
+  METHOD local_node.
+    node-object_type = block-kind.
+    node-object_name = block-name.
+    node-physical_include = doc-physical.
+    node-package_name = doc-info-package_name.
+    node-main_program = main.
+    node-source_status = 'READABLE'.
+    node-id = |{ block-kind }:{ doc-physical }:{ block-name }|.
+    node-source_target = doc-info-source_target.
+    node-source_target-start_line = block-first.
+    node-source_target-end_line = block-last.
+    node-source_target-max_lines = 120.
+  ENDMETHOD.
+
+  METHOD local_full_name.
+    DATA: owner TYPE string, name TYPE string, iface TYPE string, member TYPE string.
+    SPLIT node-object_name AT '=>' INTO owner name.
+    IF name CS '~'.
+      SPLIT name AT '~' INTO iface member.
+      full = '\PR:' && node-main_program && '\TY:' && owner && '\IN:' && iface && '\ME:' && member.
+    ELSE.
+      full = '\PR:' && node-main_program && '\TY:' && owner && '\ME:' && name.
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD local_target.
+    DATA: master TYPE string, owner TYPE string, qualifier TYPE string, iface TYPE string, member TYPE string.
+    FIND REGEX '^\\PR:([^\\]+)\\TY:([^\\]+)(\\IN:([^\\]+))?\\ME:([^\\]+)$' IN full
+      SUBMATCHES master owner qualifier iface member.
+    CHECK sy-subrc = 0 AND master = ctx-master AND ctx-instance IS BOUND.
+    READ TABLE local_bindings INTO DATA(cached) WITH TABLE KEY full_name = full.
+    IF sy-subrc = 0. node = cached-node. RETURN. ENDIF.
+    IF iface IS NOT INITIAL. member = iface && '~' && member. ENDIF.
+    DATA(name) = owner && '=>' && member.
+    DATA: definitions TYPE scr_refs, error TYPE abap_bool, abort TYPE abap_bool.
+    ADD 1 TO binding_queries.
+    IF binding_queries > 192. issue( 'BINDING_LIMIT' ). RETURN. ENDIF.
+    ctx-instance->get_single_ref( EXPORTING p_full_name = full p_grade = cl_abap_compiler=>grade_definition
+      IMPORTING p_result = definitions p_error = error p_abort = abort EXCEPTIONS OTHERS = 1 ).
+    IF sy-subrc <> 0 OR error = abap_true OR abort = abap_true. RETURN. ENDIF.
+    " 编译器也返回 METHODS 声明。必须在活动源码中核对 METHOD 到 ENDMETHOD 的实现区间。
+    LOOP AT definitions INTO DATA(ref) WHERE tag = 'ME'.
+      CHECK ref-statement IS BOUND AND ref-statement->source_info IS BOUND.
+      DATA(physical) = CONV progname( ref-statement->source_info->name ).
+      DATA(kind) = COND string( WHEN physical = ctx-master THEN 'PROG' ELSE 'INCL' ).
+      DATA(part) = load_source( physical = physical kind = kind ).
+      CHECK part IS BOUND AND part->issue IS INITIAL.
+      READ TABLE part->scopes INTO DATA(block) WITH KEY kind = 'LOCAL_METH' name = name first = ref-line.
+      IF sy-subrc <> 0.
+        " 函数组常把 CLASS IMPLEMENTATION 与 METHOD 正文拆到不同 Include。
+        " 此时用编译器的定义引用和物理方法区间共同确认类归属。
+        READ TABLE part->scopes INTO block WITH KEY kind = 'UNKNOWN' name = member first = ref-line.
+        CHECK sy-subrc = 0.
+        block-kind = 'LOCAL_METH'. block-name = name.
+      ENDIF.
+      IF node IS NOT INITIAL AND node-physical_include <> physical.
+        CLEAR node. issue( 'LOCAL_IMPLEMENTATION_AMBIGUOUS' ). EXIT.
+      ENDIF.
+      node = local_node( doc = part->* block = block main = ctx-master ).
+    ENDLOOP.
+    INSERT VALUE #( full_name = full node = node ) INTO TABLE local_bindings.
+  ENDMETHOD.
+
+  METHOD local_caller.
+    DATA(ctx) = compiler_for( doc ).
+    CHECK ctx-instance IS BOUND AND ctx-issue IS INITIAL AND block-name_row > 0.
+    DATA: full TYPE string, error TYPE abap_bool, abort TYPE abap_bool.
+    ctx-instance->get_full_name_for_position( EXPORTING p_include = doc-physical
+      p_line = block-name_row p_column = block-name_col
+      IMPORTING p_full_name = full p_error = error p_abort = abort EXCEPTIONS OTHERS = 1 ).
+    CHECK sy-subrc = 0 AND error IS INITIAL AND abort IS INITIAL.
+    node = local_target( ctx = ctx full = full ).
+    IF node-physical_include <> doc-physical OR node-source_target-start_line <> block-first. CLEAR node. ENDIF.
+  ENDMETHOD.
+
+  METHOD local_root.
+    options-object_name = to_upper( condense( options-object_name ) ).
+    DATA name TYPE string.
+    name = options-object_name.
+    IF options-main_program IS INITIAL OR options-physical_include IS INITIAL
+        OR strlen( options-main_program ) > 40 OR strlen( options-physical_include ) > 40
+        OR options-main_program CA '*+?% ' OR options-physical_include CA '*+?% '.
+      graph-message = 'LOCAL_METH requires the exact main program and physical Include.'.
+      RETURN.
+    ENDIF.
+    IF name IS NOT INITIAL.
+      FIND REGEX '^[A-Z0-9_/]+=>[A-Z0-9_/]+(~[A-Z0-9_/]+)?$' IN name.
+      IF sy-subrc <> 0. graph-message = 'Use LOCAL_CLASS=>METHOD for a local method.'. RETURN. ENDIF.
+    ENDIF.
+    DATA(physical) = CONV progname( options-physical_include ).
+    DATA(lv_master) = CONV progname( options-main_program ).
+    IF physical <> lv_master.
+      SELECT SINGLE include INTO physical FROM d010inc WHERE master = lv_master AND include = physical.
+      IF sy-subrc <> 0.
+        graph-status = 'CONTEXT_UNAVAILABLE'. graph-message = 'SOURCE_OUTSIDE_COMPILER_CONTEXT'. RETURN.
+      ENDIF.
+    ENDIF.
+    DATA(kind) = COND string( WHEN options-main_program = options-physical_include THEN 'PROG' ELSE 'INCL' ).
+    DATA(doc) = load_source( physical = physical kind = kind ).
+    IF doc IS NOT BOUND OR doc->issue IS NOT INITIAL.
+      graph-status = 'SOURCE_UNAVAILABLE'. graph-message = 'The local method source is unavailable in this scope.'. RETURN.
+    ENDIF.
+    current-main_program = options-main_program.
+    current-object_name = name.
+    DATA(ctx) = compiler_for( doc->* ).
+    IF ctx-issue IS NOT INITIAL.
+      graph-status = 'CONTEXT_UNAVAILABLE'. graph-message = ctx-issue. RETURN.
+    ENDIF.
+    IF options-source_line > 0.
+      LOOP AT doc->scopes INTO DATA(block)
+           WHERE first <= options-source_line AND last >= options-source_line
+             AND ( kind = 'LOCAL_METH' OR kind = 'UNKNOWN' ).
+        DATA candidate TYPE ty_node.
+        IF block-kind = 'LOCAL_METH'.
+          candidate = local_node( doc = doc->* block = block main = ctx-master ).
+        ELSE.
+          candidate = local_caller( doc = doc->* block = block ).
+        ENDIF.
+        CHECK candidate IS NOT INITIAL AND ( name IS INITIAL OR name = candidate-object_name ).
+        IF node IS NOT INITIAL.
+          CLEAR node. graph-status = 'AMBIGUOUS'.
+          graph-message = 'Multiple method scopes share this line. Supply the exact method name.'. RETURN.
+        ENDIF.
+        node = candidate.
+      ENDLOOP.
+    ELSE.
+      READ TABLE doc->scopes INTO block WITH KEY kind = 'LOCAL_METH' name = name.
+      IF sy-subrc = 0.
+        node = local_node( doc = doc->* block = block main = ctx-master ).
+      ELSE.
+        node = local_target( ctx = ctx full = local_full_name( current ) ).
+      ENDIF.
+    ENDIF.
+    IF node IS INITIAL OR node-physical_include <> physical.
+      CLEAR node. graph-status = 'NOT_FOUND'.
+      graph-message = 'No verified local method implementation in the specified physical Include.'.
+    ENDIF.
+  ENDMETHOD.
+
   METHOD incoming.
+    IF current-object_type = 'LOCAL_METH'. incoming_local( ). RETURN. ENDIF.
     " 引用工具已经验证了可见性、活动版本、操作数位置和绑定。
     DATA(found) = refs->find_references( VALUE #( object_type = current-object_type object_name = current-object_name
       package_name = options-package_name max_results = options-max_results ) ).
@@ -456,11 +630,61 @@ CLASS zcl_ai_call_hierarchy IMPLEMENTATION.
     ENDIF.
   ENDMETHOD.
 
+  METHOD incoming_local.
+    DATA(physical) = CONV progname( current-physical_include ).
+    DATA(kind) = COND string( WHEN current-physical_include = current-main_program THEN 'PROG' ELSE 'INCL' ).
+    DATA(target_doc) = load_source( physical = physical kind = kind ).
+    IF target_doc IS NOT BOUND OR target_doc->issue IS NOT INITIAL. issue( 'SOURCE_UNAVAILABLE' ). RETURN. ENDIF.
+    DATA(ctx) = compiler_for( target_doc->* ).
+    IF ctx-issue IS NOT INITIAL. issue( ctx-issue ). RETURN. ENDIF.
+    " 对接口声明的调用不能扩展为必然进入某个本地实现。
+    IF current-object_name CS '~'. issue( 'INTERFACE_IMPLEMENTATION_BINDING_UNAVAILABLE' ). ENDIF.
+    DATA: occurrences TYPE scr_refs, error TYPE abap_bool, abort TYPE abap_bool.
+    ADD 1 TO binding_queries.
+    IF binding_queries > 192. issue( 'BINDING_LIMIT' ). RETURN. ENDIF.
+    ctx-instance->get_single_ref( EXPORTING p_full_name = local_full_name( current ) p_grade = cl_abap_compiler=>grade_properties
+      IMPORTING p_result = occurrences p_error = error p_abort = abort EXCEPTIONS OTHERS = 1 ).
+    IF sy-subrc <> 0 OR error = abap_true OR abort = abap_true. issue( 'BINDING_UNAVAILABLE' ). RETURN. ENDIF.
+    LOOP AT occurrences INTO DATA(ref) WHERE tag = 'ME' AND grade <> cl_abap_compiler=>grade_definition.
+      CHECK ref-statement IS BOUND AND ref-statement->source_info IS BOUND.
+      physical = ref-statement->source_info->name.
+      kind = COND #( WHEN physical = ctx-master THEN 'PROG' ELSE 'INCL' ).
+      DATA(doc) = load_source( physical = physical kind = kind ).
+      IF doc IS NOT BOUND. CONTINUE. ENDIF.
+      IF doc->issue IS NOT INITIAL. issue( doc->issue ). CONTINUE. ENDIF.
+      DATA(relation) = zcl_ai_references=>classify_site( ref = ref source = doc->source
+        target = VALUE #( object_type = 'METH' ) ).
+      IF relation = 'DECLARATION_ONLY'. CONTINUE. ENDIF.
+      IF relation IS INITIAL. issue( 'UNVERIFIED_SOURCE_POSITION' ). CONTINUE. ENDIF.
+      DATA(args) = doc->info-source_target.
+      args-start_line = ref-statement->start_line. args-end_line = ref-statement->end_line.
+      DATA(site) = VALUE zcl_ai_references=>ty_hit( relation = relation binding = 'CLASS_DECLARATION'
+        caller_type = doc->info-object_type caller_name = physical package_name = doc->info-package_name
+        start_line = args-start_line end_line = args-end_line operand_line = ref-line operand_column = ref-column + 1
+        read_source_args = args ).
+      DATA(owner) = owner_at( doc = doc->* hit = site main = ctx-master ).
+      IF owner IS INITIAL.
+        issue( 'CALLER_SCOPE_UNRESOLVED' ).
+        owner = VALUE #( id = |UNRESOLVED_CALLER:{ physical }| object_type = 'UNRESOLVED_CALLER'
+          object_name = physical physical_include = physical package_name = doc->info-package_name
+          state = 'CALLER_SCOPE_UNRESOLVED' ).
+      ENDIF.
+      add_site( other = owner hit = site ).
+      IF halted = abap_true. RETURN. ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+
   METHOD outgoing.
-    DATA(doc) = load_source( physical = CONV #( current-physical_include ) kind = 'INCL' ).
+    DATA(kind) = COND string( WHEN current-physical_include = current-main_program THEN 'PROG' ELSE 'INCL' ).
+    DATA(doc) = load_source( physical = CONV #( current-physical_include ) kind = kind ).
     CHECK doc IS BOUND.
     IF doc->issue IS NOT INITIAL. issue( doc->issue ). RETURN. ENDIF.
     READ TABLE doc->scopes INTO DATA(block) WITH KEY kind = current-object_type name = current-object_name.
+    IF sy-subrc <> 0 AND current-object_type = 'LOCAL_METH'.
+      DATA: owner TYPE string, member TYPE string.
+      SPLIT current-object_name AT '=>' INTO owner member.
+      READ TABLE doc->scopes INTO block WITH KEY kind = 'UNKNOWN' name = member first = current-source_target-start_line.
+    ENDIF.
     IF sy-subrc <> 0. issue( 'CALLER_SCOPE_UNRESOLVED' ). RETURN. ENDIF.
     classic_calls( doc = doc->* block = block ).
     IF halted IS INITIAL. method_calls( doc = doc->* block = block ). ENDIF.
@@ -539,13 +763,15 @@ CLASS zcl_ai_call_hierarchy IMPLEMENTATION.
 
   METHOD compiler_for.
     DATA: master TYPE progname, masters TYPE STANDARD TABLE OF progname WITH EMPTY KEY, inactive TYPE progname.
-    IF unit_master IS NOT INITIAL.
-      master = unit_master.
+    DATA(context_main) = unit_master.
+    IF context_main IS INITIAL. context_main = current-main_program. ENDIF.
+    IF context_main IS NOT INITIAL.
+      master = context_main.
       IF doc-physical <> master.
         IF doc-info-owner_type = 'CLAS' AND cl_oo_classname_service=>get_classpool_name( CONV #( doc-info-owner_name ) ) = master.
           " 活动类元数据已经把此物理 Include 归到本类。
         ELSE.
-          SELECT SINGLE master INTO inactive FROM d010inc WHERE master = unit_master AND include = doc-physical.
+          SELECT SINGLE master INTO inactive FROM d010inc WHERE master = context_main AND include = doc-physical.
           IF sy-subrc <> 0. context-issue = 'SOURCE_OUTSIDE_COMPILER_CONTEXT'. RETURN. ENDIF.
           CLEAR inactive.
         ENDIF.
@@ -633,21 +859,27 @@ CLASS zcl_ai_call_hierarchy IMPLEMENTATION.
           IF sy-subrc <> 0 OR next IS INITIAL OR next = full. EXIT. ENDIF.
           full = next.
         ENDDO.
-        FIND REGEX '^\\TY:([^\\]+)\\IN:([^\\]+)\\ME:([^\\]+)$' IN full SUBMATCHES owner iface member.
-        IF sy-subrc = 0. member = iface && '~' && member.
-        ELSE.
-          FIND REGEX '^\\TY:([^\\]+)\\ME:([^\\]+)$' IN full SUBMATCHES owner member.
-          IF sy-subrc <> 0.
-            IF unit_master IS INITIAL OR full NP '\PR:*'. issue( 'LOCAL_OR_UNRESOLVED_METHOD_TARGET' ). ENDIF.
-            CONTINUE.
-          ENDIF.
-        ENDIF.
-        DATA(target) = identify( kind = 'METH' name = owner && '=>' && member ).
-        IF target IS INITIAL. issue( 'METHOD_TARGET_UNAVAILABLE' ). CONTINUE. ENDIF.
+        DATA(other) = VALUE ty_node( ).
         DATA(binding) = CONV string( 'CLASS_DECLARATION' ).
-        IF target-owner_type = 'INTF'. binding = 'INTERFACE_DECLARATION'. ENDIF.
+        IF full CP '\PR:*'.
+          " 依赖、SQL 等共用的单元扫描保持原有输出，只扩展调用图。
+          IF unit_doc IS BOUND. CONTINUE. ENDIF.
+          other = local_target( ctx = ctx full = full ).
+          IF other IS INITIAL. issue( 'LOCAL_OR_UNRESOLVED_METHOD_TARGET' ). CONTINUE. ENDIF.
+        ELSE.
+          FIND REGEX '^\\TY:([^\\]+)\\IN:([^\\]+)\\ME:([^\\]+)$' IN full SUBMATCHES owner iface member.
+          IF sy-subrc = 0. member = iface && '~' && member.
+          ELSE.
+            FIND REGEX '^\\TY:([^\\]+)\\ME:([^\\]+)$' IN full SUBMATCHES owner member.
+            IF sy-subrc <> 0. issue( 'LOCAL_OR_UNRESOLVED_METHOD_TARGET' ). CONTINUE. ENDIF.
+          ENDIF.
+          DATA(target) = identify( kind = 'METH' name = owner && '=>' && member ).
+          IF target IS INITIAL. issue( 'METHOD_TARGET_UNAVAILABLE' ). CONTINUE. ENDIF.
+          IF target-owner_type = 'INTF'. binding = 'INTERFACE_DECLARATION'. ENDIF.
+          other = node_for( target ).
+        ENDIF.
         DATA(args) = doc-info-source_target. args-start_line = ref-statement->start_line. args-end_line = ref-statement->end_line.
-        add_site( other = node_for( target ) hit = VALUE #( relation = relation binding = binding caller_type = doc-info-object_type
+        add_site( other = other hit = VALUE #( relation = relation binding = binding caller_type = doc-info-object_type
           caller_name = doc-physical package_name = doc-info-package_name start_line = args-start_line end_line = args-end_line
           operand_line = ref-line operand_column = ref-column + 1 read_source_args = args ) ).
         IF halted = abap_true. RETURN. ENDIF.

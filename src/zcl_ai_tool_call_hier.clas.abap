@@ -10,11 +10,22 @@ CLASS zcl_ai_tool_call_hier IMPLEMENTATION.
     DATA input TYPE zcl_ai_call_hierarchy=>ty_input.
     DATA desc TYPE zif_llm_tool_parser=>def_description.
     result-name = 'GET_CALL_HIERARCHY'. result-type = zif_llm_tool=>type_function.
-    result-description = 'Trace static callers or callees in one request. Edges always point caller to callee. '
-      && 'Each site has active source coordinates and read_source_args. Report coverage issues and declaration-only leaves.'.
+    result-description = 'Trace static calls. Edges point caller to callee. Each site has active source coordinates and read_source_args. '
+      && 'For local methods use LOCAL_METH with the main program, physical source, and either the exact method name or a source line inside it.'.
     result-parameters-data_desc ?= cl_abap_typedescr=>describe_by_data( input ).
-    desc-fieldname = 'object_type'. desc-description = 'METH, FUNC, or PROG for incoming static SUBMIT only.'. APPEND desc TO result-parameters-descriptions.
-    desc-fieldname = 'object_name'. desc-description = 'Exact global name. Method format: OWNER=>METHOD or CLASS=>INTERFACE~METHOD.'. APPEND desc TO result-parameters-descriptions.
+    desc-fieldname = 'object_type'. desc-description = 'METH, LOCAL_METH, FUNC, or PROG for incoming static SUBMIT only.'. APPEND desc TO result-parameters-descriptions.
+    desc-fieldname = 'object_name'.
+    desc-description = 'Exact name. Method format: OWNER=>METHOD or CLASS=>INTERFACE~METHOD. Empty for LOCAL_METH located by source_line.'.
+    APPEND desc TO result-parameters-descriptions.
+    desc-fieldname = 'main_program'.
+    desc-description = 'Exact active main program for LOCAL_METH only. Otherwise empty.'.
+    APPEND desc TO result-parameters-descriptions.
+    desc-fieldname = 'physical_include'.
+    desc-description = 'Exact physical source containing the LOCAL_METH implementation. Use the main program if it contains the method. Otherwise empty.'.
+    APPEND desc TO result-parameters-descriptions.
+    desc-fieldname = 'source_line'.
+    desc-description = 'For LOCAL_METH, a physical source line inside the method. Useful with a search hit or READ_SOURCE line. Otherwise zero.'.
+    APPEND desc TO result-parameters-descriptions.
     desc-fieldname = 'direction'. desc-description = 'INCOMING for callers, OUTGOING for callees.'. APPEND desc TO result-parameters-descriptions.
     desc-fieldname = 'package_name'. desc-description = 'Exact package of the physical calling statement in either direction. Empty means all visible.'. APPEND desc TO result-parameters-descriptions.
     desc-fieldname = 'depth'. desc-description = 'Levels in a single request: 1 by default, 2 maximum.'. APPEND desc TO result-parameters-descriptions.

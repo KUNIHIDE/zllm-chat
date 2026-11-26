@@ -14,6 +14,8 @@ CLASS zcl_ai_tool_search_source DEFINITION
         object_type     TYPE string,
         scope           TYPE string,
         package_name    TYPE string,
+        main_program    TYPE string,
+        physical_include TYPE string,
         max_results     TYPE i,
         context_before  TYPE i,
         context_after   TYPE i,
@@ -35,7 +37,10 @@ CLASS zcl_ai_tool_search_source DEFINITION
         package_name    TYPE string,
         read_objects    TYPE i,
         failed_objects  TYPE i,
+        unavailable_objects TYPE i,
         stop_reason     TYPE string,
+        main_program    TYPE string,
+        physical_include TYPE string,
       END OF ty_output.
 
   PRIVATE SECTION.
@@ -129,6 +134,8 @@ CLASS ZCL_AI_TOOL_SEARCH_SOURCE IMPLEMENTATION.
         iv_object_type    = ls_input-object_type
         iv_scope          = ls_input-scope
         iv_package        = ls_input-package_name
+        iv_main_program   = ls_input-main_program
+        iv_physical_include = ls_input-physical_include
         iv_max_results    = ls_input-max_results
         iv_context_before = ls_input-context_before
         iv_context_after  = ls_input-context_after
@@ -236,7 +243,7 @@ CLASS ZCL_AI_TOOL_SEARCH_SOURCE IMPLEMENTATION.
       'scope'.
 
     ls_description-description =
-      'CUSTOMER (default), Z, Y or ALL. Function-group includes follow the owning group name.'.
+      'CUSTOMER, Z, Y or ALL. Empty defaults to ALL with a source anchor and CUSTOMER otherwise.'.
 
     APPEND ls_description
       TO ls_parameters-descriptions.
@@ -253,6 +260,12 @@ CLASS ZCL_AI_TOOL_SEARCH_SOURCE IMPLEMENTATION.
     APPEND ls_description
       TO ls_parameters-descriptions.
 
+    APPEND VALUE #( fieldname = 'main_program' description =
+      'Exact known main program. Searches it and its physical Includes. Empty means no main-program anchor.' )
+      TO ls_parameters-descriptions.
+    APPEND VALUE #( fieldname = 'physical_include' description =
+      'Exact physical Include. If paired with main_program, must belong to it. Use empty when unknown.' )
+      TO ls_parameters-descriptions.
 
     CLEAR ls_description.
 
@@ -308,7 +321,7 @@ CLASS ZCL_AI_TOOL_SEARCH_SOURCE IMPLEMENTATION.
     result-description =
       'Searches SAP ABAP source code and returns object, include, line number, '
       && 'matching source line and surrounding source context. '
-      && 'Use this when the exact object is unknown.'.
+      && 'When the main program or Include is known, search within that anchor first. Each hit includes read_source_args.'.
 
     result-type =
       zif_llm_tool=>type_function.
