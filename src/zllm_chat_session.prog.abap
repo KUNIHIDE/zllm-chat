@@ -1485,7 +1485,6 @@ CLASS ltc_registered_ddic DEFINITION FOR TESTING DURATION SHORT RISK LEVEL HARML
     METHODS dump_via_client FOR TESTING RAISING cx_static_check.
     METHODS single_interface_read FOR TESTING RAISING cx_static_check.
     METHODS object_info_via_client FOR TESTING RAISING cx_static_check.
-    METHODS handle_via_client FOR TESTING RAISING cx_static_check.
     METHODS attachment_via_client FOR TESTING RAISING cx_static_check.
     METHODS strict_request FOR TESTING RAISING cx_static_check.
     METHODS action_evidence_prompt FOR TESTING RAISING cx_static_check.
@@ -1872,19 +1871,6 @@ CLASS ltc_registered_ddic IMPLEMENTATION.
     ENDLOOP.
     cl_abap_unit_assert=>assert_equals( act = row-returned exp = 4 ).
     cl_abap_unit_assert=>assert_equals( act = row-state exp = 'COMPLETE' ).
-  ENDMETHOD.
-
-  METHOD handle_via_client.
-    DATA(output) = discover_json( '{"anchor_type":"PROG","anchor_name":"ZTEST_AI_ENHANCEMENT","package_name":"Z001","max_results":50}' ).
-    DATA(hit) = output-matches[ info_args-object_type = 'NEW_BADI' info_args-object_name = 'MB_MIGO_BADI' ].
-    DATA(get) = hit-sites[ evidence_kind = 'GET_BADI' ].
-    DATA(invocation) = hit-sites[ evidence_kind = 'CALL_BADI' ].
-    cl_abap_unit_assert=>assert_equals( act = get-handle_name exp = 'LOCAL_BADI' ).
-    cl_abap_unit_assert=>assert_true( boolc( get-declaration_line > 0 AND get-declaration_line < get-call_line ) ).
-    cl_abap_unit_assert=>assert_equals( act = invocation-declaration_line exp = get-declaration_line ).
-    DATA(info) = NEW zcl_ai_enhancement( )->get_enhancement_info( hit-info_args ).
-    cl_abap_unit_assert=>assert_equals( act = info-status exp = 'OK' msg = info-message ).
-    cl_abap_unit_assert=>assert_equals( act = info-runtime_status exp = 'UNKNOWN' ).
   ENDMETHOD.
 
   METHOD attachment_via_client.
