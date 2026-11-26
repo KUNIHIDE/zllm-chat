@@ -18,11 +18,16 @@ CLASS lcl_chat_session DEFINITION.
     CONSTANTS gc_max_tool_rounds TYPE i VALUE 5.
     CONSTANTS gc_preview_lines TYPE i VALUE 120.
     DATA mo_client TYPE REF TO zif_llm_client.
+    DATA mo_info_tool TYPE REF TO zif_llm_tool.
+    DATA mo_read_tool TYPE REF TO zif_llm_tool.
 
-    METHODS preview_name IMPORTING iv_prompt TYPE string RETURNING VALUE(rv_name) TYPE string.
-    METHODS send_preview IMPORTING iv_prompt TYPE string iv_name TYPE string RETURNING VALUE(rv_error) TYPE string.
-    METHODS run_preview_tool IMPORTING iv_tool TYPE string ir_args TYPE REF TO data
-                             RETURNING VALUE(rr_output) TYPE REF TO data RAISING zcx_llm_validation cx_uuid_error.
+    METHODS source_intent IMPORTING it_calls TYPE zllm_tool_calls RETURNING VALUE(rv_intent) TYPE string.
+    METHODS read_preview IMPORTING iv_call_id TYPE string RETURNING VALUE(rv_read) TYPE abap_bool
+                         RAISING zcx_llm_validation cx_uuid_error.
+    METHODS explain_implementation RETURNING VALUE(rv_error) TYPE string RAISING zcx_llm_validation.
+    METHODS read_first_page IMPORTING ir_args TYPE REF TO zcl_ai_tool_read_source=>ty_input
+                            RETURNING VALUE(rr_page) TYPE REF TO zcl_ai_tool_read_source=>ty_output
+                            RAISING zcx_llm_validation cx_uuid_error.
     METHODS summarize IMPORTING iv_empty_text TYPE string RETURNING VALUE(rv_error) TYPE string RAISING zcx_llm_validation.
     METHODS response_error IMPORTING iv_stage TYPE string
                                      is_response TYPE zllm_response
@@ -45,8 +50,8 @@ CLASS lcl_chat_session IMPLEMENTATION.
 
     TRY.
         lo_new = create_client( ).
-        CREATE OBJECT lo_tool TYPE zcl_ai_tool_read_source.
-        lo_new->add_tool( tool = lo_tool tool_choice = zif_llm_client=>tool_choice_auto ).
+        DATA(lo_reader) = NEW zcl_ai_tool_read_source( ).
+        lo_new->add_tool( tool = lo_reader tool_choice = zif_llm_client=>tool_choice_auto ).
         CREATE OBJECT lo_tool TYPE zcl_ai_tool_search_source.
         lo_new->add_tool( tool = lo_tool tool_choice = zif_llm_client=>tool_choice_auto ).
         CREATE OBJECT lo_tool TYPE zcl_ai_tool_read_ddic.
@@ -82,8 +87,8 @@ CLASS lcl_chat_session IMPLEMENTATION.
         CREATE OBJECT lo_tool TYPE zcl_ai_tool_check_syntax.
         lo_new->add_tool( tool = lo_tool tool_choice = zif_llm_client=>tool_choice_auto ).
 
-        CREATE OBJECT lo_tool TYPE zcl_ai_tool_get_obj_info.
-        lo_new->add_tool( tool = lo_tool tool_choice = zif_llm_client=>tool_choice_auto ).
+        DATA(lo_info) = NEW zcl_ai_tool_get_obj_info( ).
+        lo_new->add_tool( tool = lo_info tool_choice = zif_llm_client=>tool_choice_auto ).
 
         CREATE OBJECT lo_tool TYPE zcl_ai_tool_find_enhancement.
         lo_new->add_tool( tool = lo_tool tool_choice = zif_llm_client=>tool_choice_auto ).
@@ -110,7 +115,11 @@ CLASS lcl_chat_session IMPLEMENTATION.
           && `more_logs 为 UNKNOWN 表示未确认是否还有可见日志。逐个报告 message_status，LIMIT 和 LOAD_LIMIT 表示消息未读全。可选字符串缺省传空，数值传 0 使用默认上限。`
           && `SM37 用 READ_JOB，仅限当前客户端中当前用户调度的作业。用精确作业名列出运行，指定八位 job_count 才有步骤。若要求其他用户的作业，说明范围限制。`
           && `SE09、SE10 用 READ_TRANSPORT。返回指定请求或任务自身的对象，子任务对象要按任务号查询。more_tasks、more_objects 和 more_jobs 是各清单的截断标记。`
-          && `“帮我看看、看一下”加单个对象名默认为简要概览：类型未知先 GET_OBJECT_INFO，只有唯一可读目标才预览开头最多 120 行；按实际读取行号和总行数说明范围，然后回答。`
+          && `根据本轮提问和对话上下文判断用户要的答案。了解单个源码对象时，首轮单独调用 GET_OBJECT_INFO，并用 source_intent 表达目的。对象不明确先澄清。`
+          && `想了解整体用途、职责或大致结构，填 OVERVIEW。系统会读取开头最多 120 行；只根据已读行概括并标明范围。`
+          && `想知道对象具体怎样工作或某段业务行为如何实现，填 IMPLEMENTATION。系统先提供一页活动源码。已有证据足够就直接解释；遇到声明或转发时按已见的入口、方法或 Include 定向回读。`
+          && `实现分析补读最多两轮，每次选能直接回答问题的小范围；仍未见正文，说明已读位置和缺少的依据。接口和抽象方法只有声明时不能推断运行时实现。`
+          && `只问身份、包或元数据时 source_intent 传空。多对象或明确要查 SQL、语法、引用等专项时优先使用相应工具。`
           && `同名候选先请用户选类型。只有声明、不可读或没有可见源码对象时，说明此次查询范围。预览、程序名后缀或对象所在包都不表示用户要求依赖、SQL、语法、引用或调用关系分析。`
           && `用户明确说“读取程序 X”时直接用 READ_SOURCE；明确要求全文、行号或专项分析时按其要求执行。用户未指定包时不要用对象所属包代替查询范围。`
           && `分析一个可执行报表或全局类直接依赖什么，用 ANALYZE_DEPENDENCY。类型填 PROG 或 CLAS，package_name 限定源码所在包，不限包传空，max_results 默认 30。`
@@ -171,6 +180,8 @@ CLASS lcl_chat_session IMPLEMENTATION.
 
         " 新客户端准备好之后才接管会话，任何一步失败都保留原历史。
         mo_client = lo_new.
+        mo_info_tool = lo_info.
+        mo_read_tool = lo_reader.
         registered_tools = lv_names.
       CATCH cx_root INTO lx_error.
         rv_error = lx_error->get_text( ).
@@ -196,69 +207,88 @@ CLASS lcl_chat_session IMPLEMENTATION.
     ENDIF.
   ENDMETHOD.
 
-  METHOD preview_name.
-    " 限定整句为简短查看请求及单一技术名；保留带行号、包名、多个对象或分析要求的原文给模型。
-    DATA(text) = to_upper( iv_prompt ).
-    REPLACE FIRST OCCURRENCE OF REGEX '^[[:space:]]*(请[[:space:]]*)?(帮我[[:space:]]*)?(简单[[:space:]]*)?(看看|看一下|看一看|看下)[[:space:]]*'
-      IN text WITH ''.
-    IF sy-subrc <> 0. RETURN. ENDIF.
-    FIND REGEX '^([ZY][A-Z0-9_]+|CL_[A-Z0-9_]+|IF_[A-Z0-9_]+|/[A-Z0-9_]+/[A-Z][A-Z0-9_]*)[[:space:]]*[。？！.!?]?[[:space:]]*$'
-      IN text SUBMATCHES rv_name.
-    IF sy-subrc <> 0 OR strlen( rv_name ) > 40. CLEAR rv_name. ENDIF.
+  METHOD source_intent.
+    " 混合批次按模型请求逐项执行；只有单对象请求才采用专门的源码阅读流程。
+    CHECK lines( it_calls ) = 1.
+    DATA(call) = it_calls[ 1 ].
+    CHECK call-function-name = 'GET_OBJECT_INFO' AND call-function-arguments IS BOUND.
+    FIELD-SYMBOLS <args> TYPE zcl_ai_tool_get_obj_info=>ty_input.
+    ASSIGN call-function-arguments->* TO <args>.
+    CHECK sy-subrc = 0.
+    DATA(intent) = to_upper( <args>-source_intent ).
+    CONDENSE intent.
+    IF intent = 'OVERVIEW' OR intent = 'IMPLEMENTATION'. rv_intent = intent. ENDIF.
   ENDMETHOD.
 
-  METHOD run_preview_tool.
-    " 客户端 execute_tool 只认识模型上次响应里的 ID。本地选定的调用按相同协议写入历史。
-    DATA(tools) = mo_client->get_tools( ).
-    LOOP AT tools INTO DATA(adapter).
-      DATA(details) = adapter->get_tool_details( ).
-      IF details-name <> iv_tool. CONTINUE. ENDIF.
-      DATA call TYPE zllm_tool_call.
-      call-id = cl_system_uuid=>create_uuid_c32_static( ).
-      call-type = zif_llm_tool=>type_function.
-      call-function-name = iv_tool.
-      call-function-arguments = ir_args.
-      call-function-json_response = zcl_llm_common=>to_json( data = ir_args compress = abap_false ).
-      DATA request TYPE zllm_msg.
-      request-role = zif_llm_client=>role_assistant.
-      APPEND call TO request-tool_calls.
-      mo_client->add_message( request ).
-      DATA(result) = adapter->execute( data = ir_args tool_call_id = call-id ).
-      IF result-tool_call_id <> call-id OR result-name <> iv_tool OR result-data IS NOT BOUND.
-        RAISE EXCEPTION TYPE zcx_llm_validation EXPORTING textid = zcx_llm_validation=>tool_call_not_found attr1 = call-id.
-      ENDIF.
-      mo_client->add_tool_result( adapter ).
-      rr_output = result-data.
-      RETURN.
-    ENDLOOP.
-    RAISE EXCEPTION TYPE zcx_llm_validation EXPORTING textid = zcx_llm_validation=>tool_not_found attr1 = iv_tool.
-  ENDMETHOD.
-
-  METHOD send_preview.
-    DATA(before) = mo_client->get_messages( ).
-    TRY.
-        mo_client->add_message( VALUE #( role = zif_llm_client=>role_user content = iv_prompt ) ).
-        RAISE EVENT progress EXPORTING iv_text = '正在识别 SAP 对象并读取源码概览……'.
-        DATA info TYPE REF TO zcl_ai_repository=>ty_info_result.
-        info ?= run_preview_tool( iv_tool = 'GET_OBJECT_INFO' ir_args = NEW zcl_ai_repository=>ty_info_input( object_name = iv_name ) ).
-        IF info->status = 'OK' AND lines( info->objects ) = 1.
-          DATA(object) = info->objects[ 1 ].
-          IF object-source_status = 'READABLE' AND object-source_target-object_name IS NOT INITIAL.
-            run_preview_tool( iv_tool = 'READ_SOURCE' ir_args = NEW zcl_ai_tool_read_source=>ty_input(
-              object_type = object-source_target-object_type object_name = object-source_target-object_name
-              start_line = 1 end_line = gc_preview_lines max_lines = gc_preview_lines ) ).
-          ENDIF.
-        ENDIF.
-        RAISE EVENT progress EXPORTING iv_text = '正在根据已查到的对象和读取范围生成概览……'.
-        rv_error = summarize( '模型没有返回对象概览正文。' ).
-      CATCH cx_root INTO DATA(error).
-        rv_error = '生成对象概览失败：' && error->get_text( ).
-    ENDTRY.
-    IF rv_error IS NOT INITIAL.
-      " 查询和汇总是一轮用户操作；失败后可直接重试，保留以前的消息和系统提示。
-      mo_client->clear_messages( ).
-      mo_client->add_messages( before ).
+  METHOD read_first_page.
+    " 系统按已确认的定位读取首段；与模型发起的调用一样，在历史中保留请求、参数和结果。
+    DATA call TYPE zllm_tool_call.
+    call-id = cl_system_uuid=>create_uuid_c32_static( ).
+    call-type = zif_llm_tool=>type_function.
+    call-function-name = 'READ_SOURCE'.
+    call-function-arguments = ir_args.
+    call-function-json_response = zcl_llm_common=>to_json( data = ir_args compress = abap_false ).
+    DATA request TYPE zllm_msg.
+    request-role = zif_llm_client=>role_assistant.
+    APPEND call TO request-tool_calls.
+    mo_client->add_message( request ).
+    DATA(result) = mo_read_tool->execute( data = ir_args tool_call_id = call-id ).
+    IF result-tool_call_id <> call-id OR result-name <> call-function-name OR result-data IS NOT BOUND.
+      RAISE EXCEPTION TYPE zcx_llm_validation EXPORTING textid = zcx_llm_validation=>tool_call_not_found attr1 = call-id.
     ENDIF.
+    mo_client->add_tool_result( mo_read_tool ).
+    rr_page ?= result-data.
+  ENDMETHOD.
+
+  METHOD read_preview.
+    " 用刚执行的请求 ID 核对结果，避免拿到适配器上一轮缓存的对象。
+    DATA(result) = mo_info_tool->get_result( ).
+    IF result-tool_call_id <> iv_call_id OR result-data IS NOT BOUND.
+      RAISE EXCEPTION TYPE zcx_llm_validation EXPORTING textid = zcx_llm_validation=>tool_call_not_found attr1 = iv_call_id.
+    ENDIF.
+    DATA info TYPE REF TO zcl_ai_repository=>ty_info_result.
+    info ?= result-data.
+    CHECK info->status = 'OK' AND lines( info->objects ) = 1.
+    DATA(object) = info->objects[ 1 ].
+    CHECK object-source_status = 'READABLE' AND object-source_target-object_name IS NOT INITIAL.
+    DATA(page) = read_first_page( NEW zcl_ai_tool_read_source=>ty_input(
+      object_type = object-source_target-object_type object_name = object-source_target-object_name
+      start_line = 1 end_line = gc_preview_lines max_lines = gc_preview_lines ) ).
+    rv_read = boolc( page->status = 'OK' AND page->returned_lines > 0 ).
+  ENDMETHOD.
+
+  METHOD explain_implementation.
+    " 已拿到首段源码。仅向模型开放定位和读取工具；原会话的注册顺序及对象实例都需恢复。
+    DATA(all_tools) = mo_client->get_tools( ).
+    DATA source_tools TYPE zllm_tools.
+    APPEND mo_read_tool TO source_tools.
+    APPEND mo_info_tool TO source_tools.
+    TRY.
+        mo_client->clear_tools( ).
+        mo_client->add_tools( source_tools ).
+        DO 2 TIMES.
+          DATA(response) = mo_client->execute( auto_add_response = abap_true auto_retries = 0 ).
+          IF response-success <> abap_true.
+            rv_error = response_error( iv_stage = '实现分析失败' is_response = response ).
+            EXIT.
+          ENDIF.
+          IF response-choice-tool_calls IS INITIAL.
+            IF response-choice-message-content IS INITIAL. rv_error = '模型没有返回实现说明正文。'. ENDIF.
+            EXIT.
+          ENDIF.
+          LOOP AT response-choice-tool_calls INTO DATA(call).
+            mo_client->execute_tool( call-id ).
+          ENDLOOP.
+        ENDDO.
+        IF rv_error IS INITIAL AND response-choice-tool_calls IS NOT INITIAL.
+          rv_error = summarize( '模型没有返回实现说明正文。' ).
+        ENDIF.
+      CLEANUP.
+        mo_client->clear_tools( ).
+        mo_client->add_tools( all_tools ).
+    ENDTRY.
+    mo_client->clear_tools( ).
+    mo_client->add_tools( all_tools ).
   ENDMETHOD.
 
   METHOD summarize.
@@ -299,12 +329,6 @@ CLASS lcl_chat_session IMPLEMENTATION.
       ENDIF.
     ENDIF.
 
-    DATA(name) = preview_name( iv_prompt ).
-    IF name IS NOT INITIAL.
-      rv_error = send_preview( iv_prompt = iv_prompt iv_name = name ).
-      RETURN.
-    ENDIF.
-
     TRY.
         lt_before = mo_client->get_messages( ).
         lv_stage = '首次模型请求失败'.
@@ -326,6 +350,24 @@ CLASS lcl_chat_session IMPLEMENTATION.
           LOOP AT ls_response-choice-tool_calls INTO ls_call.
             mo_client->execute_tool( ls_call-id ).
           ENDLOOP.
+          IF lv_rounds = 1.
+            DATA(intent) = source_intent( ls_response-choice-tool_calls ).
+            IF intent IS NOT INITIAL.
+              DATA(read_ok) = read_preview( ls_call-id ).
+              lv_stage = '源码答复失败'.
+              RAISE EVENT progress EXPORTING iv_text = '正在根据活动源码回答……'.
+              IF intent = 'IMPLEMENTATION' AND read_ok = abap_true.
+                rv_error = explain_implementation( ).
+              ELSE.
+                rv_error = summarize( '模型没有返回对象说明正文。' ).
+              ENDIF.
+              IF rv_error IS NOT INITIAL.
+                mo_client->clear_messages( ).
+                mo_client->add_messages( lt_before ).
+              ENDIF.
+              RETURN.
+            ENDIF.
+          ENDIF.
           CLEAR lv_batch_open.
           lv_stage = '工具结果回传失败'.
           RAISE EVENT progress EXPORTING
@@ -358,6 +400,10 @@ CLASS lcl_test_client DEFINITION FOR TESTING.
   PUBLIC SECTION.
     INTERFACES zif_llm_client.
     METHODS constructor.
+    " 预先指定模型某一次响应中的工具请求；模拟器完全不分析用户措辞。
+    METHODS plan_call IMPORTING at_call TYPE i name TYPE string args TYPE REF TO data.
+    METHODS plan_lookup IMPORTING at_call TYPE i name TYPE string intent TYPE string DEFAULT ''.
+    DATA offered_at_call TYPE string_table.
     DATA rounds_left TYPE i.
     DATA tool_choice TYPE string.
     DATA summary_calls TYPE i.
@@ -371,44 +417,97 @@ CLASS lcl_test_client DEFINITION FOR TESTING.
     DATA tools TYPE zllm_tools.
   PRIVATE SECTION.
     DATA history TYPE REF TO zcl_llm_chat_request.
+    TYPES: BEGIN OF ty_planned, at_call TYPE i, tool_call TYPE zllm_tool_call, END OF ty_planned.
+    DATA planned TYPE STANDARD TABLE OF ty_planned WITH EMPTY KEY.
+    DATA current_calls TYPE zllm_tool_calls.
 ENDCLASS.
 CLASS lcl_test_client IMPLEMENTATION.
   METHOD constructor.
     DATA request TYPE zllm_request.
     CREATE OBJECT history EXPORTING request = request.
   ENDMETHOD.
+  METHOD plan_call.
+    DATA step TYPE ty_planned.
+    step-at_call = at_call.
+    step-tool_call-id = |model-{ at_call }-{ lines( planned ) + 1 }|.
+    step-tool_call-type = zif_llm_tool=>type_function.
+    step-tool_call-function-name = name.
+    step-tool_call-function-arguments = args.
+    step-tool_call-function-json_response = zcl_llm_common=>to_json( data = args compress = abap_false ).
+    APPEND step TO planned.
+  ENDMETHOD.
+  METHOD plan_lookup.
+    plan_call( at_call = at_call name = 'GET_OBJECT_INFO' args = NEW zcl_ai_tool_get_obj_info=>ty_input(
+      object_name = name source_intent = intent ) ).
+  ENDMETHOD.
   METHOD zif_llm_client~execute.
     DATA ls_call TYPE zllm_tool_call.
     ADD 1 TO model_calls.
+    DATA offered TYPE string_table.
+    LOOP AT tools INTO DATA(adapter).
+      DATA(details) = adapter->get_tool_details( ).
+      APPEND details-name TO offered.
+    ENDLOOP.
+    SORT offered.
+    DATA names TYPE string.
+    CONCATENATE LINES OF offered INTO names SEPARATED BY space.
+    APPEND names TO offered_at_call.
     IF model_calls = fail_call OR pending <> 0.
       response-error-http_code = 503.
       RETURN.
     ENDIF.
     response-success = abap_true.
+    IF user_message IS NOT INITIAL.
+      history->add_message( VALUE #( role = zif_llm_client=>role_user content = user_message ) ).
+    ENDIF.
     IF tool_choice = zif_llm_client=>tool_choice_none.
       ADD 1 TO summary_calls.
       response-choice-message-role = zif_llm_client=>role_assistant.
       response-choice-message-content = '根据已有工具结果作答。'.
       RETURN.
     ENDIF.
-    IF rounds_left > 0.
+    CLEAR current_calls.
+    LOOP AT planned INTO DATA(step) WHERE at_call = model_calls.
+      APPEND step-tool_call TO current_calls.
+    ENDLOOP.
+    IF current_calls IS NOT INITIAL.
+      response-choice-tool_calls = current_calls.
+    ELSEIF rounds_left > 0.
       SUBTRACT 1 FROM rounds_left.
       ls_call-id = 'one'.
       APPEND ls_call TO response-choice-tool_calls.
       ls_call-id = 'two'.
       APPEND ls_call TO response-choice-tool_calls.
-      IF auto_add_response = abap_true.
-        pending = 2.
-      ENDIF.
-    ELSEIF auto_add_response = abap_true.
-      ADD 1 TO answers.
+    ENDIF.
+    response-choice-message-role = zif_llm_client=>role_assistant.
+    response-choice-message-tool_calls = response-choice-tool_calls.
+    IF response-choice-tool_calls IS INITIAL.
+      response-choice-message-content = '根据这次查到的范围作答。'.
+    ENDIF.
+    IF auto_add_response = abap_true.
+      history->add_choice( response-choice ).
+      pending = lines( response-choice-tool_calls ).
+      IF pending = 0. ADD 1 TO answers. ENDIF.
     ENDIF.
   ENDMETHOD.
   METHOD zif_llm_client~execute_tool.
     IF fail_tool = abap_true AND tool_call_id = 'two'.
       RAISE EXCEPTION TYPE zcx_llm_validation.
     ENDIF.
-    SUBTRACT 1 FROM pending.
+    READ TABLE current_calls WITH KEY id = tool_call_id INTO DATA(call).
+    IF sy-subrc = 0.
+      DATA found TYPE abap_bool.
+      LOOP AT tools INTO DATA(adapter).
+        DATA(details) = adapter->get_tool_details( ).
+        IF details-name <> call-function-name. CONTINUE. ENDIF.
+        adapter->execute( data = call-function-arguments tool_call_id = tool_call_id ).
+        history->add_tool_result( adapter ).
+        found = abap_true.
+        EXIT.
+      ENDLOOP.
+      IF found = abap_false. RAISE EXCEPTION TYPE zcx_llm_validation. ENDIF.
+    ENDIF.
+    IF pending > 0. SUBTRACT 1 FROM pending. ENDIF.
     ADD 1 TO tool_calls.
   ENDMETHOD.
   METHOD zif_llm_client~add_choice.
@@ -439,6 +538,8 @@ CLASS lcl_test_client IMPLEMENTATION.
     ENDIF.
   ENDMETHOD.
   METHOD zif_llm_client~add_tools.
+    APPEND LINES OF tools TO me->tools.
+    me->tool_choice = tool_choice.
   ENDMETHOD.
   METHOD zif_llm_client~get_tools.
     result = me->tools.
@@ -452,6 +553,7 @@ CLASS lcl_test_client IMPLEMENTATION.
   METHOD zif_llm_client~execute_tools.
   ENDMETHOD.
   METHOD zif_llm_client~clear_tools.
+    CLEAR tools.
   ENDMETHOD.
   METHOD zif_llm_client~set_structured_output.
   ENDMETHOD.
@@ -489,6 +591,12 @@ CLASS ltc_session DEFINITION FOR TESTING DURATION SHORT RISK LEVEL HARMLESS.
     METHODS preview_unknown FOR TESTING.
     METHODS preview_retries_cleanly FOR TESTING.
     METHODS explicit_requests_use_model FOR TESTING.
+    METHODS implementation_follows_source FOR TESTING.
+    METHODS mixed_batch_is_preserved FOR TESTING.
+    METHODS later_lookup_stays_ordinary FOR TESTING.
+    METHODS declaration_has_no_body FOR TESTING.
+    METHODS same_prompt_different_plan FOR TESTING.
+    METHODS implementation_read_budget FOR TESTING.
 ENDCLASS.
 CLASS ltc_session IMPLEMENTATION.
   METHOD setup.
@@ -551,7 +659,8 @@ CLASS ltc_session IMPLEMENTATION.
   ENDMETHOD.
   METHOD preview_reads_one_page.
     " 用本项目内超过 120 行的 Include 验证真实工具、GUI 同源的参数 JSON 及调用 ID。
-    DATA(prompt) = |请帮我看一下{ cl_abap_char_utilities=>newline }zllm_chat_session。|.
+    session->fake->plan_lookup( at_call = 1 name = 'ZLLM_CHAT_SESSION' intent = 'OVERVIEW' ).
+    DATA(prompt) = |这个 Include 负责什么？{ cl_abap_char_utilities=>newline }zllm_chat_session|.
     cl_abap_unit_assert=>assert_initial( session->send( prompt ) ).
     DATA(history) = session->get_messages( ).
     cl_abap_unit_assert=>assert_equals( act = lines( history ) exp = 6 ).
@@ -559,18 +668,19 @@ CLASS ltc_session IMPLEMENTATION.
     cl_abap_unit_assert=>assert_equals( act = history[ 1 ]-content exp = prompt ).
     DATA(lookup) = history[ 2 ]-tool_calls[ 1 ].
     DATA(reader) = history[ 4 ]-tool_calls[ 1 ].
-    cl_abap_unit_assert=>assert_not_initial( lookup-id ).
+    cl_abap_unit_assert=>assert_equals( act = lookup-id exp = 'model-1-1' ).
     cl_abap_unit_assert=>assert_true( boolc( reader-id IS NOT INITIAL AND lookup-id <> reader-id ) ).
     cl_abap_unit_assert=>assert_equals( act = lookup-function-name exp = 'GET_OBJECT_INFO' ).
     cl_abap_unit_assert=>assert_equals( act = reader-function-name exp = 'READ_SOURCE' ).
     cl_abap_unit_assert=>assert_equals( act = history[ 3 ]-tool_call_id exp = lookup-id ).
     cl_abap_unit_assert=>assert_equals( act = history[ 5 ]-tool_call_id exp = reader-id ).
     cl_abap_unit_assert=>assert_equals( act = history[ 6 ]-role exp = zif_llm_client=>role_assistant ).
-    DATA: id_args TYPE zcl_ai_repository=>ty_info_input, read_args TYPE zcl_ai_tool_read_source=>ty_input, page TYPE zcl_ai_tool_read_source=>ty_output.
+    DATA: id_args TYPE zcl_ai_tool_get_obj_info=>ty_input, read_args TYPE zcl_ai_tool_read_source=>ty_input, page TYPE zcl_ai_tool_read_source=>ty_output.
     zcl_llm_common=>from_json( EXPORTING json = lookup-function-json_response CHANGING data = id_args ).
     zcl_llm_common=>from_json( EXPORTING json = reader-function-json_response CHANGING data = read_args ).
     zcl_llm_common=>from_json( EXPORTING json = history[ 5 ]-content CHANGING data = page ).
     cl_abap_unit_assert=>assert_equals( act = id_args-object_name exp = 'ZLLM_CHAT_SESSION' ).
+    cl_abap_unit_assert=>assert_equals( act = id_args-source_intent exp = 'OVERVIEW' ).
     cl_abap_unit_assert=>assert_initial( id_args-object_type ). cl_abap_unit_assert=>assert_initial( id_args-package_name ).
     cl_abap_unit_assert=>assert_equals( act = read_args-object_type exp = 'INCL' ).
     cl_abap_unit_assert=>assert_equals( act = read_args-object_name exp = id_args-object_name ).
@@ -580,11 +690,12 @@ CLASS ltc_session IMPLEMENTATION.
     cl_abap_unit_assert=>assert_equals( act = page-status exp = 'OK' msg = page-message ).
     cl_abap_unit_assert=>assert_equals( act = page-returned_lines exp = 120 ).
     cl_abap_unit_assert=>assert_true( boolc( page-total_lines > 120 ) ).
-    cl_abap_unit_assert=>assert_equals( act = session->fake->model_calls exp = 1 ).
+    cl_abap_unit_assert=>assert_equals( act = session->fake->model_calls exp = 2 ).
     cl_abap_unit_assert=>assert_equals( act = session->fake->summary_calls exp = 1 ).
     cl_abap_unit_assert=>assert_equals( act = session->fake->tool_choice exp = zif_llm_client=>tool_choice_auto ).
   ENDMETHOD.
   METHOD preview_unknown.
+    session->fake->plan_lookup( at_call = 1 name = 'ZTEST_NO_OVERVIEW_OBJECT_99' intent = 'OVERVIEW' ).
     cl_abap_unit_assert=>assert_initial( session->send( '帮我看看 ZTEST_NO_OVERVIEW_OBJECT_99' ) ).
     DATA(history) = session->get_messages( ).
     cl_abap_unit_assert=>assert_equals( act = lines( history ) exp = 4 ).
@@ -597,13 +708,24 @@ CLASS ltc_session IMPLEMENTATION.
   METHOD preview_retries_cleanly.
     session->fake->zif_llm_client~add_message( VALUE #( role = zif_llm_client=>role_system content = '原有会话' ) ).
     DATA(before) = session->get_messages( ).
-    session->fake->fail_call = 1.
+    session->fake->plan_lookup( at_call = 1 name = 'ZLLM_CHAT_SESSION' intent = 'IMPLEMENTATION' ).
+    session->fake->fail_call = 2.
+    DATA(before_tools) = session->fake->tools.
     DATA(error) = session->send( '帮我看看 ZLLM_CHAT_SESSION' ).
-    cl_abap_unit_assert=>assert_equals( act = error exp = '工具结果汇总失败 HTTP=503' ).
+    cl_abap_unit_assert=>assert_true( boolc( error CS '503' ) ).
     cl_abap_unit_assert=>assert_equals( act = session->get_messages( ) exp = before ).
+    cl_abap_unit_assert=>assert_equals( act = session->fake->tools exp = before_tools ).
     cl_abap_unit_assert=>assert_equals( act = session->fake->tool_choice exp = zif_llm_client=>tool_choice_auto ).
+    session->fake->plan_lookup( at_call = 3 name = 'ZLLM_CHAT_SESSION' intent = 'OVERVIEW' ).
     cl_abap_unit_assert=>assert_initial( session->send( '帮我看看 ZLLM_CHAT_SESSION' ) ).
     cl_abap_unit_assert=>assert_equals( act = session->fake->summary_calls exp = 1 ).
+    before = session->get_messages( ).
+    session->fake->plan_lookup( at_call = 5 name = 'ZLLM_CHAT_SESSION' intent = 'OVERVIEW' ).
+    session->fake->fail_call = 6.
+    error = session->send( '再概括一次' ).
+    cl_abap_unit_assert=>assert_true( boolc( error CS '503' ) ).
+    cl_abap_unit_assert=>assert_equals( act = session->get_messages( ) exp = before ).
+    cl_abap_unit_assert=>assert_equals( act = session->fake->tool_choice exp = zif_llm_client=>tool_choice_auto ).
   ENDMETHOD.
   METHOD explicit_requests_use_model.
     DATA prompts TYPE string_table.
@@ -614,12 +736,98 @@ CLASS ltc_session IMPLEMENTATION.
     APPEND '帮我看看 ZMMR020N_DB 和 ZLLM_CHAT' TO prompts.
     APPEND '帮我看看表 MARA' TO prompts.
     APPEND '继续往下看' TO prompts.
+    APPEND '帮我看看 ZLLM_CHAT_SESSION' TO prompts.
     LOOP AT prompts INTO DATA(prompt).
       session->fake->rounds_left = 1.
       cl_abap_unit_assert=>assert_initial( session->send( prompt ) ).
     ENDLOOP.
     cl_abap_unit_assert=>assert_equals( act = session->fake->summary_calls exp = 0 ).
     cl_abap_unit_assert=>assert_equals( act = session->fake->tool_calls exp = lines( prompts ) * 2 ).
+  ENDMETHOD.
+  METHOD implementation_follows_source.
+    " 类定义的开头只有声明。第二次模型请求定向读取方法，并检查收到的确实是实现正文。
+    DATA(all_tools) = session->fake->tools.
+    session->fake->plan_lookup( at_call = 1 name = 'ZCL_AI_REPOSITORY' intent = 'IMPLEMENTATION' ).
+    session->fake->plan_call( at_call = 2 name = 'READ_SOURCE' args = NEW zcl_ai_tool_read_source=>ty_input(
+      object_type = 'METH' object_name = 'ZCL_AI_REPOSITORY=>GET_OBJECT_INFO' start_line = 1 end_line = 30 max_lines = 30 ) ).
+    cl_abap_unit_assert=>assert_initial( session->send( '这个类查对象时，具体用什么办法？' ) ).
+    cl_abap_unit_assert=>assert_equals( act = session->fake->offered_at_call[ 2 ] exp = 'GET_OBJECT_INFO READ_SOURCE' ).
+    DATA(history) = session->get_messages( ).
+    READ TABLE history WITH KEY tool_call_id = 'model-2-2' INTO DATA(message).
+    cl_abap_unit_assert=>assert_subrc( ).
+    DATA page TYPE zcl_ai_tool_read_source=>ty_output.
+    zcl_llm_common=>from_json( EXPORTING json = message-content CHANGING data = page ).
+    cl_abap_unit_assert=>assert_equals( act = page-status exp = 'OK' msg = page-message ).
+    cl_abap_unit_assert=>assert_equals( act = page-object_type exp = 'METH' ).
+    cl_abap_unit_assert=>assert_true( boolc( to_upper( page-source ) CS 'SPLIT NAME' ) ).
+    cl_abap_unit_assert=>assert_equals( act = session->fake->tools exp = all_tools ).
+    cl_abap_unit_assert=>assert_equals( act = session->fake->tool_choice exp = zif_llm_client=>tool_choice_auto ).
+  ENDMETHOD.
+  METHOD mixed_batch_is_preserved.
+    " 同轮有另一个工具，即使元数据请求带标记，仍按模型请求执行用户指定的行段。
+    session->fake->plan_lookup( at_call = 1 name = 'ZLLM_CHAT_SESSION' intent = 'OVERVIEW' ).
+    session->fake->plan_call( at_call = 1 name = 'READ_SOURCE' args = NEW zcl_ai_tool_read_source=>ty_input(
+      object_type = 'INCL' object_name = 'ZLLM_CHAT_SESSION' start_line = 8 end_line = 10 max_lines = 3 ) ).
+    cl_abap_unit_assert=>assert_initial( session->send( '帮我看看 ZLLM_CHAT_SESSION' ) ).
+    DATA(history) = session->get_messages( ).
+    cl_abap_unit_assert=>assert_equals( act = lines( history[ 2 ]-tool_calls ) exp = 2 ).
+    cl_abap_unit_assert=>assert_equals( act = session->fake->summary_calls exp = 0 ).
+    cl_abap_unit_assert=>assert_equals( act = session->fake->tool_calls exp = 2 ).
+    cl_abap_unit_assert=>assert_equals( act = lines( history ) exp = 5 ).
+  ENDMETHOD.
+  METHOD later_lookup_stays_ordinary.
+    " 后续轮的辅助对象定位仍属于原任务，不再重启源码阅读流程。
+    session->fake->plan_lookup( at_call = 1 name = 'ZLLM_CHAT' ).
+    session->fake->plan_lookup( at_call = 2 name = 'ZLLM_CHAT_SESSION' intent = 'OVERVIEW' ).
+    cl_abap_unit_assert=>assert_initial( session->send( '分别确认主程序和会话 Include 的归属' ) ).
+    DATA(history) = session->get_messages( ).
+    cl_abap_unit_assert=>assert_equals( act = history[ 3 ]-tool_call_id exp = 'model-1-1' ).
+    cl_abap_unit_assert=>assert_equals( act = history[ 5 ]-tool_call_id exp = 'model-2-2' ).
+    cl_abap_unit_assert=>assert_equals( act = history[ 6 ]-role exp = zif_llm_client=>role_assistant ).
+    cl_abap_unit_assert=>assert_initial( history[ 6 ]-tool_calls ).
+    cl_abap_unit_assert=>assert_equals( act = session->fake->summary_calls exp = 0 ).
+  ENDMETHOD.
+  METHOD declaration_has_no_body.
+    session->fake->plan_lookup( at_call = 1 name = 'ZIF_LLM_TOOL=>EXECUTE' intent = 'IMPLEMENTATION' ).
+    cl_abap_unit_assert=>assert_initial( session->send( '这个接口方法如何实现？' ) ).
+    DATA(history) = session->get_messages( ).
+    DATA info TYPE zcl_ai_repository=>ty_info_result.
+    zcl_llm_common=>from_json( EXPORTING json = history[ 3 ]-content CHANGING data = info ).
+    cl_abap_unit_assert=>assert_equals( act = info-objects[ 1 ]-source_status exp = 'DECLARATION_ONLY' ).
+    cl_abap_unit_assert=>assert_equals( act = lines( history ) exp = 4 ).
+    cl_abap_unit_assert=>assert_equals( act = session->fake->summary_calls exp = 1 ).
+  ENDMETHOD.
+  METHOD same_prompt_different_plan.
+    " 同样的字面提问第一次查看概览。约定下一次只看一行后，让模型计划一次精确读取。
+    DATA(prompt) = `帮我看看 ZLLM_CHAT_SESSION`.
+    session->fake->plan_lookup( at_call = 1 name = 'ZLLM_CHAT_SESSION' intent = 'OVERVIEW' ).
+    cl_abap_unit_assert=>assert_initial( session->send( prompt ) ).
+    cl_abap_unit_assert=>assert_initial( session->send( '我下次说帮我看看时，只需要第 130 行。' ) ).
+    session->fake->plan_call( at_call = 4 name = 'READ_SOURCE' args = NEW zcl_ai_tool_read_source=>ty_input(
+      object_type = 'INCL' object_name = 'ZLLM_CHAT_SESSION' start_line = 130 end_line = 130 max_lines = 1 ) ).
+    cl_abap_unit_assert=>assert_initial( session->send( prompt ) ).
+    DATA(history) = session->get_messages( ).
+    READ TABLE history WITH KEY tool_call_id = 'model-4-2' INTO DATA(message).
+    cl_abap_unit_assert=>assert_subrc( ).
+    DATA page TYPE zcl_ai_tool_read_source=>ty_output.
+    zcl_llm_common=>from_json( EXPORTING json = message-content CHANGING data = page ).
+    cl_abap_unit_assert=>assert_equals( act = page-start_line exp = 130 ).
+    cl_abap_unit_assert=>assert_equals( act = page-returned_lines exp = 1 ).
+    cl_abap_unit_assert=>assert_equals( act = session->fake->summary_calls exp = 1 ).
+  ENDMETHOD.
+  METHOD implementation_read_budget.
+    DATA(all_tools) = session->fake->tools.
+    session->fake->plan_lookup( at_call = 1 name = 'ZLLM_CHAT_SESSION' intent = 'IMPLEMENTATION' ).
+    DO 3 TIMES.
+      DATA(turn) = sy-index + 1.
+      session->fake->plan_call( at_call = turn name = 'READ_SOURCE' args = NEW zcl_ai_tool_read_source=>ty_input(
+        object_type = 'INCL' object_name = 'ZLLM_CHAT_SESSION' start_line = turn * 120 end_line = turn * 120 max_lines = 1 ) ).
+    ENDDO.
+    cl_abap_unit_assert=>assert_initial( session->send( '这个会话工具是怎么完成工作的？' ) ).
+    cl_abap_unit_assert=>assert_equals( act = session->fake->tool_calls exp = 3 ).
+    cl_abap_unit_assert=>assert_equals( act = session->fake->summary_calls exp = 1 ).
+    cl_abap_unit_assert=>assert_equals( act = session->fake->model_calls exp = 4 ).
+    cl_abap_unit_assert=>assert_equals( act = session->fake->tools exp = all_tools ).
   ENDMETHOD.
 ENDCLASS.
 
@@ -1062,6 +1270,13 @@ CLASS ltc_registered_ddic IMPLEMENTATION.
     cl_abap_unit_assert=>assert_equals( act = row-source_status exp = 'READABLE' ).
     cl_abap_unit_assert=>assert_equals( act = row-source_target-object_type exp = 'FUNC' ).
     cl_abap_unit_assert=>assert_equals( act = row-source_target-object_name exp = 'EXIT_SAPMM07M_001' ).
+    " 已有 ABAP 调用方可能直接传入仓库的三字段结构，不经过模型的四字段 schema。
+    DATA(legacy_call) = adapter->execute( data = NEW zcl_ai_repository=>ty_info_input(
+      object_type = 'FUNC' object_name = 'EXIT_SAPMM07M_001' package_name = 'MB' ) tool_call_id = 'legacy-id' ).
+    DATA legacy TYPE REF TO zcl_ai_repository=>ty_info_result.
+    legacy ?= legacy_call-data.
+    cl_abap_unit_assert=>assert_equals( act = legacy_call-tool_call_id exp = 'legacy-id' ).
+    cl_abap_unit_assert=>assert_equals( act = legacy->* exp = decoded ).
     DATA(repo) = NEW zcl_ai_repository( ).
     DATA(page) = repo->read_object( iv_object_type = row-source_target-object_type iv_object_name = row-source_target-object_name
                                     iv_start_line = row-source_target-start_line iv_end_line = 1 iv_max_lines = row-source_target-max_lines ).
@@ -1171,7 +1386,7 @@ CLASS ltc_registered_ddic IMPLEMENTATION.
         WHEN 'CHECK_SYNTAX'.
           lv_expected = 'main_program max_messages object_name object_type package_name'.
         WHEN 'GET_OBJECT_INFO'.
-          lv_expected = 'object_name object_type package_name'.
+          lv_expected = 'object_name object_type package_name source_intent'.
         WHEN 'GET_ENHANCEMENT_INFO'.
           lv_expected = 'implementation_name object_name object_type'.
         WHEN 'READ_APPLICATION_LOG'.
