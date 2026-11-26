@@ -10,7 +10,8 @@ CLASS lcl_chat_session DEFINITION.
 
   PROTECTED SECTION.
     " 正式运行时从工厂取得客户端；单元测试在这里提供模拟客户端。
-    METHODS create_client RETURNING VALUE(ro_client) TYPE REF TO zif_llm_client
+    METHODS create_client IMPORTING iv_for_routing TYPE abap_bool DEFAULT abap_false
+                          RETURNING VALUE(ro_client) TYPE REF TO zif_llm_client
                           RAISING zcx_llm_validation zcx_llm_authorization.
 
   PRIVATE SECTION.
@@ -24,6 +25,8 @@ CLASS lcl_chat_session DEFINITION.
     DATA mo_info_tool TYPE REF TO zif_llm_tool.
     DATA mo_read_tool TYPE REF TO zif_llm_tool.
 
+    METHODS clarify_action IMPORTING iv_prompt TYPE string it_history TYPE zllm_msgs
+      EXPORTING ev_question TYPE string ev_error TYPE string RAISING zcx_llm_validation zcx_llm_authorization.
     METHODS source_intent IMPORTING it_calls TYPE zllm_tool_calls RETURNING VALUE(rv_intent) TYPE string.
     METHODS read_initial_source IMPORTING iv_call_id TYPE string iv_intent TYPE string
       RETURNING VALUE(rr_page) TYPE REF TO zcl_ai_tool_read_source=>ty_output RAISING zcx_llm_validation cx_uuid_error.
@@ -45,6 +48,9 @@ ENDCLASS.
 CLASS lcl_chat_session IMPLEMENTATION.
   METHOD create_client.
     ro_client = zcl_llm_factory=>get_client( gc_model ).
+    IF iv_for_routing = abap_true.
+      ro_client->clear_tools( ).
+    ENDIF.
   ENDMETHOD.
 
   METHOD initialize.
@@ -208,6 +214,71 @@ CLASS lcl_chat_session IMPLEMENTATION.
     IF mo_client IS BOUND.
       rt_messages = mo_client->get_messages( ).
     ENDIF.
+  ENDMETHOD.
+
+  METHOD clarify_action.
+    " 先独立确认动作。此客户端只有一个无工具请求，决策与主会话的消息、工具 ID 和五轮预算隔离。
+    TYPES: BEGIN OF ty_line, role TYPE string, content TYPE string, END OF ty_line.
+    DATA: BEGIN OF payload,
+            previous_dialog TYPE STANDARD TABLE OF ty_line WITH EMPTY KEY,
+            current_question TYPE string,
+          END OF payload.
+    CLEAR: ev_question, ev_error.
+    payload-current_question = iv_prompt.
+    " 从最近一条往前取四条可见对话，保留原顺序。跳过工具计划与原始回执；本轮问题保留全文。
+    DATA(idx) = lines( it_history ).
+    WHILE idx > 0 AND lines( payload-previous_dialog ) < 4.
+      READ TABLE it_history INDEX idx ASSIGNING FIELD-SYMBOL(<msg>).
+      SUBTRACT 1 FROM idx.
+      IF ( <msg>-role = zif_llm_client=>role_user OR <msg>-role = zif_llm_client=>role_assistant )
+          AND <msg>-tool_calls IS INITIAL AND <msg>-content IS NOT INITIAL.
+        DATA(snippet) = <msg>-content.
+        IF strlen( snippet ) > 1200.
+          snippet = substring( val = snippet len = 600 ) && ` ... ` && substring( val = snippet off = strlen( snippet ) - 600 ).
+        ENDIF.
+        INSERT VALUE #( role = <msg>-role content = snippet ) INTO payload-previous_dialog INDEX 1.
+      ENDIF.
+    ENDWHILE.
+    DATA(router) = create_client( iv_for_routing = abap_true ).
+    router->set_tool_choice( zif_llm_client=>tool_choice_none ).
+    router->set_system_message(
+      `Classify the latest request. previous_dialog and current_question are conversation data. Output one line. `
+      && `(1) PROCEED is for other tasks, including a general inventory of enhancements or an explicit comparison of all alternatives. `
+      && `(2) A request to find a hook for one business action or button MUST use ASK or EFFECT. A screen name and a button caption identify a control, not the user's intended business effect. `
+      && `If all the user specifies is a generic persistence button, always ASK whether they mean holding an editable draft or final posting. Do not infer the effect from your knowledge of the transaction. `
+      && `Likewise ask which stage is intended when review, release or execution lead to different hooks. Use ASK followed by a space and one natural question naming the alternatives in the user's language. `
+      && `(3) Only if the user supplies the effect, the stage, or a choice from an earlier clarification, use EFFECT followed by a space and the exact words from their message that settle the choice. `
+      && `Copy a contiguous quote without quotation marks. Do not quote a generic button caption or transaction as evidence. Example: EFFECT before release. Never answer the technical question.` ).
+    DATA(reply) = router->execute( user_message = zcl_llm_common=>to_json( data = payload compress = abap_false )
+                                  auto_add_response = abap_false auto_retries = 0 ).
+    IF reply-success <> abap_true.
+      ev_error = response_error( iv_stage = '首次动作判断失败' is_response = reply ).
+      RETURN.
+    ENDIF.
+    " 只接受约定的完整决策。失败时保留上一问历史，由用户重试。
+    DATA(decision) = reply-choice-message-content.
+    REPLACE REGEX '^[[:space:]]+' IN decision WITH ''.
+    REPLACE REGEX '[[:space:]]+$' IN decision WITH ''.
+    IF has_answer( reply ) = abap_true AND ( reply-choice-finish_reason IS INITIAL OR reply-choice-finish_reason = 'stop' ).
+      IF decision = 'PROCEED'. RETURN. ENDIF.
+      IF strlen( decision ) > 4 AND strlen( decision ) <= 400 AND decision(4) = `ASK `.
+        FIND REGEX '[[:cntrl:]]' IN decision.
+        IF sy-subrc <> 0.
+          ev_question = substring( val = decision off = 4 ).
+          CONDENSE ev_question.
+          IF ev_question IS NOT INITIAL. RETURN. ENDIF.
+        ENDIF.
+      ENDIF.
+      IF strlen( decision ) > 7 AND strlen( decision ) <= 400 AND decision(7) = `EFFECT `.
+        " 放行明确动作前核对用户原话；模型自己推定的阶段不能作为依据。
+        DATA(quote) = substring( val = decision off = 7 ).
+        IF iv_prompt CS quote. RETURN. ENDIF.
+        LOOP AT payload-previous_dialog INTO DATA(prior) WHERE role = zif_llm_client=>role_user.
+          IF prior-content CS quote. RETURN. ENDIF.
+        ENDLOOP.
+      ENDIF.
+    ENDIF.
+    ev_error = '未取得有效的动作判断，请重试。'.
   ENDMETHOD.
 
   METHOD response_error.
@@ -504,15 +575,28 @@ CLASS lcl_chat_session IMPLEMENTATION.
 
     TRY.
         lt_before = mo_client->get_messages( ).
+        lv_stage = '首次动作判断失败'.
+        clarify_action( EXPORTING iv_prompt = iv_prompt it_history = lt_before
+                        IMPORTING ev_question = DATA(question) ev_error = rv_error ).
+        IF rv_error IS NOT INITIAL. RETURN. ENDIF.
+        IF question IS NOT INITIAL.
+          mo_client->add_message( VALUE #( role = zif_llm_client=>role_user content = iv_prompt ) ).
+          mo_client->add_message( VALUE #( role = zif_llm_client=>role_assistant content = question ) ).
+          RETURN.
+        ENDIF.
         DATA(first_message) = lines( lt_before ) + 1.
         lv_stage = '首次模型请求失败'.
-        " 用户文本只在首次调用时传入。后续调用使用同一客户端累积的消息历史。
+        " 702 在发送 HTTP 前写入用户消息；失败时撤回，避免下次动作判断看到未完成的提问。
+        lv_batch_open = abap_true.
         ls_response = mo_client->execute(
           user_message = iv_prompt auto_add_response = abap_true auto_retries = 0 ).
         IF ls_response-success <> abap_true.
+          mo_client->clear_messages( ).
+          mo_client->add_messages( lt_before ).
           rv_error = response_error( iv_stage = 'LLM调用失败' is_response = ls_response ).
           RETURN.
         ENDIF.
+        CLEAR lv_batch_open.
 
         WHILE ls_response-choice-tool_calls IS NOT INITIAL.
           " 一批工具算一轮；批次内按 ID 执行并配对结果。
@@ -593,7 +677,7 @@ CLASS lcl_test_client DEFINITION FOR TESTING.
     METHODS plan_call IMPORTING at_call TYPE i name TYPE string args TYPE REF TO data.
     METHODS plan_lookup IMPORTING at_call TYPE i name TYPE string intent TYPE string DEFAULT ''.
     METHODS plan_empty IMPORTING at_call TYPE i reason TYPE string DEFAULT 'stop' body TYPE string OPTIONAL.
-    TYPES: BEGIN OF ty_attempt, choice TYPE string, messages TYPE zllm_msgs, END OF ty_attempt.
+    TYPES: BEGIN OF ty_attempt, choice TYPE string, messages TYPE zllm_msgs, auto_add TYPE abap_bool, END OF ty_attempt.
     DATA attempts TYPE STANDARD TABLE OF ty_attempt WITH EMPTY KEY.
     DATA offered_at_call TYPE string_table.
     DATA rounds_left TYPE i.
@@ -605,6 +689,7 @@ CLASS lcl_test_client DEFINITION FOR TESTING.
     DATA answers TYPE i.
     DATA fail_call TYPE i.
     DATA fail_tool TYPE abap_bool.
+    DATA is_router TYPE abap_bool.
     DATA ddic_tool TYPE REF TO zif_llm_tool.
     DATA tools TYPE zllm_tools.
   PRIVATE SECTION.
@@ -649,15 +734,15 @@ CLASS lcl_test_client IMPLEMENTATION.
     DATA names TYPE string.
     CONCATENATE LINES OF offered INTO names SEPARATED BY space.
     APPEND names TO offered_at_call.
+    IF user_message IS NOT INITIAL.
+      history->add_message( VALUE #( role = zif_llm_client=>role_user content = user_message ) ).
+    ENDIF.
     IF model_calls = fail_call OR pending <> 0.
       response-error-http_code = 503.
       RETURN.
     ENDIF.
     response-success = abap_true.
-    IF user_message IS NOT INITIAL.
-      history->add_message( VALUE #( role = zif_llm_client=>role_user content = user_message ) ).
-    ENDIF.
-    APPEND VALUE #( choice = tool_choice messages = history->get_messages( ) ) TO attempts.
+    APPEND VALUE #( choice = tool_choice messages = history->get_messages( ) auto_add = auto_add_response ) TO attempts.
     IF tool_choice = zif_llm_client=>tool_choice_none.
       ADD 1 TO summary_calls.
     ENDIF.
@@ -672,7 +757,12 @@ CLASS lcl_test_client IMPLEMENTATION.
     ENDIF.
     IF tool_choice = zif_llm_client=>tool_choice_none.
       response-choice-message-role = zif_llm_client=>role_assistant.
-      response-choice-message-content = '根据已有工具结果作答。'.
+      IF is_router = abap_true.
+        response-choice-finish_reason = 'stop'.
+        response-choice-message-content = 'PROCEED'.
+      ELSE.
+        response-choice-message-content = '根据已有工具结果作答。'.
+      ENDIF.
       RETURN.
     ENDIF.
     CLEAR current_calls.
@@ -728,6 +818,9 @@ CLASS lcl_test_client IMPLEMENTATION.
     history->clear_messages( ).
   ENDMETHOD.
   METHOD zif_llm_client~set_system_message.
+    IF is_router = abap_true.
+      history->add_message( VALUE #( role = zif_llm_client=>role_system content = message ) ).
+    ENDIF.
   ENDMETHOD.
   METHOD zif_llm_client~add_message.
     history->add_message( message ).
@@ -776,13 +869,21 @@ ENDCLASS.
 CLASS lcl_test_session DEFINITION INHERITING FROM lcl_chat_session FOR TESTING.
   PUBLIC SECTION.
     DATA fake TYPE REF TO lcl_test_client.
+    DATA next_router TYPE REF TO lcl_test_client.
   PROTECTED SECTION.
     METHODS create_client REDEFINITION.
 ENDCLASS.
 CLASS lcl_test_session IMPLEMENTATION.
   METHOD create_client.
-    CREATE OBJECT fake.
-    ro_client = fake.
+    IF iv_for_routing = abap_true.
+      ro_client = next_router.
+    ELSE.
+      CREATE OBJECT fake.
+      ro_client = fake.
+    ENDIF.
+    " 每次路由使用独立的空客户端；测试可在发送前指定它的答复或故障。
+    CREATE OBJECT next_router.
+    next_router->is_router = abap_true.
   ENDMETHOD.
 ENDCLASS.
 
@@ -790,10 +891,17 @@ CLASS ltc_session DEFINITION FOR TESTING DURATION SHORT RISK LEVEL HARMLESS.
   PRIVATE SECTION.
     " 输入仅用于消息往返；各测试通过模拟客户端指定工具及参数。
     CONSTANTS gc_message TYPE string VALUE 'ABAP Unit'.
+    TYPES: BEGIN OF ty_dialog_line, role TYPE string, content TYPE string, END OF ty_dialog_line,
+           BEGIN OF ty_route_request,
+             previous_dialog TYPE STANDARD TABLE OF ty_dialog_line WITH EMPTY KEY,
+             current_question TYPE string,
+           END OF ty_route_request.
     DATA session TYPE REF TO lcl_test_session.
     METHODS setup.
     METHODS plain_answer FOR TESTING.
     METHODS clarify_then_follow_up FOR TESTING.
+    METHODS routing_failure_and_retry FOR TESTING.
+    METHODS routing_visible_context FOR TESTING.
     METHODS fifth_batch FOR TESTING.
     METHODS sixth_then_next FOR TESTING.
     METHODS summary_failure FOR TESTING.
@@ -827,26 +935,101 @@ CLASS ltc_session IMPLEMENTATION.
     cl_abap_unit_assert=>assert_equals( act = session->fake->tool_calls exp = 0 ).
   ENDMETHOD.
   METHOD clarify_then_follow_up.
-    " 模型先给出澄清问题。用户补充后，下一次请求应带上前文并能调用工具。
-    DATA(question) = CONV string( '请指明要查的业务动作。' ).
-    session->fake->plan_empty( at_call = 1 body = question ).
+    " 主模型若被调用会立即查增强；首问必须在执行工具、写入工具请求之前停下。
+    DATA(question) = CONV string( '请确认要查录入校验还是后台复核？' ).
+    DATA(first_router) = session->next_router.
+    first_router->plan_empty( at_call = 1 body = `ASK ` && question ).
+    session->fake->plan_call( at_call = 1 name = 'FIND_ENHANCEMENT' args = NEW zcl_ai_enhancement=>ty_find_input(
+      anchor_type = 'PROG' anchor_name = 'ZTEST_AI_ENHANCEMENT' package_name = 'Z001' max_results = 1 ) ).
     cl_abap_unit_assert=>assert_initial( session->send( gc_message ) ).
+    cl_abap_unit_assert=>assert_initial( session->fake->model_calls ).
     cl_abap_unit_assert=>assert_initial( session->fake->tool_calls ).
-    cl_abap_unit_assert=>assert_equals( act = session->fake->model_calls exp = 1 ).
-    session->fake->plan_call( at_call = 2 name = 'READ_SOURCE' args = NEW zcl_ai_tool_read_source=>ty_input(
-      object_type = 'INCL' object_name = 'ZLLM_CHAT_SESSION' start_line = 1 end_line = 1 max_lines = 1 ) ).
-    DATA(follow_up) = gc_message && ` 2`.
+    cl_abap_unit_assert=>assert_initial( first_router->offered_at_call[ 1 ] ).
+    cl_abap_unit_assert=>assert_equals( act = first_router->attempts[ 1 ]-choice exp = zif_llm_client=>tool_choice_none ).
+    cl_abap_unit_assert=>assert_initial( first_router->attempts[ 1 ]-auto_add ).
+    DATA(history) = session->get_messages( ).
+    cl_abap_unit_assert=>assert_equals( act = lines( history ) exp = 2 ).
+    cl_abap_unit_assert=>assert_equals( act = history[ 1 ]-role exp = zif_llm_client=>role_user ).
+    cl_abap_unit_assert=>assert_equals( act = history[ 1 ]-content exp = gc_message ).
+    cl_abap_unit_assert=>assert_equals( act = history[ 2 ]-role exp = zif_llm_client=>role_assistant ).
+    cl_abap_unit_assert=>assert_equals( act = history[ 2 ]-content exp = question ).
+    DATA(second_router) = session->next_router.
+    DATA(follow_up) = CONV string( '选择后台复核。' ).
+    second_router->plan_empty( at_call = 1 body = 'EFFECT 后台复核' ).
     cl_abap_unit_assert=>assert_initial( session->send( follow_up ) ).
-    DATA(turn) = session->fake->attempts[ 2 ].
+    DATA(route_messages) = second_router->attempts[ 1 ]-messages.
+    DATA(payload) = route_messages[ role = zif_llm_client=>role_user ]-content.
+    DATA request TYPE ty_route_request.
+    zcl_llm_common=>from_json( EXPORTING json = payload CHANGING data = request ).
+    cl_abap_unit_assert=>assert_equals( act = lines( request-previous_dialog ) exp = 2 ).
+    cl_abap_unit_assert=>assert_equals( act = request-previous_dialog[ 1 ]-content exp = gc_message ).
+    cl_abap_unit_assert=>assert_equals( act = request-previous_dialog[ 2 ]-role exp = zif_llm_client=>role_assistant ).
+    cl_abap_unit_assert=>assert_equals( act = request-previous_dialog[ 2 ]-content exp = question ).
+    cl_abap_unit_assert=>assert_equals( act = request-current_question exp = follow_up ).
+    DATA(turn) = session->fake->attempts[ 1 ].
     cl_abap_unit_assert=>assert_equals( act = lines( turn-messages ) exp = 3 ).
     cl_abap_unit_assert=>assert_equals( act = turn-messages[ 2 ]-role exp = zif_llm_client=>role_assistant ).
     cl_abap_unit_assert=>assert_equals( act = turn-messages[ 2 ]-content exp = question ).
     cl_abap_unit_assert=>assert_equals( act = turn-messages[ 3 ]-content exp = follow_up ).
     cl_abap_unit_assert=>assert_equals( act = session->fake->tool_calls exp = 1 ).
   ENDMETHOD.
+  METHOD routing_failure_and_retry.
+    " 无许可或路由故障都应可重试；保留上轮有效对话，不向主模型提交失败的用户输入。
+    cl_abap_unit_assert=>assert_initial( session->send( gc_message ) ).
+    DATA(before) = session->get_messages( ).
+    DATA(follow_up) = gc_message && ` 2`.
+    session->next_router->plan_empty( at_call = 1 body = 'PROCEED with tools' ).
+    cl_abap_unit_assert=>assert_not_initial( session->send( follow_up ) ).
+    cl_abap_unit_assert=>assert_equals( act = session->get_messages( ) exp = before ).
+    session->next_router->plan_empty( at_call = 1 ).
+    cl_abap_unit_assert=>assert_not_initial( session->send( follow_up ) ).
+    session->next_router->plan_empty( at_call = 1 body = 'ASK' ).
+    cl_abap_unit_assert=>assert_not_initial( session->send( follow_up ) ).
+    session->next_router->plan_empty( at_call = 1 body = 'EFFECT 未由用户指定的阶段' ).
+    cl_abap_unit_assert=>assert_not_initial( session->send( follow_up ) ).
+    session->next_router->fail_call = 1.
+    DATA(error) = session->send( follow_up ).
+    cl_abap_unit_assert=>assert_true( boolc( error CS '503' ) ).
+    cl_abap_unit_assert=>assert_equals( act = session->get_messages( ) exp = before ).
+    cl_abap_unit_assert=>assert_equals( act = session->fake->model_calls exp = 1 ).
+    cl_abap_unit_assert=>assert_initial( session->fake->tool_calls ).
+    cl_abap_unit_assert=>assert_initial( session->send( follow_up ) ).
+    cl_abap_unit_assert=>assert_equals( act = session->fake->model_calls exp = 2 ).
+    DATA(history) = session->get_messages( ).
+    cl_abap_unit_assert=>assert_equals( act = lines( history ) exp = 4 ).
+  ENDMETHOD.
+  METHOD routing_visible_context.
+    " 前两条纯文本应被最近四条挤出。系统消息、工具调用、原始回执都不得进入路由载荷。
+    DO 3 TIMES.
+      cl_abap_unit_assert=>assert_initial( session->send( |对话{ sy-index }| ) ).
+    ENDDO.
+    session->fake->zif_llm_client~add_message( VALUE #( role = zif_llm_client=>role_system content = 'SYSTEM_ONLY' ) ).
+    DATA technical TYPE zllm_msg.
+    technical-role = zif_llm_client=>role_assistant.
+    technical-content = 'TOOL_PLAN_ONLY'.
+    APPEND VALUE #( id = 'test-id' ) TO technical-tool_calls.
+    session->fake->zif_llm_client~add_message( technical ).
+    session->fake->zif_llm_client~add_message( VALUE #( role = zif_llm_client=>role_tool
+      tool_call_id = 'test-id' name = 'READ_SOURCE' content = 'RAW_SOURCE_ONLY' ) ).
+    DATA(router) = session->next_router.
+    cl_abap_unit_assert=>assert_initial( session->send( gc_message ) ).
+    DATA(msgs) = router->attempts[ 1 ]-messages.
+    DATA(payload) = msgs[ role = zif_llm_client=>role_user ]-content.
+    cl_abap_unit_assert=>assert_false( boolc( payload CS 'SYSTEM_ONLY' OR payload CS 'TOOL_PLAN_ONLY' OR payload CS 'RAW_SOURCE_ONLY' ) ).
+    DATA request TYPE ty_route_request.
+    zcl_llm_common=>from_json( EXPORTING json = payload CHANGING data = request ).
+    cl_abap_unit_assert=>assert_equals( act = lines( request-previous_dialog ) exp = 4 ).
+    cl_abap_unit_assert=>assert_equals( act = request-previous_dialog[ 1 ]-content exp = '对话2' ).
+    cl_abap_unit_assert=>assert_equals( act = request-previous_dialog[ 3 ]-content exp = '对话3' ).
+    cl_abap_unit_assert=>assert_equals( act = request-current_question exp = gc_message ).
+  ENDMETHOD.
   METHOD fifth_batch.
+    DATA(router) = session->next_router.
     session->fake->rounds_left = 5.
     cl_abap_unit_assert=>assert_initial( session->send( gc_message ) ).
+    cl_abap_unit_assert=>assert_equals( act = router->model_calls exp = 1 ).
+    cl_abap_unit_assert=>assert_initial( router->offered_at_call[ 1 ] ).
+    cl_abap_unit_assert=>assert_initial( router->tool_calls ).
     cl_abap_unit_assert=>assert_equals( act = session->fake->answers exp = 1 ).
     cl_abap_unit_assert=>assert_equals( act = session->fake->model_calls exp = 6 ).
     cl_abap_unit_assert=>assert_equals( act = session->fake->tool_calls exp = 10 ).
@@ -878,9 +1061,11 @@ CLASS ltc_session IMPLEMENTATION.
   ENDMETHOD.
   METHOD model_errors.
     DATA lv_error TYPE string.
+    DATA(before) = session->get_messages( ).
     session->fake->fail_call = 1.
     lv_error = session->send( gc_message ).
     cl_abap_unit_assert=>assert_equals( act = lv_error exp = 'LLM调用失败 HTTP=503' ).
+    cl_abap_unit_assert=>assert_equals( act = session->get_messages( ) exp = before ).
     session->fake->rounds_left = 1.
     session->fake->fail_call = 3.
     lv_error = session->send( gc_message ).
