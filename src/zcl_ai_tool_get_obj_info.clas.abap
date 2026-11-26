@@ -28,8 +28,8 @@ CLASS zcl_ai_tool_get_obj_info IMPLEMENTATION.
     desc-fieldname = 'package_name'. desc-description = 'Exact package only. Use an empty string for unrestricted package scope.'.
     APPEND desc TO result-parameters-descriptions.
     desc-fieldname = 'source_intent'.
-    desc-description = 'OVERVIEW for the purpose or main responsibilities of one object; IMPLEMENTATION for how its behavior is implemented in code. '
-      && 'Use an empty string for metadata only, full source, line ranges, multiple targets, or a specialized analysis.'.
+    desc-description = 'OVERVIEW for a brief introduction or purpose. IMPLEMENTATION for program or class analysis, including a general analysis with no specific angle, execution flow, or business rules. '
+      && 'Leave empty for metadata only, full source, explicit line ranges, multiple targets, or a specialized analysis.'.
     APPEND desc TO result-parameters-descriptions.
   ENDMETHOD.
   METHOD zif_llm_tool~execute.
