@@ -19,7 +19,7 @@ CLASS lcl_chat_session DEFINITION.
     CONSTANTS gc_preview_lines TYPE i VALUE 120.
     " 常规回答与空正文补答共用同一证据要求；补答阶段只使用已有回执。
     CONSTANTS gc_action_evidence TYPE string VALUE
-      `回答业务动作的增强位置时，给出已核实的调用位置和行号，区分候选与已连通的静态路径。调用条件、更新任务和提交前后只按已读代码说明；缺哪一段就指出哪一段。`.
+      `回答业务动作的增强问题时，动作仍有歧义就先澄清。动作明确后，按活动源码给出调用位置和行号，指出哪两个节点之间还缺证据。客户实现正文、激活登记与运行时命中分开说明；调用条件及提交时机以已读代码为准。`.
     DATA mo_client TYPE REF TO zif_llm_client.
     DATA mo_info_tool TYPE REF TO zif_llm_tool.
     DATA mo_read_tool TYPE REF TO zif_llm_tool.
@@ -149,7 +149,7 @@ CLASS lcl_chat_session IMPLEMENTATION.
           && `AMBIGUOUS 时列出 candidates，让用户选类型。references 是已核实的静态位置，可直接用于列出调用方、语句范围与绑定。index_only 表示调用方还存在未核实部分，可与已核实位置并存。接口方法绑定到声明，实际执行的实现未知。若 coverage.complete 为假，说明 stop_reason。CLASS_DECLARATION 表示绑定到类方法声明。介绍实现 Include 时按目标的实际声明描述。`
           && `查询范围和回读范围分别按用户要求执行。例如“在包中查谁调用，回读某程序中的命中”：按包列出 references，再按 caller_name 选出指定程序或 Include 的命中；其他调用方只列位置。`
           && `“回读某程序中的命中”默认回读该对象在本次结果中的每一处；明确说“一个”或“一处”时只取其中一处。把选中命中的 read_source_args 原样传给 READ_SOURCE，相同范围只读一次，可在同一轮请求多个范围。`
-          && `指定对象没有命中时，依据 coverage 解释。处理完选定范围即回答。源码代码块逐字引用实际回读内容，命中说明放在代码块外；其余位置注明来自 FIND_REFERENCES。`
+          && `指定对象没有命中时，依据 coverage 解释。只问引用时，处理完选定范围即回答。源码代码块逐字引用实际回读内容，命中说明放在代码块外；其余位置注明来自 FIND_REFERENCES。`
           && `问“能否据此确定运行时实现类”时，INTERFACE_DECLARATION 加上该调用语句已足以回答：运行时实现取决于接收者的实际类型。无需追查注册、赋值、测试类或搜索其他源码。`
           && `工具轮次用尽时，基于已取得的证据给出结论，明确哪些问题尚缺证据。`
           && `零条只能说明在本次活动索引和可见范围内未找到已确认的静态引用。动态调用、实际运行和外部 RFC 不在此结论内。用户要求文本补查时用 SEARCH_SOURCE 并保留原包范围。`
@@ -163,12 +163,12 @@ CLASS lcl_chat_session IMPLEMENTATION.
           && `range_complete 只表示请求范围已读完；实际连续覆盖第 1 行到 total_lines 才能称为完整源码。`
           && `用户指定包时，SEARCH_SOURCE 必须传入该包。解释表、结构或字段时，`
           && `请实际调用 READ_DDIC 按确切对象名读取字典定义；可以读取源码中引用的标准对象。`
-          && `从已知事务码、主程序或 Include 查找增强时，先用 FIND_ENHANCEMENT；anchor_type 用 TCODE、PROG 或 INCL。`
-          && `按按钮或业务动作查增强，先核实功能码或业务事件，沿处理分支找到实际增强调用点，再回读相关客户实现。同一界面有多个可能动作时按动作分开；含义仍不清楚就请用户指明。`
-          && `从返回的入口程序、屏幕或 Include 出发，用 READ_SOURCE 看 PAI、命令分派或事件处理；沿实际常量、转发方法和条件追踪。按钮文字不能直接当作功能码。后台业务动作可从业务方法或函数入口查起。`
-          && `需要从另一端定位时，已知接口方法可用 FIND_REFERENCES 的 METH 查询，从 references 中选与入口有关的活动位置回读。SEARCH_SOURCE 用已有标识补查；用户范围包含标准源码时用 scope=ALL，并保留指定的包范围。`
-          && `优先把轮次留给分支与调用点的源码；可并行读取独立的已知位置。取得 BAdI 实例、定义清单或激活登记只构成线索。实际方法调用、客户出口调用或执行分支内的增强位置，才可用于关联动作。`
-          && `关联后按需用 GET_ENHANCEMENT_INFO 选一个相关实现，按 source_targets 的 read_source_args 读对应方法或 Include。只看到登记就写明正文待核实；轮数用尽先回答已证实的部分。`
+          && `按按钮或业务动作查增强，先结合本轮问题与上文辨明动作。若同一说法可能指向不同处理路径且用户尚未选定，本轮先澄清：用一句话列出可能动作让用户选择，直接结束本轮，不调用工具。用户已指明动作或要求比较多种动作时直接查证。`
+          && `动作明确后，从功能码或业务事件沿处理分支追到实际增强调用点，再读一个相关客户实现。只有入口且缺少定位时，或用户要列举增强时，使用 FIND_ENHANCEMENT，anchor_type 用 TCODE、PROG 或 INCL。沿用上文已核实的位置。`
+          && `用 READ_SOURCE 回读 PAI 分派或业务入口、完整的相关 WHEN 或 IF/ELSE 分支以及分支所调方法。按钮文字不能代替功能码。逐步核对分支条件和接收者，区分读取已有状态、取得实例与执行具体方法。`
+          && `已知接口方法时用 FIND_REFERENCES：object_type=METH，object_name=接口名=>方法名，替换为实际名称。按 references 的 read_source_args 回读相关调用语句。需要补查时用 SEARCH_SOURCE，涉及标准源码用 scope=ALL 并遵守包范围。`
+          && `每轮先找链路中尚未对上的相邻两步。已定位下游调用点而上游分支缺失时，下一轮优先回读该分支及其转发方法；已知位置可同批读取。此时先不续读客户方法长页、不展开其他实现。增强清单截断并不妨碍核实一个已知调用点。`
+          && `对上分支内的实际调用后，用 GET_ENHANCEMENT_INFO 选相关实现，原样使用 source_targets 的 read_source_args。READ_SOURCE 读接口的实现方法时，object_type=METH，object_name=实现类名=>接口名~方法名。已读到与问题有关的实现语句即可作答。`
           && gc_action_evidence
           && `已知 New BAdI 增强点时 FIND_ENHANCEMENT 用 ENHS，按返回的 info_args 查询 NEW_BADI 定义。`
           && `详情传 implementations 中的 name，enhancement 是所属 ENHO。按 source_targets 调 READ_SOURCE。`
@@ -447,7 +447,8 @@ CLASS lcl_chat_session IMPLEMENTATION.
     TRY.
         IF iv_recover_only = abap_false.
           mo_client->add_message( VALUE #( role = zif_llm_client=>role_user
-            content = '请现在直接回答我上一条业务或技术问题，依据已取得的工具结果写出正文。证据不足时说明已查到什么、还有什么无法确定。' ) ).
+            content = `请现在直接回答我上一条业务或技术问题，依据已取得的工具结果写出正文。证据不足时说明已查到什么、还有什么无法确定。`
+                      && gc_action_evidence ) ).
           response = mo_client->execute( auto_add_response = abap_false auto_retries = 0 ).
         ENDIF.
         IF iv_recover_only = abap_true OR ( response-success = abap_true AND has_answer( response ) = abap_false
@@ -792,6 +793,7 @@ CLASS ltc_session DEFINITION FOR TESTING DURATION SHORT RISK LEVEL HARMLESS.
     DATA session TYPE REF TO lcl_test_session.
     METHODS setup.
     METHODS plain_answer FOR TESTING.
+    METHODS clarify_then_follow_up FOR TESTING.
     METHODS fifth_batch FOR TESTING.
     METHODS sixth_then_next FOR TESTING.
     METHODS summary_failure FOR TESTING.
@@ -824,12 +826,33 @@ CLASS ltc_session IMPLEMENTATION.
     cl_abap_unit_assert=>assert_equals( act = session->fake->answers exp = 1 ).
     cl_abap_unit_assert=>assert_equals( act = session->fake->tool_calls exp = 0 ).
   ENDMETHOD.
+  METHOD clarify_then_follow_up.
+    " 模型先给出澄清问题。用户补充后，下一次请求应带上前文并能调用工具。
+    DATA(question) = CONV string( '请指明要查的业务动作。' ).
+    session->fake->plan_empty( at_call = 1 body = question ).
+    cl_abap_unit_assert=>assert_initial( session->send( gc_message ) ).
+    cl_abap_unit_assert=>assert_initial( session->fake->tool_calls ).
+    cl_abap_unit_assert=>assert_equals( act = session->fake->model_calls exp = 1 ).
+    session->fake->plan_call( at_call = 2 name = 'READ_SOURCE' args = NEW zcl_ai_tool_read_source=>ty_input(
+      object_type = 'INCL' object_name = 'ZLLM_CHAT_SESSION' start_line = 1 end_line = 1 max_lines = 1 ) ).
+    DATA(follow_up) = gc_message && ` 2`.
+    cl_abap_unit_assert=>assert_initial( session->send( follow_up ) ).
+    DATA(turn) = session->fake->attempts[ 2 ].
+    cl_abap_unit_assert=>assert_equals( act = lines( turn-messages ) exp = 3 ).
+    cl_abap_unit_assert=>assert_equals( act = turn-messages[ 2 ]-role exp = zif_llm_client=>role_assistant ).
+    cl_abap_unit_assert=>assert_equals( act = turn-messages[ 2 ]-content exp = question ).
+    cl_abap_unit_assert=>assert_equals( act = turn-messages[ 3 ]-content exp = follow_up ).
+    cl_abap_unit_assert=>assert_equals( act = session->fake->tool_calls exp = 1 ).
+  ENDMETHOD.
   METHOD fifth_batch.
     session->fake->rounds_left = 5.
     cl_abap_unit_assert=>assert_initial( session->send( gc_message ) ).
     cl_abap_unit_assert=>assert_equals( act = session->fake->answers exp = 1 ).
     cl_abap_unit_assert=>assert_equals( act = session->fake->model_calls exp = 6 ).
     cl_abap_unit_assert=>assert_equals( act = session->fake->tool_calls exp = 10 ).
+    DATA(final_request) = session->fake->attempts[ 6 ].
+    cl_abap_unit_assert=>assert_equals( act = final_request-choice exp = zif_llm_client=>tool_choice_none ).
+    cl_abap_unit_assert=>assert_true( boolc( final_request-messages[ lines( final_request-messages ) ]-content CS '哪两个节点之间还缺证据' ) ).
   ENDMETHOD.
   METHOD sixth_then_next.
     DATA lv_error TYPE string.
@@ -955,6 +978,8 @@ CLASS ltc_session IMPLEMENTATION.
     cl_abap_unit_assert=>assert_equals( act = lines( retry-messages ) exp = 2 ).
     cl_abap_unit_assert=>assert_equals( act = retry-messages[ 1 ]-role exp = zif_llm_client=>role_system ).
     cl_abap_unit_assert=>assert_true( boolc( retry-messages[ 1 ]-content CS '调用位置和行号' ) ).
+    cl_abap_unit_assert=>assert_true( boolc( retry-messages[ 1 ]-content CS '动作仍有歧义就先澄清'
+      AND retry-messages[ 1 ]-content CS '哪两个节点之间还缺证据' ) ).
     cl_abap_unit_assert=>assert_equals( act = retry-messages[ 2 ]-role exp = zif_llm_client=>role_user ).
     DATA(retry_text) = retry-messages[ 2 ]-content.
     cl_abap_unit_assert=>assert_true( boolc( retry_text CS gc_message AND retry_text CS 'ZLLM_CHAT_SESSION' ) ).
@@ -1596,6 +1621,15 @@ CLASS ltc_registered_ddic IMPLEMENTATION.
     DATA(json) = probe->render( it_tools = registered_tools iv_choice = zif_llm_client=>tool_choice_none it_messages = history ).
     cl_abap_unit_assert=>assert_false( boolc( json CS '"tools":' ) ).
     cl_abap_unit_assert=>assert_true( boolc( json CS 'read-hit' AND json CS 'INTERFACE_DECLARATION' ) ).
+    " 同一个接口方法的客户实现由实现类限定，实际回读验证与声明查引用使用不同的名称。
+    args = NEW #( object_type = 'METH' object_name = 'ZCL_AI_TOOL_FIND_REFS=>ZIF_LLM_TOOL~EXECUTE'
+                  start_line = 1 end_line = 0 max_lines = 40 ).
+    reader->execute( data = args tool_call_id = 'read-implementation' ).
+    chat->add_tool_result( reader ). history = chat->get_messages( ).
+    CLEAR page.
+    zcl_llm_common=>from_json( EXPORTING json = history[ 3 ]-content CHANGING data = page ).
+    cl_abap_unit_assert=>assert_equals( act = page-status exp = 'OK' ).
+    cl_abap_unit_assert=>assert_true( boolc( to_upper( page-source ) CS '->FIND_REFERENCES(' ) ).
   ENDMETHOD.
 
   METHOD object_info_via_client.
@@ -1704,12 +1738,17 @@ CLASS ltc_registered_ddic IMPLEMENTATION.
     FIND FIRST OCCURRENCE OF '按按钮或业务动作查增强' IN message-content MATCH OFFSET DATA(rule_offset).
     cl_abap_unit_assert=>assert_subrc( ).
     DATA(rule) = message-content+rule_offset.
+    DATA(clarify_pos) = find( val = rule sub = '本轮先澄清' ).
     DATA(command_pos) = find( val = rule sub = '功能码' ).
     DATA(branch_pos) = find( val = rule sub = '处理分支' ).
     DATA(site_pos) = find( val = rule sub = '增强调用点' ).
     DATA(impl_pos) = find( val = rule sub = '客户实现' ).
-    cl_abap_unit_assert=>assert_true( boolc( command_pos >= 0 AND command_pos < branch_pos
+    cl_abap_unit_assert=>assert_true( boolc( clarify_pos >= 0 AND clarify_pos < command_pos AND command_pos < branch_pos
       AND branch_pos < site_pos AND site_pos < impl_pos ) ).
+    cl_abap_unit_assert=>assert_true( boolc( find( val = rule sub = '不调用工具' ) > clarify_pos
+      AND find( val = rule sub = '不调用工具' ) < command_pos ) ).
+    cl_abap_unit_assert=>assert_true( boolc( rule CS 'IF/ELSE' AND rule CS '下一轮优先回读该分支及其转发方法' ) ).
+    cl_abap_unit_assert=>assert_true( boolc( rule CS 'object_name=接口名=>方法名' AND rule CS 'object_name=实现类名=>接口名~方法名' ) ).
     cl_abap_unit_assert=>assert_true( boolc( message-content CS '调用位置和行号' ) ).
   ENDMETHOD.
 
