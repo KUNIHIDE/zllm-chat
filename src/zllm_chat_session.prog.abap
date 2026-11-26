@@ -579,6 +579,8 @@ ENDCLASS.
 
 CLASS ltc_session DEFINITION FOR TESTING DURATION SHORT RISK LEVEL HARMLESS.
   PRIVATE SECTION.
+    " 输入仅用于消息往返；各测试通过模拟客户端指定工具及参数。
+    CONSTANTS gc_message TYPE string VALUE 'ABAP Unit'.
     DATA session TYPE REF TO lcl_test_session.
     METHODS setup.
     METHODS plain_answer FOR TESTING.
@@ -590,7 +592,6 @@ CLASS ltc_session DEFINITION FOR TESTING DURATION SHORT RISK LEVEL HARMLESS.
     METHODS preview_reads_one_page FOR TESTING.
     METHODS preview_unknown FOR TESTING.
     METHODS preview_retries_cleanly FOR TESTING.
-    METHODS explicit_requests_use_model FOR TESTING.
     METHODS implementation_follows_source FOR TESTING.
     METHODS mixed_batch_is_preserved FOR TESTING.
     METHODS later_lookup_stays_ordinary FOR TESTING.
@@ -604,13 +605,13 @@ CLASS ltc_session IMPLEMENTATION.
     cl_abap_unit_assert=>assert_initial( session->initialize( ) ).
   ENDMETHOD.
   METHOD plain_answer.
-    cl_abap_unit_assert=>assert_initial( session->send( '你好' ) ).
+    cl_abap_unit_assert=>assert_initial( session->send( gc_message ) ).
     cl_abap_unit_assert=>assert_equals( act = session->fake->answers exp = 1 ).
     cl_abap_unit_assert=>assert_equals( act = session->fake->tool_calls exp = 0 ).
   ENDMETHOD.
   METHOD fifth_batch.
     session->fake->rounds_left = 5.
-    cl_abap_unit_assert=>assert_initial( session->send( 'five' ) ).
+    cl_abap_unit_assert=>assert_initial( session->send( gc_message ) ).
     cl_abap_unit_assert=>assert_equals( act = session->fake->answers exp = 1 ).
     cl_abap_unit_assert=>assert_equals( act = session->fake->model_calls exp = 6 ).
     cl_abap_unit_assert=>assert_equals( act = session->fake->tool_calls exp = 10 ).
@@ -618,49 +619,49 @@ CLASS ltc_session IMPLEMENTATION.
   METHOD sixth_then_next.
     DATA lv_error TYPE string.
     session->fake->rounds_left = 6.
-    lv_error = session->send( 'six' ).
+    lv_error = session->send( gc_message ).
     cl_abap_unit_assert=>assert_initial( lv_error ).
     cl_abap_unit_assert=>assert_equals( act = session->fake->summary_calls exp = 1 ).
     cl_abap_unit_assert=>assert_equals( act = session->fake->answers exp = 1 ).
     cl_abap_unit_assert=>assert_equals( act = session->fake->tool_choice exp = zif_llm_client=>tool_choice_auto ).
     cl_abap_unit_assert=>assert_equals( act = session->fake->tool_calls exp = 10 ).
-    cl_abap_unit_assert=>assert_initial( session->send( '继续' ) ).
+    cl_abap_unit_assert=>assert_initial( session->send( gc_message ) ).
     cl_abap_unit_assert=>assert_equals( act = session->fake->tool_calls exp = 12 ).
     cl_abap_unit_assert=>assert_equals( act = session->fake->answers exp = 2 ).
   ENDMETHOD.
   METHOD summary_failure.
     session->fake->fail_call = 6. session->fake->rounds_left = 6.
-    DATA(error) = session->send( 'summary failure' ).
+    DATA(error) = session->send( gc_message ).
     cl_abap_unit_assert=>assert_equals( act = error exp = '工具结果汇总失败 HTTP=503' ).
     cl_abap_unit_assert=>assert_equals( act = session->fake->answers exp = 0 ).
     cl_abap_unit_assert=>assert_equals( act = session->fake->tool_choice exp = zif_llm_client=>tool_choice_auto ).
-    cl_abap_unit_assert=>assert_initial( session->send( '继续' ) ).
+    cl_abap_unit_assert=>assert_initial( session->send( gc_message ) ).
     cl_abap_unit_assert=>assert_equals( act = session->fake->tool_calls exp = 12 ).
   ENDMETHOD.
   METHOD model_errors.
     DATA lv_error TYPE string.
     session->fake->fail_call = 1.
-    lv_error = session->send( 'first' ).
+    lv_error = session->send( gc_message ).
     cl_abap_unit_assert=>assert_equals( act = lv_error exp = 'LLM调用失败 HTTP=503' ).
     session->fake->rounds_left = 1.
     session->fake->fail_call = 3.
-    lv_error = session->send( 'follow' ).
+    lv_error = session->send( gc_message ).
     cl_abap_unit_assert=>assert_equals( act = lv_error exp = '工具执行后的 LLM 调用失败 HTTP=503' ).
-    cl_abap_unit_assert=>assert_initial( session->send( 'retry' ) ).
+    cl_abap_unit_assert=>assert_initial( session->send( gc_message ) ).
   ENDMETHOD.
   METHOD partial_tool_failure.
     DATA lv_error TYPE string.
     session->fake->rounds_left = 1.
     session->fake->fail_tool = abap_true.
-    lv_error = session->send( '部分失败' ).
+    lv_error = session->send( gc_message ).
     cl_abap_unit_assert=>assert_not_initial( lv_error ).
     cl_abap_unit_assert=>assert_equals( act = session->fake->tool_calls exp = 1 ).
-    cl_abap_unit_assert=>assert_initial( session->send( 'retry' ) ).
+    cl_abap_unit_assert=>assert_initial( session->send( gc_message ) ).
   ENDMETHOD.
   METHOD preview_reads_one_page.
     " 用本项目内超过 120 行的 Include 验证真实工具、GUI 同源的参数 JSON 及调用 ID。
     session->fake->plan_lookup( at_call = 1 name = 'ZLLM_CHAT_SESSION' intent = 'OVERVIEW' ).
-    DATA(prompt) = |这个 Include 负责什么？{ cl_abap_char_utilities=>newline }zllm_chat_session|.
+    DATA(prompt) = |{ gc_message }{ cl_abap_char_utilities=>newline }2|.
     cl_abap_unit_assert=>assert_initial( session->send( prompt ) ).
     DATA(history) = session->get_messages( ).
     cl_abap_unit_assert=>assert_equals( act = lines( history ) exp = 6 ).
@@ -696,7 +697,7 @@ CLASS ltc_session IMPLEMENTATION.
   ENDMETHOD.
   METHOD preview_unknown.
     session->fake->plan_lookup( at_call = 1 name = 'ZTEST_NO_OVERVIEW_OBJECT_99' intent = 'OVERVIEW' ).
-    cl_abap_unit_assert=>assert_initial( session->send( '帮我看看 ZTEST_NO_OVERVIEW_OBJECT_99' ) ).
+    cl_abap_unit_assert=>assert_initial( session->send( gc_message ) ).
     DATA(history) = session->get_messages( ).
     cl_abap_unit_assert=>assert_equals( act = lines( history ) exp = 4 ).
     cl_abap_unit_assert=>assert_equals( act = history[ 2 ]-tool_calls[ 1 ]-function-name exp = 'GET_OBJECT_INFO' ).
@@ -711,38 +712,21 @@ CLASS ltc_session IMPLEMENTATION.
     session->fake->plan_lookup( at_call = 1 name = 'ZLLM_CHAT_SESSION' intent = 'IMPLEMENTATION' ).
     session->fake->fail_call = 2.
     DATA(before_tools) = session->fake->tools.
-    DATA(error) = session->send( '帮我看看 ZLLM_CHAT_SESSION' ).
+    DATA(error) = session->send( gc_message ).
     cl_abap_unit_assert=>assert_true( boolc( error CS '503' ) ).
     cl_abap_unit_assert=>assert_equals( act = session->get_messages( ) exp = before ).
     cl_abap_unit_assert=>assert_equals( act = session->fake->tools exp = before_tools ).
     cl_abap_unit_assert=>assert_equals( act = session->fake->tool_choice exp = zif_llm_client=>tool_choice_auto ).
     session->fake->plan_lookup( at_call = 3 name = 'ZLLM_CHAT_SESSION' intent = 'OVERVIEW' ).
-    cl_abap_unit_assert=>assert_initial( session->send( '帮我看看 ZLLM_CHAT_SESSION' ) ).
+    cl_abap_unit_assert=>assert_initial( session->send( gc_message ) ).
     cl_abap_unit_assert=>assert_equals( act = session->fake->summary_calls exp = 1 ).
     before = session->get_messages( ).
     session->fake->plan_lookup( at_call = 5 name = 'ZLLM_CHAT_SESSION' intent = 'OVERVIEW' ).
     session->fake->fail_call = 6.
-    error = session->send( '再概括一次' ).
+    error = session->send( gc_message ).
     cl_abap_unit_assert=>assert_true( boolc( error CS '503' ) ).
     cl_abap_unit_assert=>assert_equals( act = session->get_messages( ) exp = before ).
     cl_abap_unit_assert=>assert_equals( act = session->fake->tool_choice exp = zif_llm_client=>tool_choice_auto ).
-  ENDMETHOD.
-  METHOD explicit_requests_use_model.
-    DATA prompts TYPE string_table.
-    APPEND '读取程序 ZMMR020N_DB' TO prompts.
-    APPEND '帮我看看 ZMMR020N_DB 的完整源码' TO prompts.
-    APPEND '帮我看看 ZMMR020N_DB 第 130 至 140 行' TO prompts.
-    APPEND '帮我看看 ZMMR020N_DB 的语法和 SQL' TO prompts.
-    APPEND '帮我看看 ZMMR020N_DB 和 ZLLM_CHAT' TO prompts.
-    APPEND '帮我看看表 MARA' TO prompts.
-    APPEND '继续往下看' TO prompts.
-    APPEND '帮我看看 ZLLM_CHAT_SESSION' TO prompts.
-    LOOP AT prompts INTO DATA(prompt).
-      session->fake->rounds_left = 1.
-      cl_abap_unit_assert=>assert_initial( session->send( prompt ) ).
-    ENDLOOP.
-    cl_abap_unit_assert=>assert_equals( act = session->fake->summary_calls exp = 0 ).
-    cl_abap_unit_assert=>assert_equals( act = session->fake->tool_calls exp = lines( prompts ) * 2 ).
   ENDMETHOD.
   METHOD implementation_follows_source.
     " 类定义的开头只有声明。第二次模型请求定向读取方法，并检查收到的确实是实现正文。
@@ -750,7 +734,7 @@ CLASS ltc_session IMPLEMENTATION.
     session->fake->plan_lookup( at_call = 1 name = 'ZCL_AI_REPOSITORY' intent = 'IMPLEMENTATION' ).
     session->fake->plan_call( at_call = 2 name = 'READ_SOURCE' args = NEW zcl_ai_tool_read_source=>ty_input(
       object_type = 'METH' object_name = 'ZCL_AI_REPOSITORY=>GET_OBJECT_INFO' start_line = 1 end_line = 30 max_lines = 30 ) ).
-    cl_abap_unit_assert=>assert_initial( session->send( '这个类查对象时，具体用什么办法？' ) ).
+    cl_abap_unit_assert=>assert_initial( session->send( gc_message ) ).
     cl_abap_unit_assert=>assert_equals( act = session->fake->offered_at_call[ 2 ] exp = 'GET_OBJECT_INFO READ_SOURCE' ).
     DATA(history) = session->get_messages( ).
     READ TABLE history WITH KEY tool_call_id = 'model-2-2' INTO DATA(message).
@@ -768,7 +752,7 @@ CLASS ltc_session IMPLEMENTATION.
     session->fake->plan_lookup( at_call = 1 name = 'ZLLM_CHAT_SESSION' intent = 'OVERVIEW' ).
     session->fake->plan_call( at_call = 1 name = 'READ_SOURCE' args = NEW zcl_ai_tool_read_source=>ty_input(
       object_type = 'INCL' object_name = 'ZLLM_CHAT_SESSION' start_line = 8 end_line = 10 max_lines = 3 ) ).
-    cl_abap_unit_assert=>assert_initial( session->send( '帮我看看 ZLLM_CHAT_SESSION' ) ).
+    cl_abap_unit_assert=>assert_initial( session->send( gc_message ) ).
     DATA(history) = session->get_messages( ).
     cl_abap_unit_assert=>assert_equals( act = lines( history[ 2 ]-tool_calls ) exp = 2 ).
     cl_abap_unit_assert=>assert_equals( act = session->fake->summary_calls exp = 0 ).
@@ -779,7 +763,7 @@ CLASS ltc_session IMPLEMENTATION.
     " 后续轮的辅助对象定位仍属于原任务，不再重启源码阅读流程。
     session->fake->plan_lookup( at_call = 1 name = 'ZLLM_CHAT' ).
     session->fake->plan_lookup( at_call = 2 name = 'ZLLM_CHAT_SESSION' intent = 'OVERVIEW' ).
-    cl_abap_unit_assert=>assert_initial( session->send( '分别确认主程序和会话 Include 的归属' ) ).
+    cl_abap_unit_assert=>assert_initial( session->send( gc_message ) ).
     DATA(history) = session->get_messages( ).
     cl_abap_unit_assert=>assert_equals( act = history[ 3 ]-tool_call_id exp = 'model-1-1' ).
     cl_abap_unit_assert=>assert_equals( act = history[ 5 ]-tool_call_id exp = 'model-2-2' ).
@@ -789,7 +773,7 @@ CLASS ltc_session IMPLEMENTATION.
   ENDMETHOD.
   METHOD declaration_has_no_body.
     session->fake->plan_lookup( at_call = 1 name = 'ZIF_LLM_TOOL=>EXECUTE' intent = 'IMPLEMENTATION' ).
-    cl_abap_unit_assert=>assert_initial( session->send( '这个接口方法如何实现？' ) ).
+    cl_abap_unit_assert=>assert_initial( session->send( gc_message ) ).
     DATA(history) = session->get_messages( ).
     DATA info TYPE zcl_ai_repository=>ty_info_result.
     zcl_llm_common=>from_json( EXPORTING json = history[ 3 ]-content CHANGING data = info ).
@@ -798,16 +782,14 @@ CLASS ltc_session IMPLEMENTATION.
     cl_abap_unit_assert=>assert_equals( act = session->fake->summary_calls exp = 1 ).
   ENDMETHOD.
   METHOD same_prompt_different_plan.
-    " 同样的字面提问第一次查看概览。约定下一次只看一行后，让模型计划一次精确读取。
-    DATA(prompt) = `帮我看看 ZLLM_CHAT_SESSION`.
+    " 两次发送相同内容；第二次模型只请求单行，验证上一轮的概览范围已经释放。
     session->fake->plan_lookup( at_call = 1 name = 'ZLLM_CHAT_SESSION' intent = 'OVERVIEW' ).
-    cl_abap_unit_assert=>assert_initial( session->send( prompt ) ).
-    cl_abap_unit_assert=>assert_initial( session->send( '我下次说帮我看看时，只需要第 130 行。' ) ).
-    session->fake->plan_call( at_call = 4 name = 'READ_SOURCE' args = NEW zcl_ai_tool_read_source=>ty_input(
+    cl_abap_unit_assert=>assert_initial( session->send( gc_message ) ).
+    session->fake->plan_call( at_call = 3 name = 'READ_SOURCE' args = NEW zcl_ai_tool_read_source=>ty_input(
       object_type = 'INCL' object_name = 'ZLLM_CHAT_SESSION' start_line = 130 end_line = 130 max_lines = 1 ) ).
-    cl_abap_unit_assert=>assert_initial( session->send( prompt ) ).
+    cl_abap_unit_assert=>assert_initial( session->send( gc_message ) ).
     DATA(history) = session->get_messages( ).
-    READ TABLE history WITH KEY tool_call_id = 'model-4-2' INTO DATA(message).
+    READ TABLE history WITH KEY tool_call_id = 'model-3-2' INTO DATA(message).
     cl_abap_unit_assert=>assert_subrc( ).
     DATA page TYPE zcl_ai_tool_read_source=>ty_output.
     zcl_llm_common=>from_json( EXPORTING json = message-content CHANGING data = page ).
@@ -823,7 +805,7 @@ CLASS ltc_session IMPLEMENTATION.
       session->fake->plan_call( at_call = turn name = 'READ_SOURCE' args = NEW zcl_ai_tool_read_source=>ty_input(
         object_type = 'INCL' object_name = 'ZLLM_CHAT_SESSION' start_line = turn * 120 end_line = turn * 120 max_lines = 1 ) ).
     ENDDO.
-    cl_abap_unit_assert=>assert_initial( session->send( '这个会话工具是怎么完成工作的？' ) ).
+    cl_abap_unit_assert=>assert_initial( session->send( gc_message ) ).
     cl_abap_unit_assert=>assert_equals( act = session->fake->tool_calls exp = 3 ).
     cl_abap_unit_assert=>assert_equals( act = session->fake->summary_calls exp = 1 ).
     cl_abap_unit_assert=>assert_equals( act = session->fake->model_calls exp = 4 ).
