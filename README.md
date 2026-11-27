@@ -2,7 +2,7 @@
 
 `ZLLM_CHAT` 是运行在 SAP GUI 中的 ABAP 开发助手。开发者通过事务 `ZAI` 提问，模型可以调用 SAP 工具读取活动源码、核实对象关系、查询运行诊断，再根据结果回答。已知运行基线为 SAP ECC 6.0、SAP_BASIS 7.40 SP03 和支持工具调用的 DeepSeek 模型。
 
-**迁移包已按 abapGit 原生格式整理，可在目标沙箱试装。** `src/` 包含 32 个应用对象的 64 个运行文件。已核对源码、对象元数据、事务入口及屏幕流程。首次部署时，先安装 JSON 库和 LLM 客户端，再导入应用并配置模型连接。新系统的导入、激活和 GUI 运行仍待验收。[安装与验收](docs/INSTALL.md) · [外部依赖与版本记录](docs/DEPENDENCIES.md)
+**迁移包已按 abapGit 原生格式整理，可在目标沙箱试装。** `src/` 包含 34 个应用对象的 68 个运行文件。首次部署时，先安装 JSON 库和 LLM 客户端，再导入应用并配置模型连接。新系统的导入、激活和 GUI 运行仍待验收。[安装与验收](docs/INSTALL.md) · [外部依赖与版本记录](docs/DEPENDENCIES.md)
 
 ## 工具
 
@@ -13,6 +13,7 @@
 | 定位增强及其实现 | `FIND_ENHANCEMENT`、`GET_ENHANCEMENT_INFO` |
 | 查询 Dump、应用日志、后台作业和传输请求 | `READ_DUMP`、`READ_APPLICATION_LOG`、`READ_JOB`、`READ_TRANSPORT` |
 | 分析直接依赖、Open SQL 上下文和活动源码语法 | `ANALYZE_DEPENDENCY`、`READ_SQL_CONTEXT`、`CHECK_SYNTAX` |
+| 复演活动 SELECT 样例，追踪过滤并对照观测 | `REPLAY_SQL` |
 
 ## 代码入口
 
@@ -25,12 +26,13 @@
 | `ZCL_AI_TOOL_*` | 工具参数、调用适配与返回结果 |
 | `ZCL_AI_REPOSITORY` 等服务类 | SAP 仓库查询、索引、诊断和分析 |
 
-应用迁移清单覆盖 32 个独立对象，包括 1 个事务、1 个报表、3 个 Include、15 个适配类和 12 个服务类。屏幕、GUI 状态和文本池随主报表迁移。[逐对象文件及校验值](docs/OBJECTS.csv) · [可直接粘贴的导出名单](docs/EXPORT.md)
+应用迁移清单覆盖 34 个独立对象，包括 1 个事务、1 个报表、3 个 Include、16 个适配类和 13 个服务类。屏幕、GUI 状态和文本池随主报表迁移。[逐对象文件及校验值](docs/OBJECTS.csv) · [可直接粘贴的导出名单](docs/EXPORT.md)
 
 ## 每问的工具预算
 
 - 同一批工具请求算一轮，按请求 ID 逐项执行。自动读取源码首段单独占一轮和一次调用。独立的业务动作澄清计入耗时和 Token，工具轮次为零。
-- 常规上限为 10 轮。第 11 轮起，下一批必须包含本问尚未执行过的新查证请求。绝对上限默认 20，可通过 `initialize( iv_round_ceiling = 15 )` 在 10–20 之间配置。
+- 每题默认 10 轮。第 10 轮后还有新的查证请求时，回复「继续查证」授权本题继续，或回复「按已有证据作答」收尾。延长阶段每批仍需包含新的查证，硬上限默认 20，可通过 `initialize( iv_round_ceiling = 15 )` 在 10–20 之间配置。
+- SQL 诊断沿用同一轮次预算。证据足够时可以提前作答，同一批可以执行多个相互独立的查证。
 - 每批最多 5 项，每问最多实际执行 30 次，同工具同参数最多执行 2 次。已取得的工具回执留在会话历史，可通过 `get_tool_trace( )` 按调用 ID 核对参数、状态和耗时。
 - 执行预算按 4 分钟和模型累计报告的 320,000 Token 检查。接近 Token 上限时给最终汇总发送有长度上限的摘录，优先保留活动源码的完整行、调用关系和实现详情。原始回执保留在历史。SAP 工具调用是同步执行，单次超过 60 秒时会在该次返回后停止派发。
 
@@ -38,3 +40,11 @@
 
 - `SEARCH_SOURCE` 的 `main_program` 将检索限定在主程序及其 Include，`physical_include` 可进一步限定到单个 Include。结果包含可直接用于 `READ_SOURCE` 的参数。
 - `GET_CALL_HIERARCHY` 的 `LOCAL_METH` 支持本地方法的入向与出向追踪。传入主程序和物理 Include，再提供 `本地类=>方法名` 或方法内的 `source_line`。返回调用边的活动源码坐标与节点定义位置，覆盖缺口见 `coverage`。
+
+## SQL 样例诊断
+
+`REPLAY_SQL` 根据活动 SELECT 的物理坐标验证绑定，再按授权业务键重查当前样例。它可以列出下游 ABAP 候选、比较调用者提供的运行观测，或对给出的样例做内存推演。ED1 开放了 ZMM020 当前库存的三个已验证语句。[覆盖、输入与证据口径](docs/SQL_DIAGNOSTICS.md)
+
+## 后台作业组合查询
+
+`READ_JOB` 支持组合日期、ABAP 步骤程序、调度者和当前状态。结果回显筛选范围和匹配步骤。[使用和 SM37 对照](docs/READ_JOB.md)
