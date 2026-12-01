@@ -36,12 +36,16 @@ CLASS lcl_event_receiver IMPLEMENTATION.
     DATA lv_prompt TYPE string.
     DATA lv_error TYPE string.
     DATA lv_action TYPE string.
+    DATA lv_draft_action TYPE string.
     lv_action = action.
     " 先解码完整的 POST 数据，再将动作和正文交给应用层。
     IF lv_action = 'SEND'.
       PERFORM read_submission USING postdata CHANGING lv_action lv_program lv_prompt lv_error.
+    ELSEIF lv_action = 'HISTORY_OLDER' OR lv_action = 'HISTORY_NEWER'.
+      PERFORM read_submission USING postdata CHANGING lv_draft_action lv_program lv_prompt lv_error.
     ENDIF.
-    go_app->on_action( iv_action = lv_action iv_program = lv_program iv_prompt = lv_prompt iv_error = lv_error ).
+    go_app->on_action( iv_action = lv_action iv_program = lv_program iv_prompt = lv_prompt iv_error = lv_error
+                       iv_draft_action = lv_draft_action ).
   ENDMETHOD.
 ENDCLASS.
 
@@ -125,7 +129,7 @@ FORM open_view CHANGING cv_error TYPE string.
 ENDFORM.
 
 FORM display_view USING it_messages TYPE zllm_msgs iv_session_no TYPE i iv_status TYPE string
-                        iv_registered_tools TYPE string
+                        iv_registered_tools TYPE string is_history TYPE lcl_chat_view=>ty_history_options
                   CHANGING cv_error TYPE string.
   DATA lv_html TYPE string.
   DATA lt_html TYPE w3htmltab.
@@ -134,7 +138,8 @@ FORM display_view USING it_messages TYPE zllm_msgs iv_session_no TYPE i iv_statu
     it_messages   = it_messages
     iv_session_no = iv_session_no
     iv_status     = iv_status
-    iv_registered_tools = iv_registered_tools ).
+      iv_registered_tools = iv_registered_tools
+      is_history = is_history ).
 
   CLEAR lt_html.
 

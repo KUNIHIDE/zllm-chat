@@ -6,7 +6,8 @@ CLASS lcl_chat_app DEFINITION FINAL.
     METHODS on_action IMPORTING iv_action TYPE string
                                 iv_prompt TYPE string OPTIONAL
                                 iv_program TYPE string OPTIONAL
-                                iv_error TYPE string OPTIONAL.
+                                iv_error TYPE string OPTIONAL
+                                iv_draft_action TYPE string OPTIONAL.
 
   PRIVATE SECTION.
     DATA mv_open TYPE abap_bool.
@@ -14,9 +15,10 @@ CLASS lcl_chat_app DEFINITION FINAL.
     DATA mv_session_no TYPE i VALUE 1.
     DATA mv_status     TYPE string.
     DATA mv_busy       TYPE abap_bool.
+    DATA mv_history_page TYPE i.
 
     METHODS replace_session RETURNING VALUE(rv_error) TYPE string.
-    METHODS refresh.
+    METHODS refresh IMPORTING is_draft TYPE lcl_chat_view=>ty_history_options OPTIONAL.
     METHODS send_prompt IMPORTING iv_prompt TYPE string.
     METHODS quick_prompt IMPORTING iv_action TYPE string
                                    iv_program TYPE string
@@ -66,6 +68,7 @@ CLASS lcl_chat_app IMPLEMENTATION.
       SET HANDLER me->on_progress FOR mo_session ACTIVATION abap_false.
     ENDIF.
     mo_session = lo_next.
+    CLEAR mv_history_page.
     SET HANDLER me->on_progress FOR mo_session.
   ENDMETHOD.
 
@@ -103,6 +106,13 @@ CLASS lcl_chat_app IMPLEMENTATION.
         ELSE.
           refresh( ).
         ENDIF.
+      WHEN 'HISTORY_OLDER' OR 'HISTORY_NEWER'.
+        IF iv_action = 'HISTORY_OLDER'.
+          ADD 1 TO mv_history_page.
+        ELSEIF mv_history_page > 0.
+          SUBTRACT 1 FROM mv_history_page.
+        ENDIF.
+        refresh( VALUE #( draft_prompt = iv_prompt draft_program = iv_program draft_action = iv_draft_action ) ).
       WHEN 'NEW' OR 'CLEAR'.
         mv_status = replace_session( ).
         IF mv_status IS INITIAL.
@@ -124,14 +134,14 @@ CLASS lcl_chat_app IMPLEMENTATION.
     DATA lx_error TYPE REF TO cx_root.
 
     mv_busy = abap_true.
+    CLEAR mv_history_page.
     TRY.
         IF mo_session IS NOT BOUND.
           " 首次打开时初始化失败，允许用户修正配置后再次发送。
           mv_status = replace_session( ).
         ENDIF.
         IF mo_session IS BOUND.
-          mv_status = 'DeepSeek 正在思考，请稍候……'.
-          refresh( ).
+          on_progress( 'DeepSeek 正在思考，请稍候……' ).
           mv_status = mo_session->send( iv_prompt ).
         ENDIF.
       CATCH cx_root INTO lx_error.
@@ -144,7 +154,11 @@ CLASS lcl_chat_app IMPLEMENTATION.
 
   METHOD on_progress.
     mv_status = iv_text.
-    refresh( ).
+    " 进度只更新 SAP GUI 状态栏。正文、工具回执与暂停选项由发送结束时统一刷新。
+    CHECK mv_open = abap_true.
+    DATA lv_text TYPE c LENGTH 73.
+    lv_text = iv_text.
+    CALL FUNCTION 'SAPGUI_PROGRESS_INDICATOR' EXPORTING text = lv_text EXCEPTIONS OTHERS = 1.
   ENDMETHOD.
 
   METHOD refresh.
@@ -152,6 +166,7 @@ CLASS lcl_chat_app IMPLEMENTATION.
     DATA lv_tools TYPE string.
     DATA lv_error TYPE string.
     DATA lx_error TYPE REF TO cx_root.
+    DATA ls_history TYPE lcl_chat_view=>ty_history_options.
 
     IF mv_open = abap_false.
       RETURN.
@@ -161,7 +176,13 @@ CLASS lcl_chat_app IMPLEMENTATION.
           lt_messages = mo_session->get_messages( ).
           lv_tools = mo_session->registered_tools.
         ENDIF.
-        PERFORM display_view USING lt_messages mv_session_no mv_status lv_tools CHANGING lv_error.
+        IF mv_history_page > 0.
+          DATA(ls_range) = lcl_chat_view=>history_range( it_messages = lt_messages iv_page = mv_history_page ).
+          mv_history_page = ls_range-page.
+        ENDIF.
+        ls_history = is_draft.
+        ls_history-page = mv_history_page.
+        PERFORM display_view USING lt_messages mv_session_no mv_status lv_tools ls_history CHANGING lv_error.
       CATCH cx_root INTO lx_error.
         lv_error = lx_error->get_text( ).
     ENDTRY.
@@ -227,5 +248,6 @@ CLASS lcl_chat_app IMPLEMENTATION.
     PERFORM close_view.
     CLEAR mv_open.
     CLEAR mv_busy.
+    CLEAR mv_history_page.
   ENDMETHOD.
 ENDCLASS.

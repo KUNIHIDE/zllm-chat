@@ -2,14 +2,31 @@
 " SAP GUI 控件、模型客户端和工具执行都由调用方管理。
 CLASS lcl_chat_view DEFINITION FINAL CREATE PRIVATE.
   PUBLIC SECTION.
+    TYPES: BEGIN OF ty_history_options,
+             page TYPE i,
+             draft_action TYPE string,
+             draft_prompt TYPE string,
+             draft_program TYPE string,
+           END OF ty_history_options,
+           BEGIN OF ty_history_range,
+             page TYPE i,
+             last_page TYPE i,
+             first TYPE i,
+             last TYPE i,
+           END OF ty_history_range.
     CLASS-METHODS build_page
       IMPORTING it_messages   TYPE zllm_msgs
                 iv_session_no TYPE i
                 iv_status     TYPE string
                 iv_registered_tools TYPE string OPTIONAL
+                is_history TYPE ty_history_options OPTIONAL
       RETURNING VALUE(rv_html) TYPE string.
+    CLASS-METHODS history_range
+      IMPORTING it_messages TYPE zllm_msgs iv_page TYPE i
+      RETURNING VALUE(rs_range) TYPE ty_history_range.
 
   PRIVATE SECTION.
+    CONSTANTS gc_questions_per_page TYPE i VALUE 10.
     CLASS-METHODS styles RETURNING VALUE(rv_html) TYPE string.
     CLASS-METHODS client_script RETURNING VALUE(rv_html) TYPE string.
     CLASS-METHODS composer_script RETURNING VALUE(rv_html) TYPE string.
@@ -24,7 +41,10 @@ CLASS lcl_chat_view DEFINITION FINAL CREATE PRIVATE.
       RETURNING VALUE(rv_html) TYPE string.
 
     CLASS-METHODS history
-      IMPORTING it_messages TYPE zllm_msgs
+      IMPORTING it_messages TYPE zllm_msgs is_range TYPE ty_history_range
+      RETURNING VALUE(rv_html) TYPE string.
+    CLASS-METHODS history_navigation
+      IMPORTING is_range TYPE ty_history_range
       RETURNING VALUE(rv_html) TYPE string.
 
     CLASS-METHODS tool_round
@@ -34,6 +54,7 @@ CLASS lcl_chat_view DEFINITION FINAL CREATE PRIVATE.
 
     CLASS-METHODS input_area
       IMPORTING iv_status_html TYPE string
+                is_history TYPE ty_history_options
       RETURNING VALUE(rv_html) TYPE string.
 
     CLASS-METHODS context_panel
@@ -56,6 +77,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
     DATA lv_status_html TYPE string.
 
     lv_count = lines( it_messages ).
+    DATA(ls_range) = history_range( it_messages = it_messages iv_page = is_history-page ).
     IF iv_status IS INITIAL.
       lv_status_html = 'Ready'.
     ELSE.
@@ -75,10 +97,12 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '<div class="middle" id="chatMain" role="main">'
       && '<table class="mainTable" width="100%" cellspacing="0" cellpadding="0" border="0">'
       && page_header( )
-      && '<tr><td class="chatCell" valign="top"><div class="chat" id="chatHistory"><div class="chatInner">'
-      && history( it_messages )
+      && '<tr><td class="chatCell" valign="top">'
+      && history_navigation( ls_range )
+      && |<div class="chat" id="chatHistory" data-history-page="{ ls_range-page }"><div class="chatInner">|
+      && history( it_messages = it_messages is_range = ls_range )
       && '</div></div></td></tr>'
-      && input_area( lv_status_html )
+      && input_area( iv_status_html = lv_status_html is_history = is_history )
       && '</table></div>'
       && context_panel( iv_session_no  = iv_session_no
                         iv_count       = lv_count
@@ -134,13 +158,45 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '</tr>'.
   ENDMETHOD.
 
+  METHOD history_range.
+    DATA starts TYPE STANDARD TABLE OF i WITH EMPTY KEY.
+    LOOP AT it_messages TRANSPORTING NO FIELDS WHERE role = zif_llm_client=>role_user.
+      APPEND sy-tabix TO starts.
+    ENDLOOP.
+    rs_range-first = 1.
+    rs_range-last = lines( it_messages ).
+    DATA(questions) = lines( starts ).
+    CHECK questions > gc_questions_per_page.
+    rs_range-last_page = ( questions - 1 ) DIV gc_questions_per_page.
+    rs_range-page = nmin( val1 = rs_range-last_page val2 = nmax( val1 = 0 val2 = iv_page ) ).
+    DATA(last_question) = questions - rs_range-page * gc_questions_per_page.
+    DATA(first_question) = last_question - gc_questions_per_page + 1.
+    IF first_question > 1. rs_range-first = starts[ first_question ]. ENDIF.
+    IF last_question < questions.
+      DATA(next_question) = last_question + 1.
+      rs_range-last = starts[ next_question ] - 1.
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD history_navigation.
+    CHECK is_range-last_page > 0.
+    rv_html = '<div class="historyNav" aria-label="对话分页">'.
+    IF is_range-page < is_range-last_page.
+      rv_html = rv_html && '<button type="button" onclick="return requestHistory(&quot;HISTORY_OLDER&quot;)">更早的对话</button>'.
+    ENDIF.
+    IF is_range-page > 0.
+      rv_html = rv_html && '<button type="button" onclick="return requestHistory(&quot;HISTORY_NEWER&quot;)">较新的对话</button>'.
+    ENDIF.
+    rv_html = rv_html && |<span>第 { is_range-last_page - is_range-page + 1 } / { is_range-last_page + 1 } 页</span></div>|.
+  ENDMETHOD.
+
   METHOD history.
     DATA lv_round TYPE i.
     DATA lv_bubble TYPE string.
     DATA lv_content TYPE string.
     FIELD-SYMBOLS <message> LIKE LINE OF it_messages.
 
-    LOOP AT it_messages ASSIGNING <message>.
+    LOOP AT it_messages ASSIGNING <message> FROM is_range-first TO is_range-last.
       CASE <message>-role.
         WHEN zif_llm_client=>role_user.
           " 每次遇到新的用户问题，下一批工具请求重新从第 1 轮计数。
@@ -153,9 +209,11 @@ CLASS lcl_chat_view IMPLEMENTATION.
             " 同一条助手消息中的多个工具共用同一轮次。
             ADD 1 TO lv_round.
             rv_html = rv_html && tool_round( is_message = <message> iv_round = lv_round ).
-            IF <message>-content IS INITIAL.
-              CONTINUE.
-            ENDIF.
+          ENDIF.
+          " 工具请求单独显示，只有可见正文才另生成回答气泡。
+          FIND REGEX '[^[:space:]]' IN <message>-content.
+          IF sy-subrc <> 0.
+            CONTINUE.
           ENDIF.
           " 先让 PRE 保护模型原文的缩进，再按 Markdown 排版。SPAN 保留正文开头的换行。
           " 换行用字符引用穿过 HTML Viewer 的固定宽度传输行，与源码行号无关。
@@ -177,47 +235,57 @@ CLASS lcl_chat_view IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD tool_round.
-    DATA lv_name TYPE string.
-    DATA lv_args TYPE string.
+    DATA lt_names TYPE string_table.
+    DATA lt_details TYPE string_table.
+    DATA lv_names TYPE string.
+    DATA lv_details TYPE string.
     FIELD-SYMBOLS <call> LIKE LINE OF is_message-tool_calls.
-
+    LOOP AT is_message-tool_calls ASSIGNING <call>.
+      IF lt_details IS NOT INITIAL. APPEND `` TO lt_details. ENDIF.
+      APPEND <call>-function-name TO lt_names.
+      APPEND <call>-function-name TO lt_details.
+      " json_response 保留模型发出的原始参数，包括引号、换行以及 ABAP 字段符号。
+      APPEND COND string( WHEN <call>-function-json_response IS INITIAL THEN '（参数为空）'
+        ELSE <call>-function-json_response ) TO lt_details.
+    ENDLOOP.
+    CONCATENATE LINES OF lt_names INTO lv_names SEPARATED BY '、'.
+    CONCATENATE LINES OF lt_details INTO lv_details SEPARATED BY cl_abap_char_utilities=>newline.
     rv_html = '<div class="msg msgAi"><div class="role">'
       && |第 { iv_round } 轮工具请求|
-      && '</div><div class="bubble bubbleAi">'.
-
-    LOOP AT is_message-tool_calls ASSIGNING <call>.
-      lv_name = <call>-function-name.
-      lv_name = escape_text( iv_text = lv_name ).
-      " json_response 保留模型发出的原始参数，包括引号、换行以及 ABAP 字段符号。
-      lv_args = <call>-function-json_response.
-      IF lv_args IS INITIAL.
-        lv_args = '（参数为空）'.
-      ELSE.
-        lv_args = escape_text( iv_text = lv_args ).
-      ENDIF.
-      rv_html = rv_html
-        && '<div><strong>' && lv_name && '</strong></div>'
-        && '<div style="font-family:monospace;white-space:pre-wrap;word-break:break-all;margin:2px 0 6px;">'
-        && lv_args && '</div>'.
-    ENDLOOP.
-    rv_html = rv_html && '</div></div>'.
+      && '</div><div class="bubble bubbleAi toolRound">'
+      && '<span class="toolNames">' && escape_text( iv_text = lv_names ) && '</span>'
+      && |<button type="button" aria-expanded="false" onclick="return toggleToolDetails(this)">参数（{ lines( lt_names ) }）</button>|
+      && '<textarea class="toolRaw" style="display:none" aria-hidden="true">'
+      && escape_text( iv_text = lv_details iv_line_break = '&#10;' )
+      && '</textarea></div></div>'.
   ENDMETHOD.
 
   METHOD input_area.
+    DATA(lv_mode) = COND string( WHEN is_history-draft_action = 'Q1' OR is_history-draft_action = 'Q2'
+      OR is_history-draft_action = 'Q3' THEN is_history-draft_action ).
+    DATA(lv_draft) = CONV string( '' ).
+    DATA(lv_draft_attr) = CONV string( '' ).
+    IF is_history-draft_prompt IS NOT INITIAL.
+      " 用占位字符保护开头的换行，页面初始化时移除。
+      lv_draft = ` ` && escape_text( iv_text = is_history-draft_prompt iv_line_break = '&#10;' ).
+      lv_draft_attr = ' data-draft="1"'.
+    ENDIF.
     rv_html =
       '<tr>'
       && '<td id="inputArea" class="inputArea" valign="top">'
       && '<form id="chatForm" method="post" action="SAPEVENT:SEND" onsubmit="return prepareSubmit();">'
-      && '<input type="hidden" id="quick_mode" name="quick_mode" value="">'
+      && '<input type="hidden" id="quick_mode" name="quick_mode" value="' && lv_mode && '">'
       && '<input type="hidden" id="program_b64" name="program_b64" value="">'
       && '<div id="quickOptions" class="quickOptions" style="display:none">'
       && '<div class="quickHeading"><strong id="quickTitle"></strong>'
       && '<button type="button" class="quickCancel" onclick="chooseQuick(&quot;&quot;)">返回普通聊天</button></div>'
       && '<label for="programName" id="programLabel">程序名</label> '
-      && '<input type="text" id="programName" class="programName" maxlength="40" placeholder="例如 ZLLM_CHAT">'
+      && '<input type="text" id="programName" class="programName" maxlength="40" placeholder="例如 ZLLM_CHAT" value="'
+      && escape_text( iv_text = is_history-draft_program iv_line_break = '&#10;' ) && '">'
       && '</div>'
       && '<label for="prompt" id="promptLabel" class="promptLabel" style="display:none"></label>'
-      && '<textarea id="prompt" class="prompt" aria-label="聊天消息" placeholder="请输入问题……"></textarea>'
+      && '<textarea id="prompt" class="prompt" aria-label="聊天消息" placeholder="请输入问题……"'
+      && lv_draft_attr && '>' && lv_draft && '</textarea>'
       && '<input type="hidden" id="prompt_b64" name="prompt_b64" value="">'
       && '<div class="buttonRow">'
       && '<button class="sendButton" type="submit">发送</button>'
@@ -363,11 +431,16 @@ CLASS lcl_chat_view IMPLEMENTATION.
       " 外层只负责滚动和高度，内边距单独放在内层，避免重复计算。
       && '.chat{overflow:auto;background:#f5f7fa;}'
       && '.chatInner{padding:18px 22px;}'
+      && '.historyNav{padding:5px 22px;color:#556477;font-size:12px;border-bottom:1px solid #dce2e9;}'
+      && '.historyNav button{margin-right:8px;padding:2px 7px;cursor:pointer;}'
       && '.empty{text-align:center;color:#8793a5;padding:2.5em 0;}'
       && '.emptyTitle{font-size:22px;color:#59667b;font-weight:bold;margin-bottom:8px;}'
       && '.msg{margin-bottom:16px;clear:both;}'
       && '.msgUser{text-align:right;}'
       && '.msgAi{text-align:left;}'
+      && '.toolRound button{margin-left:8px;cursor:pointer;padding:2px 6px;font-size:11px;}'
+      && '.toolNames{font-weight:bold;}'
+      && '.toolDetails{margin:6px 0 0;white-space:pre-wrap;word-wrap:break-word;overflow:auto;max-height:24em;}'
       && '.role{font-size:11px;font-weight:bold;color:#6f7c90;margin-bottom:5px;}'
       && '.bubble{display:inline-block;max-width:82%;'
       && 'padding:11px 14px;border-radius:9px;'
@@ -385,6 +458,9 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '.markdownReply code{font-family:Consolas,"Courier New",monospace;background:#edf1f5;padding:1px 3px;}'
       && '.replyCode{margin:6px 0;background:#f5f7fa;border:1px solid #d8dee8;}'
       && '.replyCodeLang{padding:3px 8px;color:#556477;border-bottom:1px solid #d8dee8;font-size:11px;}'
+      && '.replyCodeBar{overflow:hidden;zoom:1;line-height:20px;}'
+      && '.replyCopy{float:right;margin-left:8px;padding:1px 6px;cursor:pointer;background:#fff;color:#35465a;border:1px solid #b6c2d2;font-size:11px;}'
+      && '.replyCopyText{display:block;width:96%;margin:4px auto;font-family:Consolas,"Courier New",monospace;}'
       && '.replyCode pre{margin:0;padding:8px 10px;overflow:auto;white-space:pre;word-wrap:normal;word-break:normal;}'
       && '.replyCode pre code{padding:0;background:transparent;white-space:pre;}'
       && '.replyTableWrap{max-width:100%;overflow-x:auto;margin:6px 0;}'
@@ -529,6 +605,33 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '  function fenceStart(s){return /^ {0,3}(\x60{3,}|~{3,})(.*)$/.exec(s);}'
       && '  function heading(s){return /^ {0,3}(#{1,6})(?:[ \t]+(.*)|$)/.exec(s);}'
       && '  function itemStart(s){return /^( *)([-+*]|\d{1,9}[.)])[ \t]+(.*)$/.exec(s);}'
+      && '  function addCopy(bar,block,rawCode){'
+      && '    var button=document.createElement("button"), label=document.createTextNode("复制"), fallback, timer;'
+      && '    button.className="replyCopy";button.title="复制本代码块";button.appendChild(label);'
+      && '    function copied(){'
+      && '      if(fallback){block.removeChild(fallback);fallback=null;button.focus();}'
+      && '      label.nodeValue="已复制";window.clearTimeout(timer);'
+      && '      timer=window.setTimeout(function(){label.nodeValue="复制";},1800);'
+      && '    }'
+      && '    function selectPlainText(){'
+      && '      window.clearTimeout(timer);'
+      && '      if(!fallback){'
+      && '        fallback=document.createElement("textarea");fallback.className="replyCopyText";'
+      && '        fallback.setAttribute("aria-label","原始代码");fallback.readOnly=true;fallback.rows=5;'
+      && '        fallback.value=rawCode;block.appendChild(fallback);'
+      && '      }'
+      && '      fallback.focus();fallback.select();label.nodeValue="按 Ctrl+C";'
+      && '    }'
+      && '    button.onclick=function(){'
+      && '      try{'
+      && '        if(window.clipboardData&&window.clipboardData.setData("Text",rawCode)){copied();return false;}'
+      && '        var clipboard=window.navigator.clipboard;'
+      && '        if(clipboard&&clipboard.writeText){clipboard.writeText(rawCode).then(copied,selectPlainText);return false;}'
+      && '      }catch(e){}'
+      && '      selectPlainText();return false;'
+      && '    };'
+      && '    if(bar.firstChild){bar.insertBefore(button,bar.firstChild);}else{bar.appendChild(button);}'
+      && '  }'
       " 先消费整段围栏，再处理其余块。源码的缩进、空行、竖线与星号都按原样输出。
       && '  function addFence(parent,lines,i,open){'
       && '    var marker=open[1], begin=++i;'
@@ -537,12 +640,17 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '      if(close&&close[1].charAt(0)===marker.charAt(0)&&close[1].length>=marker.length&&!trim(close[2])){break;}'
       && '      i++;'
       && '    }'
+      " 在生成显示节点前保存代码。复制直接使用 Windows 换行的纯文本。
+      && '    var rawCode=lines.slice(begin,i).join("\r\n");'
+      && '    if(i>begin&&i<lines.length){rawCode+="\r\n";}'
       && '    var block=document.createElement("div"), pre=document.createElement("pre"), code=document.createElement("code");'
       && '    block.className="replyCode";'
       && '    var language=/^([a-z0-9_#+.-]{1,32})(?:\s|$)/i.exec(trim(open[2]));'
-      && '    if(language){'
-      && '      var label=document.createElement("div");label.className="replyCodeLang";'
-      && '      putText(label,language[1]);block.appendChild(label);'
+      && '    if(language||rawCode){'
+      && '      var bar=document.createElement("div");bar.className="replyCodeLang"+(rawCode?" replyCodeBar":"");'
+      && '      if(language){putText(bar,language[1]);}'
+      && '      if(rawCode){addCopy(bar,block,rawCode);}'
+      && '      block.appendChild(bar);'
       && '    }'
       " 旧版 MSHTML 会把文本节点中的 LF 显示在同一行。每个真实行界显式放一个 BR。
       && '    for(var n=begin;n<i;n++){'
@@ -619,7 +727,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
     rv_html =
       'function field(id){return document.getElementById(id);}'
       && 'function labelText(el,s){while(el.firstChild){el.removeChild(el.firstChild);}el.appendChild(document.createTextNode(s));}'
-      && 'function chooseQuick(mode){'
+      && 'function chooseQuick(mode,focusComposer){'
       && '  var titles={Q1:"读取 SAP 源码",Q2:"分析程序",Q3:"分析错误"};'
       && '  if(mode!==""&&!titles[mode]){return;}'
       && '  var p=field("prompt"),label=field("promptLabel"),errorMode=mode==="Q3";'
@@ -632,7 +740,22 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '  p.setAttribute("aria-label",mode?desc:"聊天消息");'
       && '  p.setAttribute("placeholder",errorMode?"请粘贴错误原文，可包含多行":(mode?"可填写行号、方法或关注点":"请输入问题……"));'
       && '  if(typeof closeChatPanels==="function"){closeChatPanels();}fitChat();'
-      && '  (mode&&!errorMode?field("programName"):p).focus();'
+      && '  if(focusComposer!==false){(mode&&!errorMode?field("programName"):p).focus();}'
+      && '}'
+      && 'function requestHistory(action){'
+      && '  var form=field("chatForm");if(!form){return false;}'
+      && '  field("program_b64").value=field("quick_mode").value?utf8ToBase64Url(field("programName").value):"";'
+      && '  field("prompt_b64").value=utf8ToBase64Url(field("prompt").value);'
+      && '  form.action="SAPEVENT:"+action;try{form.submit();}finally{form.action="SAPEVENT:SEND";}return false;'
+      && '}'
+      && 'function toggleToolDetails(button){'
+      && '  var host=button.parentNode,details=button.toolDetailsText;'
+      && '  if(details){host.removeChild(details);button.toolDetailsText=null;button.setAttribute("aria-expanded","false");return false;}'
+      && '  var data=host.getElementsByTagName("textarea")[0];if(!data){return false;}'
+      && '  var lines=data.value.replace(/\r\n?/g,"\n").split("\n");'
+      && '  details=document.createElement("pre");details.className="toolDetails";'
+      && '  for(var i=0;i<lines.length;i++){if(i){details.appendChild(document.createElement("br"));}details.appendChild(document.createTextNode(lines[i]));}'
+      && '  host.appendChild(details);button.toolDetailsText=details;button.setAttribute("aria-expanded","true");return false;'
       && '}'
       && 'function inputError(el,text){labelText(field("quickError"),text);fitChat();el.focus();return false;}'
       && 'function prepareSubmit(){'
@@ -723,12 +846,15 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '  }finally{chatFitting=false;}'
       && '}'
       && 'function initChat(){'
+      && '  var prompt=field("prompt"),mode=field("quick_mode");'
+      && '  if(prompt&&prompt.getAttribute("data-draft")==="1"){prompt.value=prompt.value.substring(1);prompt.setAttribute("data-draft","0");}'
+      && '  if(mode&&mode.value){chooseQuick(mode.value,false);}'
       && '  fitChat();'
       && '  var h=document.getElementById("chatHistory");'
       && '  if(!h){return;}'
       && '  try{'
       && '    if(typeof renderReplyMarkdown==="function"){renderReplyMarkdown(h);}'
-      && '  }finally{fitChat();h.scrollTop=h.scrollHeight;window.setTimeout(fitChat,0);}'
+      && '  }finally{fitChat();h.scrollTop=Number(h.getAttribute("data-history-page"))>0?0:h.scrollHeight;window.setTimeout(fitChat,0);}'
       && '}'
       && composer_script( )
       && '</script>'
