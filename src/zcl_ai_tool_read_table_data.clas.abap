@@ -400,10 +400,18 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
     DATA(literal_length) = strlen( value ).
     CHECK literal_length <= max_length.
     IF literal_length = 0.
-      expression = 'NULL'.
+      expression = COND string(
+        WHEN sy-dbsys = 'HDB' THEN `CAST('' AS NVARCHAR(1))`
+        ELSE `NULL` ).
+      RETURN.
+    ENDIF.
+
+    bind_c( EXPORTING value = value length = literal_length
+            CHANGING bindings = bindings ).
+    IF sy-dbsys = 'HDB'.
+      expression = |CAST(? AS NVARCHAR({ literal_length }))|.
     ELSE.
-      " Oracle 的文本字面量按实际长度比较，不能按 DDIC 字段长度填充空白。
-      bind_c( EXPORTING value = value length = literal_length CHANGING bindings = bindings ).
+      " Oracle 按字面量的实际字符长度比较。
       expression = |CAST(? AS CHAR({ literal_length } CHAR))|.
     ENDIF.
   ENDMETHOD.
@@ -463,7 +471,7 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
 
   METHOD execute_plan.
     result = VALUE #( mode = mode client = sy-mandt max_rows = max_rows ).
-    IF sy-dbsys <> 'ORACLE'.
+    IF sy-dbsys <> 'ORACLE' AND sy-dbsys <> 'HDB'.
       result-status = 'UNSUPPORTED_DATABASE'. result-message = '当前数据库尚未验证此数据查询执行器。'. RETURN.
     ENDIF.
     DATA sources TYPE ty_sources.
@@ -572,7 +580,11 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
         IF where_sql IS NOT INITIAL. statement = |{ statement } WHERE { concat_lines_of( table = where_sql sep = ` AND ` ) }|. ENDIF.
         IF order_sql IS NOT INITIAL. statement = |{ statement } ORDER BY { concat_lines_of( table = order_sql sep = ', ' ) }|. ENDIF.
         DATA(fetch) = max_rows + 1.
-        statement = |SELECT * FROM ({ statement }) WHERE ROWNUM <= { fetch }|.
+        IF sy-dbsys = 'HDB'.
+          statement = |{ statement } LIMIT { fetch }|.
+        ELSE.
+          statement = |SELECT * FROM ({ statement }) WHERE ROWNUM <= { fetch }|.
+        ENDIF.
         result-columns = columns.
         read_rows( EXPORTING statement = statement fields = fields bindings = bindings max_rows = max_rows CHANGING result = result ).
         IF expanded = abap_true.

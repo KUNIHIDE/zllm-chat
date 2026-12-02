@@ -7,6 +7,9 @@ CLASS lcl_chat_view DEFINITION FINAL CREATE PRIVATE.
              draft_action TYPE string,
              draft_prompt TYPE string,
              draft_program TYPE string,
+             image_name TYPE string,
+             image_bytes TYPE i,
+             image_recognized TYPE abap_bool,
            END OF ty_history_options,
            BEGIN OF ty_history_range,
              page TYPE i,
@@ -186,10 +189,10 @@ CLASS lcl_chat_view IMPLEMENTATION.
     CHECK is_range-last_page > 0.
     rv_html = '<div class="historyNav" aria-label="对话分页">'.
     IF is_range-page < is_range-last_page.
-      rv_html = rv_html && '<button type="button" onclick="return requestHistory(&quot;HISTORY_OLDER&quot;)">更早的对话</button>'.
+      rv_html = rv_html && '<button type="button" onclick="return requestDraft(&quot;HISTORY_OLDER&quot;)">更早的对话</button>'.
     ENDIF.
     IF is_range-page > 0.
-      rv_html = rv_html && '<button type="button" onclick="return requestHistory(&quot;HISTORY_NEWER&quot;)">较新的对话</button>'.
+      rv_html = rv_html && '<button type="button" onclick="return requestDraft(&quot;HISTORY_NEWER&quot;)">较新的对话</button>'.
     ENDIF.
     rv_html = rv_html && |<span>第 { is_range-last_page - is_range-page + 1 } / { is_range-last_page + 1 } 页</span></div>|.
   ENDMETHOD.
@@ -352,10 +355,22 @@ CLASS lcl_chat_view IMPLEMENTATION.
       OR is_history-draft_action = 'Q3' THEN is_history-draft_action ).
     DATA(lv_draft) = CONV string( '' ).
     DATA(lv_draft_attr) = CONV string( '' ).
+    DATA(lv_attachment) = CONV string( '' ).
+    DATA(lv_image_label) = CONV string( '附加图片' ).
     IF is_history-draft_prompt IS NOT INITIAL.
       " 用占位字符保护开头的换行，页面初始化时移除。
       lv_draft = ` ` && escape_text( iv_text = is_history-draft_prompt iv_line_break = '&#10;' ).
       lv_draft_attr = ' data-draft="1"'.
+    ENDIF.
+    IF is_history-image_bytes > 0.
+      lv_image_label = '更换图片'.
+      lv_attachment = '<div class="imageAttachment" id="imageAttachment">'
+        && '<span>' && escape_text( iv_text = is_history-image_name iv_line_break = ' ' )
+        && |（{ is_history-image_bytes } 字节）</span>|.
+      IF is_history-image_recognized = abap_true.
+        lv_attachment = lv_attachment && ' <span>已识别，可重试发送</span>'.
+      ENDIF.
+      lv_attachment = lv_attachment && '<button type="button" onclick="return requestDraft(&quot;IMAGE_REMOVE&quot;)">移除</button></div>'.
     ENDIF.
     rv_html =
       '<tr>'
@@ -374,8 +389,11 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '<textarea id="prompt" class="prompt" aria-label="聊天消息" placeholder="请输入问题……"'
       && lv_draft_attr && '>' && lv_draft && '</textarea>'
       && '<input type="hidden" id="prompt_b64" name="prompt_b64" value="">'
+      && lv_attachment
       && '<div class="buttonRow">'
       && '<button class="sendButton" type="submit">发送</button>'
+      && '<button type="button" class="smallButton imageButton" title="一张 PNG 或 JPEG 图片，最大 2 MiB"'
+      && ' onclick="return requestDraft(&quot;IMAGE_ATTACH&quot;)">' && lv_image_label && '</button>'
       && '<a class="smallButton" href="SAPEVENT:NEW">新会话</a>'
       && '<span id="quickError" class="quickError" role="alert"></span>'
       && '<span class="status">'
@@ -580,6 +598,9 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '.smallButton{display:inline-block;background:#e9edf3;'
       && 'color:#344154;padding:8px 14px;margin-left:6px;'
       && 'text-decoration:none;}'
+      && '.imageButton{border:0;font:inherit;cursor:pointer;}'
+      && '.imageAttachment{margin:4px 0 0;color:#344154;font-size:12px;word-wrap:break-word;}'
+      && '.imageAttachment button{margin-left:8px;background:transparent;border:0;color:#2457b8;cursor:pointer;}'
       && '.status{margin-left:12px;color:#6d788a;font-size:11px;}'
       && '.quickButton{width:100%;text-align:left;border:0;background:transparent;font:inherit;cursor:pointer;}'
       && '.quickOptions{margin-bottom:6px;}.quickHeading{margin-bottom:5px;color:#203b63;}'
@@ -827,7 +848,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '  var titles={Q1:"读取 SAP 源码",Q2:"分析程序",Q3:"分析错误"};'
       && '  if(mode!==""&&!titles[mode]){return;}'
       && '  var p=field("prompt"),label=field("promptLabel"),errorMode=mode==="Q3";'
-      && '  var desc=errorMode?"错误描述（必填）":"补充说明（可选）";'
+      && '  var desc=errorMode?"错误描述或图片":"补充说明（可选）";'
       && '  field("quick_mode").value=mode;field("quickOptions").style.display=mode?"block":"none";'
       && '  labelText(field("quickTitle"),titles[mode]||"");labelText(field("quickError"),"");'
       && '  labelText(field("programLabel"),errorMode?"程序名（可选）":"程序名（必填）");'
@@ -838,9 +859,9 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '  if(typeof closeChatPanels==="function"){closeChatPanels();}fitChat();'
       && '  if(focusComposer!==false){(mode&&!errorMode?field("programName"):p).focus();}'
       && '}'
-      && 'function requestHistory(action){'
+      && 'function requestDraft(action){'
       && '  var form=field("chatForm");if(!form){return false;}'
-      && '  field("program_b64").value=field("quick_mode").value?utf8ToBase64Url(field("programName").value):"";'
+      && '  field("program_b64").value=utf8ToBase64Url(field("programName").value);'
       && '  field("prompt_b64").value=utf8ToBase64Url(field("prompt").value);'
       && '  form.action="SAPEVENT:"+action;try{form.submit();}finally{form.action="SAPEVENT:SEND";}return false;'
       && '}'
@@ -860,7 +881,8 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '  field("program_b64").value="";hidden.value="";labelText(field("quickError"),"");'
       && '  if((mode==="Q1"||mode==="Q2")&&!name){return inputError(pr,"请输入程序名。");}'
       && '  if(mode&&name&&(name.length>40||/\s/.test(name))){return inputError(pr,"程序名最多 40 个字符，不能含空白。");}'
-      && '  if((!mode||mode==="Q3")&&!/\S/.test(p.value)){return inputError(p,mode?"请输入错误描述。":"请输入消息。");}'
+      && '  if((!mode||mode==="Q3")&&!/\S/.test(p.value)&&!field("imageAttachment"))'
+      && '    {return inputError(p,mode?"请输入错误描述，或附加一张图片。":"请输入消息，或附加一张图片。");}'
       && '  if(mode){field("program_b64").value=utf8ToBase64Url(name);}'
       && '  hidden.value=utf8ToBase64Url(p.value);return true;'
       && '}'.

@@ -35,6 +35,14 @@ SQL 样例重查还需要目标系统具备 ZMM020 对应的活动报表、DDIC 
 3. 在模型配置中将应用使用的模型键 `DEEPSEEK_LOCAL` 映射到该 Provider，并指定服务端已部署且支持工具调用的模型。登录实际使用的 SAP 客户端检查配置。
 4. 用计划运行应用的账号执行下面的 GUI 测试。纯文本回复可验证模型请求，工具结果还取决于 SAP 账号对所查对象的显示权限。
 
+### 启用图片识别
+
+视觉请求使用当前客户端 `DEEPSEEK_LOCAL` 映射的模型 ID，模型必须支持 `image_url`。当该模型配置的 Provider 为 `ZCL_LLM_CLIENT_DEEPSEEK`、SM59 目的地为 `ZLLM_DEEPSEEK`，且当前账号可以显示该类源码时，视觉请求可复用活动 `SET_AUTH` 中唯一且直接设置的 Bearer 认证值。认证值仅传给原目的地，请求 URI 仍由该目的地的路径前缀加 `/chat/completions` 组成。
+
+其他环境可在 `SM59` 配置类型 G 的 `ZAI_VISION`，填写完整的 Chat Completions 路径（例如 `/v1/chat/completions`），由该目的地或内网模型网关处理认证。视觉客户端复用 SAP 模型访问授权，并独立发送一次图片。 [请求格式](https://api-docs.deepseek.com/guides/vision/)
+
+在 SAP GUI for Windows 打开 `ZAI`，添加一张 PNG 或 JPEG，再发送问题。每条消息可附一张图，最大 2 MiB、长边 4,096 像素、总计 900 万像素。先用含明确错误原文的截图核对识别，再问它结合活动源码解释原因。后续对话使用识别文字，识别成功、移除附件或关闭会话时释放原图。
+
 ## 4. SAP GUI 冒烟测试
 
 | 操作 | 通过条件 |

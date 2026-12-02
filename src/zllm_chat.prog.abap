@@ -41,7 +41,8 @@ CLASS lcl_event_receiver IMPLEMENTATION.
     " 先解码完整的 POST 数据，再将动作和正文交给应用层。
     IF lv_action = 'SEND'.
       PERFORM read_submission USING postdata CHANGING lv_action lv_program lv_prompt lv_error.
-    ELSEIF lv_action = 'HISTORY_OLDER' OR lv_action = 'HISTORY_NEWER'.
+    ELSEIF lv_action = 'HISTORY_OLDER' OR lv_action = 'HISTORY_NEWER'
+      OR lv_action = 'IMAGE_ATTACH' OR lv_action = 'IMAGE_REMOVE'.
       PERFORM read_submission USING postdata CHANGING lv_draft_action lv_program lv_prompt lv_error.
     ENDIF.
     go_app->on_action( iv_action = lv_action iv_program = lv_program iv_prompt = lv_prompt iv_error = lv_error
@@ -202,20 +203,20 @@ FORM read_submission USING it_post TYPE cnht_post_data_tab
   CASE lv_mode.
     WHEN 'Q1' OR 'Q2' OR 'Q3'.
       cv_action = lv_mode.
-      PERFORM get_post_value USING it_post `program_b64` CHANGING lv_encoded.
-      IF lv_encoded IS NOT INITIAL.
-        PERFORM decode_b64url USING lv_encoded CHANGING cv_program.
-        IF cv_program IS INITIAL.
-          cv_error = '程序名解码失败。'.
-          RETURN.
-        ENDIF.
-      ENDIF.
     WHEN space.
       " 普通消息和原来的单字段表单都走 SEND。
     WHEN OTHERS.
       cv_error = '无法识别快捷操作，请重新选择。'.
       RETURN.
   ENDCASE.
+  PERFORM get_post_value USING it_post `program_b64` CHANGING lv_encoded.
+  IF lv_encoded IS NOT INITIAL.
+    PERFORM decode_b64url USING lv_encoded CHANGING cv_program.
+    IF cv_program IS INITIAL.
+      cv_error = '程序名解码失败。'.
+      RETURN.
+    ENDIF.
+  ENDIF.
   PERFORM get_post_value USING it_post `prompt_b64` CHANGING lv_encoded.
   IF lv_encoded IS NOT INITIAL.
     PERFORM decode_b64url USING lv_encoded CHANGING cv_prompt.
