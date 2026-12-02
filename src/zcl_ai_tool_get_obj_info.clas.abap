@@ -18,18 +18,19 @@ CLASS zcl_ai_tool_get_obj_info IMPLEMENTATION.
     DATA desc TYPE zif_llm_tool_parser=>def_description.
     result-name = 'GET_OBJECT_INFO'.
     result-type = zif_llm_tool=>type_function.
-    result-description = 'Resolve one exact active ABAP source object, its repository owner and package. '
-      && 'Use source_intent to indicate what the user wants to know about this single object.'.
+    result-description = 'Resolve an exact SAP transaction code or repository object, including its package. '
+      && 'ADT supplements name-prefix search and package or Dictionary identity. It searches repository metadata, not table rows. '
+      && 'For direct dialog and report transactions, source_target identifies the readable entry program.'.
     result-parameters-data_desc ?= cl_abap_typedescr=>describe_by_data( input ).
-    desc-fieldname = 'object_name'. desc-description = 'Exact name. Methods require CLASS=>METHOD or CLASS=>INTERFACE~METHOD.'.
+    desc-fieldname = 'object_name'. desc-description = 'Exact identifier, or for ADT name search a prefix of at least three characters followed by one *. Methods require CLASS=>METHOD or CLASS=>INTERFACE~METHOD.'.
     APPEND desc TO result-parameters-descriptions.
-    desc-fieldname = 'object_type'. desc-description = 'PROG, INCL, CLAS, INTF, METH, FUNC or empty string for automatic resolution.'.
+    desc-fieldname = 'object_type'. desc-description = 'For exact lookups: TRAN (alias TCODE), PROG, INCL, CLAS, INTF, METH, FUNC, DEVC, TABL, DTEL, DOMA, or empty. For prefix search: PROG, INCL, CLAS, INTF, DEVC, TABL, DTEL, DOMA, or empty.'.
     APPEND desc TO result-parameters-descriptions.
     desc-fieldname = 'package_name'. desc-description = 'Exact package only. Use an empty string for unrestricted package scope.'.
     APPEND desc TO result-parameters-descriptions.
     desc-fieldname = 'source_intent'.
-    desc-description = 'OVERVIEW for a brief introduction or purpose. IMPLEMENTATION for program or class analysis, including a general analysis with no specific angle, execution flow, or business rules. '
-      && 'Leave empty for metadata only, full source, explicit line ranges, multiple targets, or a specialized analysis.'.
+    desc-description = 'OVERVIEW for a brief explanation based on source. IMPLEMENTATION for a program, class or transaction entry analysis, including execution flow or business rules. '
+      && 'Leave empty for prefix search, a bare identifier, metadata, entry mapping, full source, explicit lines, multiple objects or specialized analysis.'.
     APPEND desc TO result-parameters-descriptions.
   ENDMETHOD.
   METHOD zif_llm_tool~execute.
@@ -41,7 +42,8 @@ CLASS zcl_ai_tool_get_obj_info IMPLEMENTATION.
     IF <input> IS ASSIGNED AND cl_abap_typedescr=>describe_by_data( <input> )->kind = cl_abap_typedescr=>kind_struct.
       " 会话解释 source_intent。仓库只接收查询键，也兼容直接传入原有三字段结构的调用方。
       MOVE-CORRESPONDING <input> TO lookup.
-      output->* = NEW zcl_ai_repository( )->get_object_info( lookup ).
+      output->* = NEW zcl_ai_repository( )->get_object_info(
+        input = lookup iv_include_transactions = abap_true iv_adt_lookup = abap_true ).
     ELSE.
       output->status = 'INVALID_INPUT'. output->message = 'Missing object lookup arguments.'.
     ENDIF.

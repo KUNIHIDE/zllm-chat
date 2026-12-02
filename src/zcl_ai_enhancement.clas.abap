@@ -4,6 +4,7 @@ CLASS zcl_ai_enhancement DEFINITION PUBLIC CREATE PUBLIC.
              object_type TYPE string,
              object_name TYPE string,
              implementation_name TYPE string,
+             package_name TYPE string,
            END OF ty_input,
            BEGIN OF ty_read_args,
              object_type TYPE string,
@@ -72,6 +73,7 @@ CLASS zcl_ai_enhancement DEFINITION PUBLIC CREATE PUBLIC.
              anchor_name TYPE string,
              package_name TYPE string,
              max_results TYPE i,
+             source_line TYPE i,
            END OF ty_find_input,
            BEGIN OF ty_site,
              object_type TYPE string,
@@ -81,6 +83,7 @@ CLASS zcl_ai_enhancement DEFINITION PUBLIC CREATE PUBLIC.
              exit_function TYPE rs38l_fnam,
              caller_program TYPE progname,
              handle_name TYPE string, declaration_line TYPE i,
+             method_name TYPE string,
              target_info_args TYPE ty_input,
              unresolved_reason TYPE string,
              program TYPE progname,
@@ -108,6 +111,19 @@ CLASS zcl_ai_enhancement DEFINITION PUBLIC CREATE PUBLIC.
              category TYPE string, state TYPE string, returned TYPE i,
              definition_count TYPE i, call_site_count TYPE i, unresolved_call_count TYPE i,
            END OF ty_coverage,
+           BEGIN OF ty_binding,
+             direction TYPE string, formal TYPE string, actual TYPE string, line TYPE i,
+           END OF ty_binding,
+           BEGIN OF ty_nearby_control,
+             line TYPE i, statement TYPE string,
+           END OF ty_nearby_control,
+           BEGIN OF ty_block_fact,
+             kind TYPE string, name TYPE string, line TYPE i, end_line TYPE i, statement TYPE string,
+             bindings TYPE STANDARD TABLE OF ty_binding WITH EMPTY KEY,
+             nearby_source TYPE ty_read_args,
+             nearby_controls TYPE STANDARD TABLE OF ty_nearby_control WITH EMPTY KEY,
+             branch_path TYPE STANDARD TABLE OF ty_nearby_control WITH EMPTY KEY,
+           END OF ty_block_fact,
            BEGIN OF ty_find_result,
              status TYPE string,
              message TYPE string,
@@ -116,7 +132,13 @@ CLASS zcl_ai_enhancement DEFINITION PUBLIC CREATE PUBLIC.
              entry_program TYPE progname,
              entry_include TYPE progname,
              entry_screen TYPE tstc-dypno,
+             transaction_text TYPE tstct-ttext,
              effective_package TYPE devclass,
+             block_name TYPE string,
+             block_start TYPE i,
+             block_end TYPE i,
+             block_facts TYPE STANDARD TABLE OF ty_block_fact WITH EMPTY KEY,
+             block_facts_limited TYPE abap_bool,
              options TYPE ty_options,
              coverage TYPE STANDARD TABLE OF ty_coverage WITH EMPTY KEY,
              index_candidates TYPE i, elapsed_ms TYPE i,
@@ -135,6 +157,7 @@ CLASS zcl_ai_enhancement DEFINITION PUBLIC CREATE PUBLIC.
   PROTECTED SECTION.
     TYPES: BEGIN OF ty_call,
              badi_statement TYPE string, handle_name TYPE string, declaration_line TYPE i,
+             interface_method TYPE string,
              is_customer_exit TYPE abap_bool,
              exit_id TYPE string,
              definition TYPE string,
@@ -154,6 +177,9 @@ CLASS zcl_ai_enhancement DEFINITION PUBLIC CREATE PUBLIC.
     METHODS may_scan_program IMPORTING program TYPE progname RETURNING VALUE(allowed) TYPE abap_bool.
     METHODS can_display IMPORTING kind TYPE tadir-object name TYPE clike
                         RETURNING VALUE(allowed) TYPE abap_bool.
+    METHODS locate_block IMPORTING source TYPE string_table source_line TYPE i
+      EXPORTING block_name TYPE string block_start TYPE i block_end TYPE i.
+    METHODS block_evidence IMPORTING source TYPE string_table CHANGING result TYPE ty_find_result.
   PRIVATE SECTION.
     TYPES: BEGIN OF ty_owner,
              kind TYPE tadir-object,
@@ -176,7 +202,12 @@ CLASS zcl_ai_enhancement DEFINITION PUBLIC CREATE PUBLIC.
     METHODS badi_method_targets IMPORTING impl_class TYPE seoclsname method_names TYPE string_table
                                 CHANGING result TYPE ty_result.
     METHODS link_options CHANGING options TYPE ty_options.
-    METHODS link_performs IMPORTING anchor TYPE progname single_include TYPE abap_bool scan_complete TYPE abap_bool anchor_children TYPE ty_include_edges CHANGING result TYPE ty_find_result.
+    METHODS link_performs IMPORTING anchor TYPE progname single_include TYPE abap_bool scan_complete TYPE abap_bool
+      anchor_children TYPE ty_include_edges anchor_definitions TYPE ty_sites package_filter TYPE string CHANGING result TYPE ty_find_result.
+    METHODS in_main_program IMPORTING main TYPE progname program TYPE progname RETURNING VALUE(found) TYPE abap_bool.
+    METHODS active_form_compiler IMPORTING main TYPE progname RETURNING VALUE(compiler) TYPE REF TO cl_abap_compiler.
+    METHODS compiled_form IMPORTING compiler TYPE REF TO cl_abap_compiler main TYPE progname package_filter TYPE string
+      requested_form TYPE string RETURNING VALUE(site) TYPE ty_site.
     METHODS active_include_exists IMPORTING program TYPE progname RETURNING VALUE(found) TYPE abap_bool.
     METHODS collect_peer_forms IMPORTING main TYPE progname anchor TYPE progname package TYPE devclass wanted TYPE ty_sites anchor_children TYPE ty_include_edges
                                CHANGING definitions TYPE ty_sites reads TYPE i reason TYPE string.
@@ -320,7 +351,7 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
     DATA: tokens TYPE ty_tokens, statements TYPE STANDARD TABLE OF sstmnt,
           stmt TYPE sstmnt, first TYPE stokes, second TYPE stokes, idx TYPE i,
           macro TYPE abap_bool, call TYPE ty_call, child TYPE progname.
-    DATA: open_form TYPE i, site TYPE ty_site, form_name TYPE string.
+    DATA: open_form TYPE i, site TYPE ty_site, form_name TYPE string, method_name TYPE string.
     DATA: stack TYPE STANDARD TABLE OF i WITH EMPTY KEY, option TYPE ty_option.
     TYPES: BEGIN OF ty_handle, name TYPE string, type_name TYPE string, row TYPE i, END OF ty_handle.
     DATA: handles TYPE HASHED TABLE OF ty_handle WITH UNIQUE KEY name, local_scope TYPE abap_bool, report_scope TYPE abap_bool,
@@ -524,9 +555,25 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
                   ENDIF.
                 ENDIF.
               ENDIF.
+            ELSEIF second-str = 'METHOD' AND idx < stmt-to.
+              idx = idx + 1. READ TABLE tokens INDEX idx INTO second.
+              CLEAR: handle_name, method_name.
+              FIND REGEX '^([A-Z_][A-Z0-9_]*)->([A-Z_][A-Z0-9_]*)$'
+                IN second-str SUBMATCHES handle_name method_name.
+              IF sy-subrc = 0.
+                READ TABLE handles WITH TABLE KEY name = handle_name INTO handle.
+                IF sy-subrc = 0 AND ( handle-type_name CP 'IF_EX_*' OR handle-type_name CP '/*/IF_EX_*' )
+                   AND NOT line_exists( local_aliases[ table_line = handle-type_name ] )
+                   AND NOT line_exists( global_aliases[ table_line = handle-type_name ] ).
+                  " 间接获取句柄时只保留本作用域内可证实的接口调用。
+                  call = VALUE #( handle_name = handle_name declaration_line = handle-row
+                    definition = handle-type_name interface_method = method_name
+                    call_line = first-row name_line = second-row end_line = stmt-trow ).
+                ENDIF.
+              ENDIF.
             ENDIF.
           ENDIF.
-          IF call-is_customer_exit IS INITIAL.
+          IF call-call_line = 0.
             call = parse_instance( tokens = tokens stmt = stmt ).
           ENDIF.
           IF call-call_line > 0. APPEND call TO calls. ENDIF.
@@ -581,6 +628,7 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
           kind TYPE tadir-object, hidden TYPE abap_bool.
     TYPES: BEGIN OF ty_badi, name TYPE enhbadiid, package TYPE devclass, hidden TYPE abap_bool, END OF ty_badi.
     DATA: checked TYPE HASHED TABLE OF ty_badi WITH UNIQUE KEY name, spot TYPE enhspotname, defs TYPE enh_badi_data_it, error TYPE string.
+    DATA: interface_name TYPE sxs_inter-inter_name, definitions TYPE STANDARD TABLE OF sxs_inter-exit_name WITH EMPTY KEY.
     FIELD-SYMBOLS <found> TYPE ty_found.
     LOOP AT calls INTO DATA(call).
       CLEAR: site, verified, package, hidden.
@@ -638,6 +686,24 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
                       IMPORTING smod = smod func = site-exit_function reason = site-unresolved_reason hidden = hidden ).
         IF hidden = abap_true. CONTINUE. ENDIF.
         verified = smod.
+      ELSEIF call-interface_method IS NOT INITIAL.
+        interface_name = call-definition.
+        IF interface_name = call-definition.
+          SELECT exit_name FROM sxs_inter INTO TABLE definitions UP TO 2 ROWS WHERE inter_name = interface_name.
+        ELSE.
+          CLEAR definitions.
+        ENDIF.
+        IF lines( definitions ) <> 1. CONTINUE. ENDIF.
+        def = definitions[ 1 ].
+        IF can_display( kind = 'SXSD' name = def ) = abap_false
+           OR can_display( kind = 'INTF' name = interface_name ) = abap_false.
+          CONTINUE.
+        ENDIF.
+        verified = def.
+        site-evidence_kind = 'TYPED_INTERFACE_CALL'.
+        site-handle_name = call-handle_name.
+        site-declaration_line = call-declaration_line.
+        site-method_name = call-interface_method.
       ELSEIF call-definition IS NOT INITIAL.
         def = call-definition.
         IF def = call-definition.
@@ -760,11 +826,66 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
     ENDWHILE.
   ENDMETHOD.
 
+  METHOD in_main_program.
+    CHECK main IS NOT INITIAL AND program IS NOT INITIAL.
+    IF program = main. found = abap_true. RETURN. ENDIF.
+    DATA member TYPE progname.
+    SELECT SINGLE include INTO member FROM d010inc WHERE master = main AND include = program.
+    found = boolc( sy-subrc = 0 ).
+  ENDMETHOD.
+
+  METHOD active_form_compiler.
+    CHECK main IS NOT INITIAL AND may_scan_program( main ) = abap_true.
+    DATA inactive TYPE progname.
+    SELECT SINGLE progname INTO inactive FROM reposrc WHERE progname = main AND r3state = 'I'.
+    CHECK sy-subrc <> 0.
+    SELECT SINGLE r~progname INTO inactive FROM d010inc AS i INNER JOIN reposrc AS r
+      ON r~progname = i~include WHERE i~master = main AND r~r3state = 'I'.
+    CHECK sy-subrc <> 0.
+    CREATE OBJECT compiler EXPORTING p_name = main EXCEPTIONS OTHERS = 1.
+    IF sy-subrc <> 0. CLEAR compiler. ENDIF.
+  ENDMETHOD.
+
+  METHOD compiled_form.
+    CHECK compiler IS BOUND.
+    DATA: refs TYPE scr_refs, error TYPE abap_bool, abort TYPE abap_bool,
+          source TYPE string_table, forms TYPE ty_sites, ok TYPE abap_bool.
+    " 静态本地 PERFORM 绑定到主程序命名空间，按确切名称取定义引用。
+    DATA(full_name) = '\PR:' && |{ main }| && '\FO:' && requested_form.
+    compiler->get_single_ref( EXPORTING p_full_name = full_name p_grade = cl_abap_compiler=>grade_definition
+      IMPORTING p_result = refs p_error = error p_abort = abort EXCEPTIONS OTHERS = 1 ).
+    CHECK sy-subrc = 0 AND error = abap_false AND abort = abap_false.
+    LOOP AT refs INTO DATA(ref) WHERE tag = 'FO' AND grade = cl_abap_compiler=>grade_definition.
+      CHECK ref-statement IS BOUND AND ref-statement->source_info IS BOUND AND ref-line > 0.
+      DATA(physical) = CONV progname( ref-statement->source_info->name ).
+      CHECK physical = ref-statement->source_info->name AND in_main_program( main = main program = physical ) = abap_true.
+      DATA(owner) = source_owner( physical ).
+      CHECK owner-package IS NOT INITIAL AND ( package_filter IS INITIAL OR owner-package = package_filter )
+        AND can_display( kind = owner-kind name = owner-name ) = abap_true
+        AND may_scan_program( physical ) = abap_true.
+      READ REPORT physical INTO source STATE 'A'.
+      CHECK sy-subrc = 0.
+      scan_unit( EXPORTING source = source IMPORTING forms = forms ok = ok ).
+      CHECK ok = abap_true.
+      DELETE forms WHERE form_name <> requested_form OR evidence_kind = 'PERFORM_SITE'.
+      " 编译器声明仍需与活动物理源码的完整 FORM 正文核对。
+      CHECK lines( forms ) = 1 AND line_exists( forms[ evidence_kind = 'FORM_DEFINITION' name_line = ref-line ] ).
+      IF site IS NOT INITIAL.
+        IF site-program = physical AND site-name_line = ref-line. CONTINUE. ENDIF.
+        CLEAR site. RETURN.
+      ENDIF.
+      site = forms[ 1 ].
+      site-program = physical.
+      site-source_package = owner-package.
+      site-read_source_args-object_type = COND #( WHEN owner-subc = 'I' THEN 'INCL' ELSE 'PROG' ).
+    ENDLOOP.
+  ENDMETHOD.
+
   METHOD link_performs.
-    TYPES: BEGIN OF ty_link, name TYPE string, target TYPE ty_input, reason TYPE string, END OF ty_link,
-           BEGIN OF ty_member, program TYPE progname, master TYPE progname, END OF ty_member.
-    DATA: links TYPE HASHED TABLE OF ty_link WITH UNIQUE KEY name, members TYPE HASHED TABLE OF ty_member WITH UNIQUE KEY program,
+    TYPES: BEGIN OF ty_link, name TYPE string, target TYPE ty_input, reason TYPE string, END OF ty_link.
+    DATA: links TYPE HASHED TABLE OF ty_link WITH UNIQUE KEY name,
           definitions TYPE ty_sites, main TYPE progname, reason TYPE string, candidate TYPE ty_site.
+    DATA: compiler TYPE REF TO cl_abap_compiler, compiler_tried TYPE abap_bool, compiler_checks TYPE i.
     CHECK line_exists( result-perform_sites[ unresolved_reason = '' ] ).
     main = anchor.
     IF single_include = abap_true.
@@ -777,36 +898,44 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
       LOOP AT result-matches INTO DATA(hit) WHERE info_args-object_type = 'USER_EXIT'.
         APPEND LINES OF hit-sites TO definitions.
       ENDLOOP.
+      APPEND LINES OF anchor_definitions TO definitions.
       IF single_include = abap_true.
         collect_peer_forms( EXPORTING main = main anchor = anchor package = result-effective_package wanted = result-perform_sites anchor_children = anchor_children
                             CHANGING definitions = definitions reads = result-form_lookup_reads reason = reason ).
       ENDIF.
     ENDIF.
     LOOP AT result-perform_sites ASSIGNING FIELD-SYMBOL(<site>) WHERE unresolved_reason IS INITIAL.
-      <site>-unresolved_reason = reason.
-      IF main IS INITIAL. CONTINUE. ENDIF.
-      IF <site>-program <> main.
-        READ TABLE members WITH TABLE KEY program = <site>-program ASSIGNING FIELD-SYMBOL(<member>).
-        IF sy-subrc <> 0.
-          INSERT VALUE #( program = <site>-program master = include_master( <site>-program ) ) INTO TABLE members ASSIGNING <member>.
-        ENDIF.
-        IF <member>-master <> main. <site>-unresolved_reason = 'MAIN_PROGRAM_UNRESOLVED'. CONTINUE. ENDIF.
+      IF in_main_program( main = main program = <site>-program ) = abap_false.
+        <site>-unresolved_reason = 'MAIN_PROGRAM_UNRESOLVED'. CONTINUE.
       ENDIF.
       <site>-caller_program = main.
-      CHECK reason IS INITIAL.
       READ TABLE links WITH TABLE KEY name = <site>-form_name ASSIGNING FIELD-SYMBOL(<link>).
       IF sy-subrc <> 0.
         INSERT VALUE #( name = <site>-form_name reason = 'NO_UNIQUE_VISIBLE_FORM' ) INTO TABLE links ASSIGNING <link>.
-        DATA(count) = 0.
-        LOOP AT definitions INTO DATA(def) WHERE form_name = <site>-form_name.
-          ADD 1 TO count. candidate = def.
-          IF count > 1. EXIT. ENDIF.
-        ENDLOOP.
-        IF count = 1 AND candidate-evidence_kind = 'FORM_DEFINITION'.
-          IF candidate-program = main OR include_master( candidate-program ) = main.
-            <link>-target = VALUE #( object_type = 'USER_EXIT' object_name = candidate-program implementation_name = <site>-form_name ).
-            CLEAR <link>-reason.
-          ELSE. <link>-reason = 'MAIN_PROGRAM_UNRESOLVED'. ENDIF.
+        CLEAR candidate.
+        IF reason IS INITIAL.
+          DATA(count) = 0.
+          LOOP AT definitions INTO DATA(def) WHERE form_name = <site>-form_name.
+            ADD 1 TO count. candidate = def.
+          ENDLOOP.
+          IF count <> 1 OR candidate-evidence_kind <> 'FORM_DEFINITION'
+            OR in_main_program( main = main program = candidate-program ) = abap_false.
+            CLEAR candidate.
+          ENDIF.
+        ELSE.
+          <link>-reason = reason.
+        ENDIF.
+        IF candidate IS INITIAL AND compiler_checks < 32.
+          IF compiler_tried = abap_false.
+            compiler = active_form_compiler( main ). compiler_tried = abap_true.
+          ENDIF.
+          ADD 1 TO compiler_checks.
+          candidate = compiled_form( compiler = compiler main = main package_filter = package_filter requested_form = <site>-form_name ).
+        ENDIF.
+        IF candidate IS NOT INITIAL.
+          <link>-target = VALUE #( object_type = 'USER_EXIT' object_name = candidate-program
+            implementation_name = <site>-form_name package_name = package_filter ).
+          CLEAR <link>-reason.
         ENDIF.
       ENDIF.
       <site>-target_info_args = <link>-target. <site>-unresolved_reason = <link>-reason.
@@ -814,10 +943,12 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD user_exit.
-    DATA: program TYPE progname, source TYPE string_table, forms TYPE ty_sites, ok TYPE abap_bool, kind TYPE string.
+    DATA: program TYPE progname, source TYPE string_table, forms TYPE ty_sites, ok TYPE abap_bool,
+          site TYPE ty_site, main TYPE progname.
     program = req-object_name.
     FIND REGEX '^USEREXIT_[A-Z0-9_]+$' IN req-implementation_name.
-    IF sy-subrc <> 0 OR program IS INITIAL OR program <> req-object_name OR req-object_name CA ' *?%'.
+    IF sy-subrc <> 0 OR program IS INITIAL OR program <> req-object_name OR req-object_name CA ' *?%'
+      OR req-package_name CA ' *?%' OR strlen( req-package_name ) > 30.
       result-message = 'Use the exact physical source name and a USEREXIT_ FORM name.'. RETURN.
     ENDIF.
     DATA(owner) = source_owner( program ).
@@ -825,18 +956,42 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
        OR may_scan_program( program ) = abap_false.
       result-message = 'Source unavailable or display access denied.'. RETURN.
     ENDIF.
+    IF req-package_name IS NOT INITIAL AND owner-package <> req-package_name.
+      result-message = 'Source is outside the requested package.'. RETURN.
+    ENDIF.
     READ REPORT program INTO source STATE 'A'.
     IF sy-subrc = 0. scan_unit( EXPORTING source = source IMPORTING forms = forms ok = ok ). ENDIF.
     IF ok IS INITIAL. result-message = 'Unable to scan active source.'. RETURN. ENDIF.
-    DELETE forms WHERE form_name <> req-implementation_name OR evidence_kind = 'PERFORM_SITE'.
-    IF lines( forms ) <> 1 OR NOT line_exists( forms[ evidence_kind = 'FORM_DEFINITION' ] ).
-      result-message = 'No unique complete FORM definition in this physical source.'. RETURN.
+    DATA(definitions) = forms.
+    DELETE definitions WHERE form_name <> req-implementation_name OR evidence_kind = 'PERFORM_SITE'.
+    IF definitions IS NOT INITIAL.
+      IF lines( definitions ) <> 1 OR NOT line_exists( definitions[ evidence_kind = 'FORM_DEFINITION' ] ).
+        result-message = 'No unique complete FORM definition in this physical source.'. RETURN.
+      ENDIF.
+      site = definitions[ 1 ].
+      site-program = program.
+      site-read_source_args-object_type = COND #( WHEN owner-subc = 'I' THEN 'INCL' ELSE 'PROG' ).
+    ELSE.
+      main = program.
+      IF owner-subc = 'I'.
+        IF NOT line_exists( forms[ form_name = req-implementation_name evidence_kind = 'PERFORM_SITE' unresolved_reason = '' ] ).
+          result-message = 'Supply the definition source or an Include with a static local PERFORM of the exact USEREXIT_ name.'. RETURN.
+        ENDIF.
+        LOOP AT forms TRANSPORTING NO FIELDS WHERE form_name = req-implementation_name AND evidence_kind = 'PERFORM_SITE'
+          AND unresolved_reason IS NOT INITIAL.
+          result-message = 'The caller also contains an external or unresolved PERFORM of that name. Supply the physical definition source.'.
+          RETURN.
+        ENDLOOP.
+        main = include_master( program ).
+      ENDIF.
+      DATA(compiler) = active_form_compiler( main ).
+      site = compiled_form( compiler = compiler main = main package_filter = req-package_name requested_form = req-implementation_name ).
+      IF site IS INITIAL.
+        result-message = 'Could not verify a unique active FORM in the same program within the requested scope. Supply its physical definition source.'. RETURN.
+      ENDIF.
     ENDIF.
-    DATA(site) = forms[ 1 ].
-    kind = 'PROG'.
-    IF owner-subc = 'I'. kind = 'INCL'. ENDIF.
-    DATA(item) = target( kind = kind name = program role = 'FORM_DEFINITION'
-                         origin = program row = site-read_source_args-start_line verified = 'YES' ).
+    DATA(item) = target( kind = site-read_source_args-object_type name = site-program role = 'FORM_DEFINITION'
+                         origin = site-program row = site-read_source_args-start_line verified = 'YES' ).
     item-read_source_args-start_line = site-read_source_args-start_line.
     item-read_source_args-end_line = site-end_line.
     APPEND item TO result-source_targets.
@@ -1001,6 +1156,7 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
           cursor TYPE i VALUE 1, source TYPE string_table, calls TYPE ty_calls, children TYPE ty_include_edges,
           ok TYPE abap_bool, evidence_count TYPE i, forms TYPE ty_sites, options TYPE ty_options,
           option_limit TYPE abap_bool, hook_run TYPE abap_bool, scan_stop TYPE string.
+    DATA anchor_definitions TYPE ty_sites.
     DATA: tran TYPE tstc, caller TYPE progname, tcode_name TYPE tcode, tran_kind TYPE string,
           started TYPE i, finished TYPE i.
     GET RUN TIME FIELD started.
@@ -1009,9 +1165,15 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
     CONDENSE: req-anchor_type, req-anchor_name, req-package_name.
     root = req-anchor_name.
     result-status = 'ERROR'.
+    DATA(entry_only) = COND abap_bool( WHEN req-anchor_type = 'TCODE_ENTRY' THEN abap_true ).
+    IF entry_only = abap_true. req-anchor_type = 'TCODE'. ENDIF.
     IF ( req-anchor_type <> 'PROG' AND req-anchor_type <> 'INCL' AND req-anchor_type <> 'TCODE' AND req-anchor_type <> 'ENHS' ) OR root IS INITIAL OR root <> req-anchor_name
        OR req-anchor_name CA ' *?%' OR req-package_name CA ' *?%' OR strlen( req-package_name ) > 30.
       result-message = 'Use an exact ENHS, TCODE, PROG or INCL anchor and an exact package or empty string.'.
+      RETURN.
+    ENDIF.
+    IF req-source_line < 0 OR ( req-source_line > 0 AND req-anchor_type <> 'INCL' AND req-anchor_type <> 'PROG' ).
+      result-message = 'source_line requires a positive physical line of a PROG or INCL anchor, or 0 for unscoped discovery.'.
       RETURN.
     ENDIF.
     IF req-max_results = 0. req-max_results = 20. ENDIF.
@@ -1065,11 +1227,22 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
     result-transaction_code = tcode_name.
     result-transaction_kind = tran_kind.
     result-entry_screen = tran-dypno.
+    IF tcode_name IS NOT INITIAL.
+      SELECT SINGLE ttext FROM tstct INTO result-transaction_text WHERE sprsl = sy-langu AND tcode = tcode_name.
+    ENDIF.
     IF req-anchor_type = 'PROG'.
       result-entry_program = root.
       caller = root.
     ELSE.
       result-entry_include = root.
+    ENDIF.
+    IF entry_only = abap_true.
+      result-status = 'OK'.
+      result-complete = abap_true.
+      APPEND VALUE #( category = 'TRANSACTION_ENTRY' state = 'COMPLETE' returned = 1 ) TO result-coverage.
+      GET RUN TIME FIELD finished.
+      result-elapsed_ms = ( finished - started ) DIV 1000.
+      RETURN.
     ENDIF.
     INSERT root INTO TABLE visited.
     APPEND root TO queue.
@@ -1095,9 +1268,27 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
       ENDIF.
       READ REPORT current INTO source STATE 'A'.
       IF sy-subrc = 0.
+        IF req-source_line > 0.
+          locate_block( EXPORTING source = source source_line = req-source_line
+            IMPORTING block_name = result-block_name block_start = result-block_start block_end = result-block_end ).
+          IF result-block_start = 0.
+            result-message = 'The line is not inside a complete FORM, METHOD, FUNCTION or dialog MODULE in this active source.'.
+            RETURN.
+          ENDIF.
+        ENDIF.
         scan_unit( EXPORTING source = source IMPORTING calls = calls children = children forms = forms options = options ok = ok ).
       ELSE.
         CLEAR ok.
+      ENDIF.
+      IF req-source_line > 0.
+        " 同一物理源码中的定义可补证调用，块外定义不计入当前块的发现结果。
+        LOOP AT forms INTO DATA(local_definition) WHERE evidence_kind <> 'PERFORM_SITE'.
+          local_definition-program = current.
+          APPEND local_definition TO anchor_definitions.
+        ENDLOOP.
+        DELETE calls WHERE call_line < result-block_start OR call_line > result-block_end.
+        DELETE forms WHERE call_line < result-block_start OR call_line > result-block_end.
+        DELETE options WHERE declaration_end < result-block_start OR declaration_end > result-block_end.
       ENDIF.
       IF ok IS INITIAL.
         IF current = root.
@@ -1127,7 +1318,7 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
                        CHANGING result = result evidence_count = evidence_count ).
       ENDIF.
       IF result-stop_reason IS NOT INITIAL. EXIT. ENDIF.
-      IF req-anchor_type = 'PROG'.
+      IF req-anchor_type = 'PROG' AND req-source_line = 0.
         LOOP AT children INTO DATA(child).
           CHECK NOT line_exists( visited[ table_line = child-name ] ).
           " IF FOUND 指向尚未创建或只有非活动版本的 Include 时，活动程序不会包含它。
@@ -1138,7 +1329,7 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
       ENDIF.
     ENDWHILE.
     scan_stop = result-stop_reason.
-    IF result-stop_reason IS INITIAL.
+    IF result-stop_reason IS INITIAL AND req-source_line = 0.
       hook_run = abap_true.
       collect_hooks( EXPORTING hosts = hosts limit = req-max_results CHANGING result = result evidence_count = evidence_count ).
     ENDIF.
@@ -1200,7 +1391,9 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
       ADD 1 TO: <coverage>-returned, <coverage>-call_site_count, <coverage>-unresolved_call_count.
     ENDLOOP.
     link_performs( EXPORTING anchor = root single_include = boolc( req-anchor_type = 'INCL' )
-                             scan_complete = boolc( source_state = 'COMPLETE' AND result-incomplete_forms = 0 ) anchor_children = children CHANGING result = result ).
+                             scan_complete = boolc( source_state = 'COMPLETE' AND result-incomplete_forms = 0 )
+                             anchor_children = children anchor_definitions = anchor_definitions
+                             package_filter = req-package_name CHANGING result = result ).
     " 调用行仍保留；仅把没有经过主程序归属和活动源码验证的调用计为未解析。
     READ TABLE result-coverage WITH KEY category = 'USER_EXIT' ASSIGNING <coverage>.
     <coverage>-call_site_count = lines( result-perform_sites ).
@@ -1215,8 +1408,227 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
       <coverage>-state = 'PARTIAL'. IF result-stop_reason IS INITIAL. result-stop_reason = 'FORM_SCOPE_INCOMPLETE'. ENDIF.
     ENDIF.
     result-complete = boolc( result-stop_reason IS INITIAL ).
+    IF req-source_line > 0.
+      block_evidence( EXPORTING source = source CHANGING result = result ).
+      IF result-block_facts_limited = abap_true.
+        CLEAR result-complete.
+        IF result-stop_reason IS INITIAL. result-stop_reason = 'BLOCK_FACT_LIMIT'. ENDIF.
+      ENDIF.
+    ENDIF.
     GET RUN TIME FIELD finished.
     result-elapsed_ms = ( finished - started ) DIV 1000.
+  ENDMETHOD.
+
+  METHOD block_evidence.
+    DATA tokens TYPE ty_tokens.
+    DATA statements TYPE STANDARD TABLE OF sstmnt WITH EMPTY KEY.
+    DATA anchors TYPE HASHED TABLE OF ty_block_fact WITH UNIQUE KEY line.
+    DATA fact TYPE ty_block_fact.
+    DATA macro TYPE abap_bool.
+    DATA controls TYPE i.
+    DATA: previous_call TYPE i, branch_index TYPE i, branch_end TYPE i.
+    TYPES: BEGIN OF ty_branch,
+             kind TYPE string, opener TYPE i, alternative TYPE i,
+           END OF ty_branch.
+    DATA branches TYPE STANDARD TABLE OF ty_branch WITH EMPTY KEY.
+    LOOP AT result-matches INTO DATA(match).
+      LOOP AT match-sites INTO DATA(site) WHERE call_line > 0.
+        DATA(name) = |{ match-info_args-object_name } { site-method_name }|.
+        CONDENSE name.
+        INSERT VALUE #( kind = match-info_args-object_type name = name line = site-call_line ) INTO TABLE anchors.
+      ENDLOOP.
+    ENDLOOP.
+    LOOP AT result-unresolved_calls INTO site WHERE call_line > 0.
+      INSERT VALUE #( kind = 'UNRESOLVED_CALL' name = site-object_type line = site-call_line ) INTO TABLE anchors.
+    ENDLOOP.
+    LOOP AT result-perform_sites INTO site.
+      INSERT VALUE #( kind = 'USER_EXIT' name = site-form_name line = site-call_line ) INTO TABLE anchors.
+    ENDLOOP.
+    LOOP AT result-options INTO DATA(option).
+      INSERT VALUE #( kind = option-kind name = option-name line = option-declaration_end end_line = option-end_marker ) INTO TABLE anchors.
+    ENDLOOP.
+    SCAN ABAP-SOURCE source TOKENS INTO tokens STATEMENTS INTO statements WITHOUT TRMAC.
+    IF sy-subrc > 1. result-block_facts_limited = abap_true. RETURN. ENDIF.
+    LOOP AT statements INTO DATA(stmt).
+      READ TABLE tokens INDEX stmt-from INTO DATA(first).
+      CHECK sy-subrc = 0.
+      IF first-row > result-block_end. EXIT. ENDIF.
+      CHECK first-row >= result-block_start.
+      IF first-str = 'DEFINE'. macro = abap_true. CONTINUE. ENDIF.
+      IF first-str = 'END-OF-DEFINITION'. CLEAR macro. CONTINUE. ENDIF.
+      CHECK macro = abap_false.
+      DATA(depth) = lines( branches ).
+      CASE first-str.
+        WHEN 'IF' OR 'CASE'.
+          APPEND VALUE #( kind = first-str opener = first-row ) TO branches.
+        WHEN 'WHEN' OR 'ELSE' OR 'ELSEIF'.
+          DATA(container) = COND string( WHEN first-str = 'WHEN' THEN 'CASE' ELSE 'IF' ).
+          IF depth > 0 AND branches[ depth ]-kind = container. branches[ depth ]-alternative = first-row. ENDIF.
+        WHEN 'ENDIF' OR 'ENDCASE'.
+          container = COND string( WHEN first-str = 'ENDCASE' THEN 'CASE' ELSE 'IF' ).
+          IF depth > 0 AND branches[ depth ]-kind = container. DELETE branches INDEX depth. ENDIF.
+      ENDCASE.
+      IF branch_index > 0 AND first-row <= branch_end AND ( first-str = 'EXIT' OR first-str = 'RETURN'
+          OR first-str = 'RAISE' OR first-str = 'MESSAGE' OR first-str = 'LEAVE' ).
+        ASSIGN result-block_facts[ branch_index ] TO FIELD-SYMBOL(<branch>).
+        IF lines( <branch>-nearby_controls ) < 4.
+          DATA(control_text) = source[ first-row ].
+          CONDENSE control_text.
+          APPEND VALUE #( line = first-row statement = control_text ) TO <branch>-nearby_controls.
+        ENDIF.
+      ENDIF.
+      CLEAR fact.
+      READ TABLE anchors WITH TABLE KEY line = first-row INTO fact.
+      IF sy-subrc <> 0 AND stmt-trow <> first-row.
+        READ TABLE anchors WITH TABLE KEY line = stmt-trow INTO fact.
+      ENDIF.
+      DATA(second_idx) = stmt-from + 1.
+      IF fact-kind IS INITIAL.
+        IF first-str = 'IF' AND previous_call > 0 AND first-row <= previous_call + 3.
+          fact-kind = 'AFTER_CALL_IF'.
+        ELSEIF first-str = 'CHECK' OR first-str = 'LEAVE' OR first-str = 'RETURN'.
+          IF controls >= 12. result-block_facts_limited = abap_true. CONTINUE. ENDIF.
+          ADD 1 TO controls.
+          fact-kind = 'CONTROL'.
+        ELSEIF ( first-str = 'COMMIT' OR first-str = 'ROLLBACK' ) AND stmt-from < stmt-to.
+          IF tokens[ second_idx ]-str = 'WORK'. fact-kind = |{ first-str }_WORK|. ENDIF.
+        ELSEIF first-str = 'CALL' AND stmt-to >= stmt-from + 5 AND tokens[ second_idx ]-str = 'FUNCTION'.
+          DATA(target_idx) = second_idx + 1.
+          DATA(in_idx) = target_idx + 1.
+          DATA(update_idx) = in_idx + 1.
+          DATA(task_idx) = update_idx + 1.
+          IF tokens[ in_idx ]-str = 'IN' AND tokens[ update_idx ]-str = 'UPDATE' AND tokens[ task_idx ]-str = 'TASK'.
+            fact-kind = 'UPDATE_TASK'.
+            fact-name = tokens[ target_idx ]-str.
+          ENDIF.
+        ELSEIF first-str = 'CALL' AND stmt-to >= stmt-from + 2 AND tokens[ second_idx ]-str = 'METHOD'.
+          DATA(method_idx) = second_idx + 1.
+          DATA(method_ref) = tokens[ method_idx ]-str.
+          FIND REGEX '^[A-Z_/][A-Z0-9_/]*=>[A-Z_][A-Z0-9_]*->[A-Z_][A-Z0-9_~/]*$' IN method_ref.
+          IF sy-subrc = 0.
+            fact-kind = 'STATIC_ATTRIBUTE_CALL'.
+            fact-name = method_ref.
+          ENDIF.
+        ENDIF.
+      ENDIF.
+      CLEAR previous_call.
+      CHECK fact-kind IS NOT INITIAL.
+      IF lines( result-block_facts ) >= 80. result-block_facts_limited = abap_true. EXIT. ENDIF.
+      fact-line = first-row.
+      IF fact-end_line IS INITIAL. fact-end_line = stmt-trow. ENDIF.
+      fact-statement = source[ first-row ].
+      CONDENSE fact-statement.
+      IF strlen( fact-statement ) > 200. fact-statement = substring( val = fact-statement len = 200 ) && `…`. ENDIF.
+      IF fact-kind = 'AFTER_CALL_IF'.
+        fact-nearby_source = VALUE #( object_type = COND #( WHEN result-entry_include IS INITIAL THEN 'PROG' ELSE 'INCL' )
+          object_name = COND #( WHEN result-entry_include IS INITIAL THEN result-entry_program ELSE result-entry_include )
+          start_line = first-row end_line = nmin( val1 = result-block_end val2 = first-row + 21 ) max_lines = 22 ).
+      ENDIF.
+      DATA direction TYPE string.
+      DATA nesting TYPE i.
+      CLEAR: direction, nesting.
+      IF fact-kind = 'CLASSIC_BADI' OR fact-kind = 'NEW_BADI' OR fact-kind = 'CUSTOMER_EXIT'
+         OR fact-kind = 'UNRESOLVED_CALL' OR fact-kind = 'UPDATE_TASK' OR fact-kind = 'STATIC_ATTRIBUTE_CALL'.
+        DATA(idx) = second_idx.
+        WHILE idx <= stmt-to.
+          DATA(token) = tokens[ idx ].
+          IF token-str CA '()' AND token-str(1) <> '''' AND token-str(1) <> '`' AND token-str(1) <> '|'.
+            FIND ALL OCCURRENCES OF '(' IN token-str MATCH COUNT DATA(open_count).
+            FIND ALL OCCURRENCES OF ')' IN token-str MATCH COUNT DATA(close_count).
+            nesting = nmax( val1 = 0 val2 = nesting + open_count - close_count ).
+          ENDIF.
+          IF nesting > 0. ADD 1 TO idx. CONTINUE. ENDIF.
+          CASE token-str.
+            WHEN 'EXPORTING' OR 'IMPORTING' OR 'CHANGING' OR 'TABLES' OR 'RECEIVING'. direction = token-str.
+            WHEN 'EXCEPTIONS'. CLEAR direction.
+            WHEN '='.
+              IF direction IS NOT INITIAL AND idx > second_idx AND idx < stmt-to.
+                DATA(left_idx) = idx - 1.
+                DATA(right_idx) = idx + 1.
+                DATA(formal) = tokens[ left_idx ]-str.
+                DATA(actual) = tokens[ right_idx ]-str.
+                DATA(after_idx) = idx + 2.
+                DATA(after2_idx) = idx + 3.
+                IF after_idx > stmt-to OR tokens[ after_idx ]-str = 'EXPORTING' OR tokens[ after_idx ]-str = 'IMPORTING'
+                    OR tokens[ after_idx ]-str = 'CHANGING' OR tokens[ after_idx ]-str = 'TABLES' OR tokens[ after_idx ]-str = 'RECEIVING'
+                    OR tokens[ after_idx ]-str = 'EXCEPTIONS' OR ( after2_idx <= stmt-to AND tokens[ after2_idx ]-str = '=' ).
+                  FIND REGEX '^[A-Z_][A-Z0-9_]*$' IN formal.
+                  IF sy-subrc = 0.
+                    FIND REGEX '^([A-Z_][A-Z0-9_-]*|<[A-Z_][A-Z0-9_]*>(-[A-Z_][A-Z0-9_-]*)?)(\[\])?$' IN actual.
+                    IF sy-subrc = 0.
+                      APPEND VALUE #( direction = direction formal = formal actual = actual line = token-row ) TO fact-bindings.
+                    ENDIF.
+                  ENDIF.
+                ENDIF.
+              ENDIF.
+          ENDCASE.
+          ADD 1 TO idx.
+        ENDWHILE.
+      ENDIF.
+      IF fact-kind <> 'UPDATE_TASK' AND ( line_exists( fact-bindings[ direction = 'CHANGING' ] )
+          OR line_exists( fact-bindings[ direction = 'IMPORTING' ] ) OR line_exists( fact-bindings[ direction = 'RECEIVING' ] ) ).
+        previous_call = stmt-trow.
+      ENDIF.
+      IF fact-kind = 'STATIC_ATTRIBUTE_CALL' OR fact-kind = 'UPDATE_TASK'.
+        DATA(begin) = nmax( val1 = 1 val2 = lines( branches ) - 1 ).
+        LOOP AT branches INTO DATA(branch) FROM begin.
+          IF branch-kind = 'IF' OR branch-alternative = 0.
+            DATA(context) = VALUE ty_nearby_control( line = branch-opener statement = source[ branch-opener ] ).
+            CONDENSE context-statement.
+            APPEND context TO fact-branch_path.
+          ENDIF.
+          IF branch-alternative > 0.
+            context = VALUE #( line = branch-alternative statement = source[ branch-alternative ] ).
+            CONDENSE context-statement.
+            APPEND context TO fact-branch_path.
+          ENDIF.
+        ENDLOOP.
+      ENDIF.
+      APPEND fact TO result-block_facts.
+      IF fact-kind = 'AFTER_CALL_IF'.
+        branch_index = lines( result-block_facts ).
+        branch_end = fact-nearby_source-end_line.
+      ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD locate_block.
+    DATA tokens TYPE ty_tokens.
+    DATA statements TYPE STANDARD TABLE OF sstmnt WITH EMPTY KEY.
+    DATA: opened_at TYPE i, closing TYPE string, name TYPE string, macro TYPE abap_bool.
+    CLEAR: block_name, block_start, block_end.
+    CHECK source_line > 0 AND source_line <= lines( source ).
+    SCAN ABAP-SOURCE source TOKENS INTO tokens STATEMENTS INTO statements WITHOUT TRMAC.
+    CHECK sy-subrc <= 1.
+    LOOP AT statements INTO DATA(statement).
+      READ TABLE tokens INDEX statement-from INTO DATA(first).
+      CHECK sy-subrc = 0.
+      IF first-row > source_line AND opened_at = 0. EXIT. ENDIF.
+      IF first-str = 'DEFINE'. macro = abap_true. CONTINUE. ENDIF.
+      IF first-str = 'END-OF-DEFINITION'. CLEAR macro. CONTINUE. ENDIF.
+      CHECK macro = abap_false.
+      IF first-str = closing AND opened_at > 0.
+        IF source_line BETWEEN opened_at AND statement-trow.
+          block_name = name.
+          block_start = opened_at.
+          block_end = statement-trow.
+          RETURN.
+        ENDIF.
+        CLEAR: opened_at, name, closing.
+      ELSEIF first-str = 'FORM' OR first-str = 'FUNCTION' OR first-str = 'METHOD' OR first-str = 'MODULE'.
+        CLEAR: opened_at, name, closing.
+        IF first-row > source_line OR statement-to <= statement-from. CONTINUE. ENDIF.
+        DATA(next) = statement-from + 1.
+        DATA(identifier) = tokens[ next ]-str.
+        IF first-str = 'FORM' AND next < statement-to.
+          ADD 1 TO next.
+          IF tokens[ next ]-str = 'DEFINITION'. CONTINUE. ENDIF.
+        ENDIF.
+        opened_at = first-row.
+        name = |{ first-str } { identifier }|.
+        closing = |END{ first-str }|.
+      ENDIF.
+    ENDLOOP.
   ENDMETHOD.
 
   METHOD may_scan_program.
@@ -1262,8 +1674,8 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
     DATA smod TYPE modsap-name.
     req = input.
     TRANSLATE: req-object_type TO UPPER CASE, req-object_name TO UPPER CASE,
-               req-implementation_name TO UPPER CASE.
-    CONDENSE: req-object_type, req-object_name, req-implementation_name.
+               req-implementation_name TO UPPER CASE, req-package_name TO UPPER CASE.
+    CONDENSE: req-object_type, req-object_name, req-implementation_name, req-package_name.
     result-object_type = req-object_type.
     result-object_name = req-object_name.
     result-runtime_status = 'UNKNOWN'.

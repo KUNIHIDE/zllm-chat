@@ -15,7 +15,7 @@ CLASS zcl_ai_tool_find_enhancement IMPLEMENTATION.
       && 'Use matches[].info_args for details. options lists explicit declarations, original read ranges and attached blocks. Check coverage, complete and stop_reason.'.
     result-parameters-data_desc ?= cl_abap_typedescr=>describe_by_data( input ).
     desc-fieldname = 'anchor_type'.
-    desc-description = 'ENHS for a BAdI enhancement spot, TCODE for a direct transaction, PROG for a main program, INCL for one include.'.
+    desc-description = 'TCODE_ENTRY resolves only the direct transaction entry without scanning. TCODE also searches enhancements. PROG is a main program, INCL a physical include, ENHS a BAdI spot.'.
     APPEND desc TO result-parameters-descriptions.
     desc-fieldname = 'anchor_name'.
     desc-description = 'Exact enhancement spot, SAP transaction, main program or physical Include name.'.
@@ -25,6 +25,9 @@ CLASS zcl_ai_tool_find_enhancement IMPLEMENTATION.
     APPEND desc TO result-parameters-descriptions.
     desc-fieldname = 'max_results'.
     desc-description = 'Limit for matches and separately for explicit declarations, 1 to 50. Default 20.'.
+    APPEND desc TO result-parameters-descriptions.
+    desc-fieldname = 'source_line'.
+    desc-description = 'For PROG or INCL, an already located physical line inside the exact FORM, FUNCTION, METHOD or MODULE to investigate. Use 0 for all other requests or to retain unscoped discovery.'.
     APPEND desc TO result-parameters-descriptions.
   ENDMETHOD.
 

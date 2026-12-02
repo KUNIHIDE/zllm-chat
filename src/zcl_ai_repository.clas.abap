@@ -139,14 +139,27 @@ CLASS zcl_ai_repository DEFINITION
              physical_include TYPE string,
              source_target TYPE ty_source_target,
              source_status TYPE string,
+             transaction_kind TYPE string,
+             transaction_text TYPE string,
+             transaction_language TYPE sylangu,
+             entry_screen TYPE tstc-dypno,
+             entry_package TYPE string,
+             metadata_origin TYPE string,
+             adt_type TYPE string,
            END OF ty_object_info,
            ty_object_infos TYPE STANDARD TABLE OF ty_object_info WITH EMPTY KEY,
            BEGIN OF ty_info_result,
              status TYPE string,
              message TYPE string,
              objects TYPE ty_object_infos,
+             search_limited TYPE abap_bool,
            END OF ty_info_result.
-    METHODS get_object_info IMPORTING input TYPE ty_info_input RETURNING VALUE(result) TYPE ty_info_result.
+    METHODS get_object_info IMPORTING input TYPE ty_info_input iv_include_transactions TYPE abap_bool DEFAULT abap_false
+                                      iv_adt_lookup TYPE abap_bool DEFAULT abap_false
+                            RETURNING VALUE(result) TYPE ty_info_result.
+    METHODS search_adt_catalog IMPORTING input TYPE ty_info_input RETURNING VALUE(result) TYPE ty_info_result.
+    METHODS list_package_objects IMPORTING input TYPE ty_info_input iv_limit TYPE i
+                                 RETURNING VALUE(result) TYPE ty_info_result.
     METHODS read_ddic
       IMPORTING iv_object_name TYPE string
                 iv_field_name  TYPE string OPTIONAL
@@ -233,6 +246,13 @@ CLASS zcl_ai_repository DEFINITION
     CLASS-METHODS directory_entry IMPORTING kind TYPE tadir-object name TYPE tadir-obj_name RETURNING VALUE(key) TYPE tadir.
     METHODS describe_object IMPORTING kind TYPE string name TYPE string package_name TYPE string
                             RETURNING VALUE(info) TYPE ty_object_info.
+    METHODS describe_transaction IMPORTING name TYPE string package_name TYPE string
+                                 RETURNING VALUE(info) TYPE ty_object_info.
+    METHODS search_adt_objects IMPORTING name TYPE string kind TYPE string package_name TYPE string
+                                        metadata_only TYPE abap_bool DEFAULT abap_false
+                               RETURNING VALUE(result) TYPE ty_info_result.
+    METHODS describe_adt_hit IMPORTING name TYPE string lookup_kind TYPE string adt_type TYPE string package_name TYPE string
+                             RETURNING VALUE(info) TYPE ty_object_info.
     CLASS-METHODS directory_allowed IMPORTING key TYPE tadir auth_group TYPE trdir-secu
                                     RETURNING VALUE(allowed) TYPE abap_bool.
     CLASS-METHODS display_allowed IMPORTING kind TYPE tadir-object name TYPE tadir-obj_name
@@ -1157,7 +1177,13 @@ ENDMETHOD.
           parts TYPE string_table, part TYPE string, info TYPE ty_object_info.
     name = to_upper( condense( input-object_name ) ).
     kind = to_upper( condense( input-object_type ) ).
+    IF kind = 'TCODE'. kind = 'TRAN'. ENDIF.
+    DATA(auto_type) = CONV abap_bool( boolc( kind IS INITIAL ) ).
     package_name = to_upper( condense( input-package_name ) ).
+    IF iv_adt_lookup = abap_true AND ( name CS '*' OR kind = 'DEVC' OR kind = 'TABL' OR kind = 'DTEL' OR kind = 'DOMA' ).
+      result = search_adt_objects( name = name kind = kind package_name = package_name ).
+      RETURN.
+    ENDIF.
     result-status = 'INVALID_INPUT'.
     IF name IS INITIAL OR name CA '*+?% ' OR strlen( package_name ) > 30 OR package_name CA '*+?% '.
       result-message = 'Use an exact repository name and an exact package or an empty package.'. RETURN.
@@ -1188,13 +1214,23 @@ ENDMETHOD.
         WHEN ''.
           " 程序和 Include 共用程序目录，只探测一次，再按活动程序类别归一。
           APPEND 'PROGRAM' TO kinds. APPEND 'CLAS' TO kinds. APPEND 'INTF' TO kinds. APPEND 'FUNC' TO kinds.
+          IF iv_include_transactions = abap_true. APPEND 'TRAN' TO kinds. ENDIF.
+        WHEN 'TRAN'.
+          IF strlen( name ) > 20.
+            result-message = 'Transaction codes have at most 20 characters.'. RETURN.
+          ENDIF.
+          APPEND kind TO kinds.
         WHEN 'PROG' OR 'INCL' OR 'CLAS' OR 'INTF' OR 'FUNC'. APPEND kind TO kinds.
         WHEN OTHERS.
-          result-message = 'Supported types: PROG, INCL, CLAS, INTF, FUNC, METH.'. RETURN.
+          result-message = 'Supported types: PROG, INCL, CLAS, INTF, FUNC, METH, TRAN (TCODE).'. RETURN.
       ENDCASE.
     ENDIF.
     LOOP AT kinds INTO kind.
-      info = describe_object( kind = kind name = name package_name = package_name ).
+      IF kind = 'TRAN'.
+        info = describe_transaction( name = name package_name = package_name ).
+      ELSE.
+        info = describe_object( kind = kind name = name package_name = package_name ).
+      ENDIF.
       IF info IS NOT INITIAL. APPEND info TO result-objects. ENDIF.
     ENDLOOP.
     CASE lines( result-objects ).
@@ -1202,6 +1238,212 @@ ENDMETHOD.
       WHEN 1. result-status = 'OK'.
       WHEN OTHERS. result-status = 'AMBIGUOUS'. result-message = 'Choose an object_type from objects and retry.'.
     ENDCASE.
+    IF iv_adt_lookup = abap_true AND auto_type = abap_true AND result-status = 'NOT_FOUND' AND name NS '=>'.
+      result = search_adt_objects( name = name kind = `` package_name = package_name metadata_only = abap_true ).
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD search_adt_objects.
+    result-status = 'INVALID_INPUT'.
+    IF kind IS NOT INITIAL AND kind <> 'PROG' AND kind <> 'INCL' AND kind <> 'CLAS' AND kind <> 'INTF'
+      AND kind <> 'DEVC' AND kind <> 'TABL' AND kind <> 'DTEL' AND kind <> 'DOMA'.
+      result-message = 'ADT name search supports PROG, INCL, CLAS, INTF, DEVC, TABL, DTEL and DOMA.'.
+      RETURN.
+    ENDIF.
+    DATA(prefix) = name.
+    DATA(is_prefix) = CONV abap_bool( boolc( name CS '*' ) ).
+    IF is_prefix = abap_true AND strlen( name ) > 1.
+      DATA(last) = strlen( name ) - 1.
+      IF name+last(1) = '*'. prefix = name(last). ENDIF.
+    ENDIF.
+    IF prefix IS INITIAL OR strlen( prefix ) > 40 OR prefix CN 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_/$'
+      OR ( is_prefix = abap_true AND strlen( prefix ) < 3 )
+      OR strlen( package_name ) > 30 OR package_name CN 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_/$'.
+      result-message = 'Use an exact object name or at least three leading characters followed by one *, and an exact package or an empty package.'.
+      RETURN.
+    ENDIF.
+
+    TRY.
+        DATA(found) = zcl_ai_adt_reader=>search_objects( query = name kind = kind ).
+        result-status = found-status.
+        CASE found-status.
+          WHEN 'OK'.
+          WHEN 'NO_AUTHORITY'. result-message = 'ADT repository search access denied.'. RETURN.
+          WHEN 'ADT_INVALID_RESPONSE'. result-message = 'ADT did not return a valid object reference list.'. RETURN.
+          WHEN OTHERS. result-message = 'ADT repository search is unavailable.'. RETURN.
+        ENDCASE.
+        result-search_limited = found-limited.
+        DATA(pattern) = prefix && '*'.
+        LOOP AT found-items INTO DATA(hit).
+          " SP03 会在部分程序的显示名后追加括号说明；对象目录只使用真实名称。
+          DATA(canonical) = hit-name.
+          FIND FIRST OCCURRENCE OF ` (` IN hit-name MATCH OFFSET DATA(suffix).
+          IF sy-subrc = 0. canonical = hit-name(suffix). ENDIF.
+          IF canonical IS INITIAL OR strlen( canonical ) > 40 OR canonical CN 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_/$'. CONTINUE. ENDIF.
+          IF ( is_prefix = abap_false AND canonical <> prefix ) OR ( is_prefix = abap_true AND canonical NP pattern ). CONTINUE. ENDIF.
+          IF metadata_only = abap_true AND ( hit-adt_type CP 'PROG/*' OR hit-adt_type CP 'CLAS/*' OR hit-adt_type CP 'INTF/*' ). CONTINUE. ENDIF.
+          DATA(info) = describe_adt_hit( name = canonical lookup_kind = kind adt_type = hit-adt_type package_name = package_name ).
+          IF info IS NOT INITIAL AND NOT line_exists( result-objects[ object_type = info-object_type object_name = info-object_name ] ).
+            APPEND info TO result-objects.
+          ENDIF.
+        ENDLOOP.
+      CATCH cx_root.
+        CLEAR result-objects.
+        result-status = 'ADT_UNAVAILABLE'. result-message = 'Unable to complete ADT repository search.'. RETURN.
+    ENDTRY.
+
+    SORT result-objects BY object_name object_type.
+    CLEAR result-message.
+    IF result-search_limited = abap_true.
+      result-message = 'The ADT candidate limit was reached before all results could be checked. Narrow the name or object type.'.
+    ENDIF.
+    IF result-objects IS INITIAL.
+      IF result-search_limited = abap_true.
+        result-status = 'SEARCH_INCOMPLETE'.
+      ELSE.
+        result-status = 'NOT_FOUND'. result-message = 'No visible object in the requested ADT search scope.'.
+      ENDIF.
+    ELSEIF is_prefix = abap_false AND lines( result-objects ) > 1.
+      result-status = 'AMBIGUOUS'.
+      IF result-message IS INITIAL. result-message = 'Choose an object_type from objects and retry.'. ENDIF.
+    ELSE.
+      result-status = 'OK'.
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD search_adt_catalog.
+    result = search_adt_objects( name = to_upper( condense( input-object_name ) )
+      kind = to_upper( condense( input-object_type ) ) package_name = to_upper( condense( input-package_name ) ) ).
+  ENDMETHOD.
+
+  METHOD list_package_objects.
+    DATA(package) = to_upper( condense( input-object_name ) ).
+    DATA(kind) = to_upper( condense( input-object_type ) ).
+    result-status = 'INVALID_INPUT'.
+    IF package IS INITIAL OR strlen( package ) > 30 OR package CN 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_/$'
+       OR strlen( kind ) > 4 OR kind CN 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_' OR iv_limit < 1 OR iv_limit > 40.
+      result-message = 'Use an exact package name, an optional repository object type, and a result limit from 1 to 40.'. RETURN.
+    ENDIF.
+    IF input-package_name IS NOT INITIAL AND input-package_name <> package.
+      result-message = 'The package filter must agree with the package being listed.'. RETURN.
+    ENDIF.
+    DATA(anchor) = get_object_info( input = VALUE #( object_type = 'DEVC' object_name = package ) iv_adt_lookup = abap_true ).
+    IF anchor-status <> 'OK'. result = anchor. RETURN. ENDIF.
+
+    DATA keys TYPE STANDARD TABLE OF tadir WITH EMPTY KEY.
+    DATA types TYPE RANGE OF tadir-object.
+    IF kind IS NOT INITIAL. APPEND VALUE #( sign = 'I' option = 'EQ' low = kind ) TO types. ENDIF.
+    CONSTANTS lc_scan_limit TYPE i VALUE 120.
+    DATA(fetch) = lc_scan_limit + 1.
+    SELECT object obj_name devclass delflag FROM tadir INTO CORRESPONDING FIELDS OF TABLE keys UP TO fetch ROWS
+      WHERE pgmid = 'R3TR' AND devclass = package AND delflag = space AND object IN types ORDER BY object obj_name.
+    result-search_limited = boolc( lines( keys ) > lc_scan_limit ).
+    LOOP AT keys INTO DATA(key) TO lc_scan_limit.
+      DATA(entry) = VALUE ty_object_info( ).
+      IF key-object = 'PROG'.
+        entry = describe_object( kind = 'PROGRAM' name = CONV #( key-obj_name ) package_name = package ).
+        CHECK entry IS NOT INITIAL.
+      ELSE.
+        CHECK directory_allowed( key = key auth_group = space ) = abap_true.
+        entry = VALUE #( object_type = key-object object_name = key-obj_name package_name = key-devclass
+          owner_type = key-object owner_name = key-obj_name source_status = 'DIRECTORY_ENTRY' ).
+      ENDIF.
+      IF lines( result-objects ) >= iv_limit.
+        result-search_limited = abap_true.
+        result-message = 'The requested result limit was reached; the package contains additional visible entries in this scope.'.
+        EXIT.
+      ENDIF.
+      entry-metadata_origin = 'TADIR_PACKAGE_DIRECTORY'.
+      APPEND entry TO result-objects.
+    ENDLOOP.
+    IF result-search_limited = abap_true AND result-message IS INITIAL.
+      result-message = 'The package directory scan reached its candidate limit; coverage of this scope is incomplete.'.
+    ENDIF.
+    IF result-objects IS INITIAL.
+      result-status = COND #( WHEN result-search_limited = abap_true THEN 'SEARCH_INCOMPLETE' ELSE 'NOT_FOUND' ).
+      IF result-message IS INITIAL. result-message = 'No visible directory entries in this package and type scope.'. ENDIF.
+    ELSE.
+      result-status = 'OK'.
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD describe_adt_hit.
+    DATA(kind) = COND string( WHEN adt_type = 'PROG/P' THEN 'PROG' WHEN adt_type = 'PROG/I' THEN 'INCL'
+      WHEN adt_type = 'CLAS/OC' THEN 'CLAS' WHEN adt_type = 'INTF/OI' THEN 'INTF' WHEN adt_type = 'DEVC/K' THEN 'DEVC'
+      WHEN adt_type = 'TABL/DT' OR adt_type = 'TABL/DS' THEN 'TABL'
+      WHEN adt_type = 'DTEL/DE' THEN 'DTEL' WHEN adt_type = 'DOMA/DD' THEN 'DOMA' ).
+    CHECK kind IS NOT INITIAL AND ( lookup_kind IS INITIAL OR lookup_kind = kind ).
+    IF kind = 'PROG' OR kind = 'INCL' OR kind = 'CLAS' OR kind = 'INTF'.
+      info = describe_object( kind = kind name = name package_name = package_name ).
+      CHECK info IS NOT INITIAL.
+    ELSE.
+      CHECK strlen( name ) <= 30.
+      DATA(key) = directory_entry( kind = CONV #( kind ) name = CONV #( name ) ).
+      CHECK key-delflag IS INITIAL AND ( package_name IS INITIAL OR package_name = key-devclass ).
+      CHECK directory_allowed( key = key auth_group = space ) = abap_true.
+      DATA dict_name TYPE ddobjname.
+      dict_name = name.
+      CASE kind.
+        WHEN 'DEVC'. SELECT SINGLE devclass FROM tdevc INTO dict_name WHERE devclass = dict_name.
+        WHEN 'TABL'. SELECT SINGLE tabname FROM dd02l INTO dict_name WHERE tabname = dict_name AND as4local = 'A'.
+        WHEN 'DTEL'. SELECT SINGLE rollname FROM dd04l INTO dict_name WHERE rollname = dict_name AND as4local = 'A'.
+        WHEN 'DOMA'. SELECT SINGLE domname FROM dd01l INTO dict_name WHERE domname = dict_name AND as4local = 'A'.
+      ENDCASE.
+      CHECK sy-subrc = 0.
+      info = VALUE #( object_name = name object_type = kind package_name = key-devclass
+        owner_type = key-object owner_name = key-obj_name source_status = 'METADATA_ONLY' ).
+    ENDIF.
+    info-metadata_origin = 'ADT_OBJECT_SEARCH'.
+    info-adt_type = adt_type.
+  ENDMETHOD.
+
+  METHOD describe_transaction.
+    DATA lv_tcode TYPE tstc-tcode.
+    DATA entry TYPE tstc.
+    DATA text TYPE tstct-ttext.
+    DATA language TYPE tstct-sprsl.
+    lv_tcode = name.
+    CHECK lv_tcode = name.
+    DATA(key) = directory_entry( kind = 'TRAN' name = CONV #( lv_tcode ) ).
+    CHECK key-delflag IS INITIAL AND ( package_name IS INITIAL OR package_name = key-devclass ).
+    CHECK directory_allowed( key = key auth_group = space ) = abap_true.
+    SELECT SINGLE pgmna dypno cinfo INTO (entry-pgmna, entry-dypno, entry-cinfo) FROM tstc WHERE tcode = lv_tcode.
+    CHECK sy-subrc = 0.
+
+    info = VALUE #( object_type = 'TRAN' object_name = name owner_type = key-object owner_name = key-obj_name
+                    package_name = key-devclass source_status = 'TRANSACTION_METADATA_ONLY' transaction_kind = 'OTHER' ).
+    SELECT SINGLE ttext INTO text FROM tstct WHERE tcode = lv_tcode AND sprsl = sy-langu AND ttext <> space.
+    IF sy-subrc = 0.
+      language = sy-langu.
+    ELSE.
+      " 登录语言缺少文本时，优先英语，再使用一条可用文本并回显原语言。
+      IF sy-langu <> 'E'.
+        SELECT SINGLE ttext INTO text FROM tstct WHERE tcode = lv_tcode AND sprsl = 'E' AND ttext <> space.
+        IF sy-subrc = 0. language = 'E'. ENDIF.
+      ENDIF.
+      IF language IS INITIAL.
+        SELECT sprsl ttext INTO (language, text) FROM tstct UP TO 1 ROWS
+          WHERE tcode = lv_tcode AND ttext <> space ORDER BY sprsl.
+        ENDSELECT.
+      ENDIF.
+    ENDIF.
+    info-transaction_text = text.
+    info-transaction_language = language.
+
+    " 只将直接对话或报表事务的活动程序作为可回读入口。其他事务保留已核实的身份。
+    CASE entry-cinfo.
+      WHEN '00' OR '04'. info-transaction_kind = 'DIALOG'.
+      WHEN '80' OR '84'. info-transaction_kind = 'REPORT'.
+      WHEN OTHERS. RETURN.
+    ENDCASE.
+    info-source_status = 'SOURCE_UNAVAILABLE'.
+    CHECK entry-pgmna IS NOT INITIAL.
+    DATA(program) = describe_object( kind = 'PROG' name = CONV #( entry-pgmna ) package_name = package_name ).
+    CHECK program-source_status = 'READABLE'.
+    info-source_status = program-source_status.
+    info-source_target = program-source_target.
+    info-entry_screen = entry-dypno.
+    info-entry_package = program-package_name.
   ENDMETHOD.
 
   METHOD describe_object.

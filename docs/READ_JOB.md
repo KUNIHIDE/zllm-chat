@@ -14,7 +14,7 @@
 - 始终限定作业头的当前客户端。默认当前账号调度的作业，明确指定 `scheduler` 或 `all_visible` 才扩大范围。跨用户显示校验后台管理员权限或对应作业组的 `SHOW`，精确运行号走相同校验。
 - `program_match` 支持 `EXACT`、`PREFIX`、`CONTAINS`。程序名统一大小写，下划线和百分号按字面匹配。只匹配配置的 ABAP 步骤。同一作业只显示一条，保留实际命中的步骤号和完整程序名。
 - `owner` 是作业调度者，`execution_user` 是步骤配置的执行账号。作业头能说明作业状态和时间。步骤配置只能定位候选，`step_execution_status=UNVERIFIED` 表示还需步骤运行证据。
-- `more_jobs` 表示已经找到额外的一条授权匹配。优先查看 `coverage_complete` 和 `coverage_reasons`，尤其是扫描达到 600 个候选或运行时间不完整时。会话每题默认 10 轮，后续查证由用户确认。
+- `more_jobs` 表示已经找到额外的一条授权匹配。优先查看 `coverage_complete` 和 `coverage_reasons`，尤其是扫描达到 600 个候选或运行时间不完整时。会话每题默认最多 20 轮，有新的只读查证请求时自动继续。
 
 ## GUI 对照
 

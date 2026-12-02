@@ -270,7 +270,7 @@ CLASS zcl_ai_syntax_check IMPLEMENTATION.
   ENDMETHOD.
   METHOD execute_check.
     " URI 始终由通过对象和编译上下文校验的后端代码构造；模型不能指定端点或传入源码。
-    DATA: request TYPE sadt_rest_request, response TYPE sadt_rest_response, artifact TYPE string.
+    DATA artifact TYPE string.
     DATA(memory_check) = abap_false.
     result-status = 'NOT_PROCESSED'.
     TRY.
@@ -287,29 +287,18 @@ CLASS zcl_ai_syntax_check IMPLEMENTATION.
           && '" xmlns:adtcore="http://www.sap.com/adt/core"><chkrun:checkObject adtcore:uri="'
           && escape( val = uri format = cl_abap_format=>e_xml_attr ) && '" chkrun:version="active">'
           && artifact && '</chkrun:checkObject></chkrun:checkObjectList>'.
-        request-request_line-method = 'POST'.
-        request-request_line-version = 'HTTP/1.1'.
-        request-request_line-uri = '/sap/bc/adt/checkruns?reporters=abapCheckRun'.
-        APPEND VALUE #( name = 'Content-Type' value = 'application/xml' ) TO request-header_fields.
-        APPEND VALUE #( name = 'Accept' value = 'application/*' ) TO request-header_fields.
-        request-message_body = cl_abap_codepage=>convert_to( body ).
-        " 沿用会话用户的开发和 ADT 资源授权。
-        CALL FUNCTION 'SADT_REST_RFC_ENDPOINT'
-          EXPORTING request = request IMPORTING response = response
-          EXCEPTIONS OTHERS = 1.
-        IF sy-subrc <> 0.
+        DATA(reply) = zcl_ai_adt_reader=>check_syntax( body ).
+        IF reply-http_status IS INITIAL.
           result-message = 'The SAP syntax check service did not return a response.'. RETURN.
         ENDIF.
-        " ED1 的 HTTP 状态字段带空格，即使返回 200 也必须先正规化。
-        DATA(http_status) = condense( response-status_line-status_code ).
-        CASE http_status.
+        CASE reply-http_status.
           WHEN '200'.
-            parse_report( EXPORTING xml = response-message_body expected_uri = uri limit = limit in_memory = memory_check
+            parse_report( EXPORTING xml = reply-body expected_uri = uri limit = limit in_memory = memory_check
                           CHANGING result = result ).
           WHEN '401' OR '403'.
             result-status = 'NO_AUTHORITY'. result-message = 'Syntax check access denied.'.
           WHEN OTHERS.
-            result-message = |SAP syntax check returned HTTP { response-status_line-status_code }.|.
+            result-message = |SAP syntax check returned HTTP { reply-http_status }.|.
         ENDCASE.
       CATCH cx_root.
         result-status = 'NOT_PROCESSED'. result-message = 'Unable to process the SAP syntax check response.'.

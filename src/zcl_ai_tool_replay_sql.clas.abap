@@ -42,7 +42,9 @@ CLASS zcl_ai_tool_replay_sql IMPLEMENTATION.
     desc-fieldname = 'sql_bindings'.
     desc-description = 'Exact host names, format INTERNAL or EXTERNAL, and typed range entries with sign, option, low, high. '
       && 'Pass user display values unchanged with EXTERNAL, even for numeric-looking IDs. SAP performs the conversion. '
-      && 'An explicit empty IN range is allowed. A missing host value is unknown and blocks replay.'.
+      && 'For a known empty IN range, set empty_range_supplied=true and provide no range entries. '
+      && 'Leave this flag false for nonempty ranges. An absent or unconfirmed host value blocks replay. '
+      && 'A scalar host value requires one I/EQ entry, and CP/NP ranges are unsupported.'.
     APPEND desc TO result-parameters-descriptions.
     desc-fieldname = 'sample_key'.
     desc-description = 'Separate bounded sample key. Use the DDIC column names from required_keys, not SQL host names. '

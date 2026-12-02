@@ -18,10 +18,13 @@ CLASS zcl_ai_tool_get_enh_info IMPLEMENTATION.
     desc-description = 'CLASSIC_BADI, NEW_BADI, CUSTOMER_EXIT, SOURCE_ENHANCEMENT or USER_EXIT.'.
     APPEND desc TO result-parameters-descriptions.
     desc-fieldname = 'object_name'.
-    desc-description = 'Exact repository name. For USER_EXIT supply the physical program or Include containing the FORM definition.'.
+    desc-description = 'Exact repository name. For USER_EXIT prefer the verified FORM definition source. An exact main program or Include with a static local PERFORM can also resolve the definition.'.
     APPEND desc TO result-parameters-descriptions.
     desc-fieldname = 'implementation_name'.
     desc-description = 'For USER_EXIT supply the exact USEREXIT_ FORM name. For NEW_BADI or CLASSIC_BADI supply the implementation name or "" for overview. Otherwise use "".'.
+    APPEND desc TO result-parameters-descriptions.
+    desc-fieldname = 'package_name'.
+    desc-description = 'For USER_EXIT, use the exact package if the user restricted the query to it. Otherwise leave empty.'.
     APPEND desc TO result-parameters-descriptions.
   ENDMETHOD.
 

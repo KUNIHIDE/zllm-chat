@@ -11,6 +11,7 @@ CLASS zcl_ai_sql_replay DEFINITION PUBLIC FINAL CREATE PUBLIC.
            ty_ranges TYPE STANDARD TABLE OF ty_range WITH EMPTY KEY,
            BEGIN OF ty_binding,
              name TYPE string, format TYPE string, ranges TYPE ty_ranges,
+             empty_range_supplied TYPE abap_bool,
            END OF ty_binding,
            ty_bindings TYPE STANDARD TABLE OF ty_binding WITH EMPTY KEY,
            BEGIN OF ty_row,
@@ -56,7 +57,8 @@ CLASS zcl_ai_sql_replay DEFINITION PUBLIC FINAL CREATE PUBLIC.
              source_version TYPE string, source_sha256 TYPE string, input_sha256 TYPE string,
              system_id TYPE syst-sysid, client TYPE mandt, actor TYPE syuname, checked_at TYPE timestampl,
              evidence_kind TYPE string, driver_name TYPE string, output_name TYPE string, join_kind TYPE string,
-             required_bindings TYPE string_table, required_keys TYPE string_table,
+             source_tables TYPE string_table,
+             required_bindings TYPE string_table, missing_bindings TYPE string_table, required_keys TYPE string_table,
              screen_inputs TYPE ty_bindings, sql_bindings TYPE ty_bindings, sample_key TYPE ty_values,
              normalized_sample_key TYPE ty_values,
              conditions TYPE ty_conditions, rows TYPE ty_rows, flow TYPE ty_flows,
@@ -77,7 +79,10 @@ CLASS zcl_ai_sql_replay DEFINITION PUBLIC FINAL CREATE PUBLIC.
     CONSTANTS max_where TYPE i VALUE 24.
     CONSTANTS zmm020_source_hash TYPE string VALUE
       '0e4445c76ff04eee43c0bcdc6765432eb9cc2e1e310bd5d03c8b8be231cbf51e'.
-    TYPES: ty_fields TYPE STANDARD TABLE OF dfies WITH EMPTY KEY,
+    TYPES: BEGIN OF ty_binding_fingerprint,
+             name TYPE string, format TYPE string, ranges TYPE ty_ranges,
+           END OF ty_binding_fingerprint,
+           ty_fields TYPE STANDARD TABLE OF dfies WITH EMPTY KEY,
            BEGIN OF ty_sum, bucket TYPE string, quantity TYPE decfloat34, END OF ty_sum,
            BEGIN OF ty_source, name TYPE tabname, alias TYPE string, fields TYPE ty_fields, END OF ty_source,
            ty_sources TYPE STANDARD TABLE OF ty_source WITH EMPTY KEY,
@@ -210,17 +215,16 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
         ENDIF.
         CLEAR answer-message.
         answer-status = 'OK'.
+        answer-evidence_kind = 'STATIC_SOURCE'.
         answer-screen_inputs = request-screen_inputs.
         answer-sample_key = request-sample_key.
+        LOOP AT sources INTO DATA(source).
+          APPEND CONV string( source-name ) TO answer-source_tables.
+        ENDLOOP.
+        IF sources IS NOT INITIAL. answer-required_keys = key_profile( sources[ 1 ]-name ). ENDIF.
         IF request-mode = 'TRACE'.
           trace_flow( root = context-root end_line = location-end_line ).
-        ELSEIF request-mode = 'PLAN'.
-          answer-evidence_kind = 'STATIC_SOURCE'.
-          IF sources IS NOT INITIAL.
-            answer-required_keys = key_profile( sources[ 1 ]-name ).
-          ENDIF.
-        ELSE.
-          answer-evidence_kind = 'CURRENT_READ_ONLY_SAMPLE'.
+        ELSEIF request-mode <> 'PLAN'.
           IF source_permitted( ) = abap_false.
             answer-status = 'AUTHORIZATION_DENIED'.
             answer-message = '该活动源码和数据范围没有可验证的准入策略。'.
@@ -228,8 +232,12 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
             verify_bindings( ).
             IF answer-status = 'OK'.
               replay( ).
-              IF request-mode = 'COMPARE' AND answer-status = 'OK'.
+              " 只做语义诊断的空驱动没有当前数据，不能当作当前读取参与对照。
+              IF request-mode = 'COMPARE' AND answer-status = 'OK' AND answer-lookups > 0.
                 compare_observed( ).
+              ENDIF.
+              IF answer-status = 'OK' AND answer-lookups > 0 AND answer-evidence_kind = 'STATIC_SOURCE'.
+                answer-evidence_kind = 'CURRENT_READ_ONLY_SAMPLE'.
               ENDIF.
             ENDIF.
           ENDIF.
@@ -588,9 +596,25 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
       <binding>-name = to_upper( condense( <binding>-name ) ).
       <binding>-format = to_upper( condense( <binding>-format ) ).
       IF NOT line_exists( answer-required_bindings[ table_line = <binding>-name ] )
-          OR lines( <binding>-ranges ) > 20 OR ( <binding>-format <> 'INTERNAL' AND <binding>-format <> 'EXTERNAL' ).
+          OR lines( <binding>-ranges ) > 20.
         answer-status = 'INVALID_BINDING'.
-        answer-message = 'Only listed SQL host bindings with explicit format and at most 20 range entries are allowed.'.
+        answer-message = 'Only listed SQL host bindings with at most 20 range entries are allowed.'.
+        RETURN.
+      ENDIF.
+      IF <binding>-empty_range_supplied IS NOT INITIAL AND <binding>-empty_range_supplied <> abap_true.
+        answer-status = 'INVALID_BINDING'.
+        answer-message = |Invalid empty range flag for { <binding>-name }.|.
+        RETURN.
+      ENDIF.
+      IF <binding>-empty_range_supplied = abap_true AND <binding>-ranges IS NOT INITIAL.
+        answer-status = 'INVALID_BINDING'.
+        answer-message = |{ <binding>-name } cannot supply both range entries and an empty range flag.|.
+        RETURN.
+      ENDIF.
+      IF ( <binding>-ranges IS NOT INITIAL OR <binding>-empty_range_supplied = abap_true )
+          AND <binding>-format <> 'INTERNAL' AND <binding>-format <> 'EXTERNAL'.
+        answer-status = 'INVALID_BINDING'.
+        answer-message = |SQL binding { <binding>-name } requires INTERNAL or EXTERNAL format.|.
         RETURN.
       ENDIF.
       INSERT <binding>-name INTO TABLE seen.
@@ -599,12 +623,17 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
       ENDIF.
     ENDLOOP.
     LOOP AT answer-required_bindings INTO DATA(name).
-      IF NOT line_exists( seen[ table_line = name ] ).
-        answer-status = 'MISSING_BINDING'.
-        answer-message = |Missing SQL binding { name }. Selection-screen inputs do not supply SQL values automatically.|.
-        RETURN.
+      READ TABLE request-sql_bindings ASSIGNING <binding> WITH KEY name = name.
+      IF sy-subrc <> 0 OR ( <binding>-ranges IS INITIAL AND <binding>-empty_range_supplied <> abap_true ).
+        APPEND name TO answer-missing_bindings.
       ENDIF.
     ENDLOOP.
+    IF answer-missing_bindings IS NOT INITIAL.
+      answer-status = 'MISSING_BINDING'.
+      DATA(missing) = concat_lines_of( table = answer-missing_bindings sep = ', ' ).
+      answer-message = |Missing SQL bindings { missing }. Selection-screen inputs do not supply SQL values automatically.|.
+      RETURN.
+    ENDIF.
     LOOP AT where_atoms INTO DATA(atom).
       IF atom-kind = 'RANGE' OR atom-kind = 'SCALAR' OR atom-kind = 'LITERAL'.
         DATA(typed_entries) = bound_values( atom ).
@@ -772,12 +801,17 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
     READ REPORT 'ZMMR020N' INTO active_source STATE 'A'.
     CHECK sy-subrc = 0.
     CHECK hash( concat_lines_of( table = active_source sep = cl_abap_char_utilities=>newline ) ) = zmm020_source_hash.
+    DATA line_auth TYPE vimty_oc_type.
     LOOP AT sources INTO DATA(source).
       DATA(keys) = key_profile( source-name ).
       IF keys IS INITIAL. RETURN. ENDIF.
+      " 已有行级组织限制无法下推到固定样例读取时，不能仅凭表级权限放行。
+      CLEAR line_auth.
       CALL FUNCTION 'VIEW_AUTHORITY_CHECK'
-        EXPORTING view_action = 'S' view_name = source-name EXCEPTIONS OTHERS = 1.
-      IF sy-subrc <> 0. RETURN. ENDIF.
+        EXPORTING view_action = 'S' view_name = source-name
+        CHANGING org_crit_inst = line_auth
+        EXCEPTIONS OTHERS = 1.
+      IF sy-subrc <> 0 OR line_auth IS BOUND. RETURN. ENDIF.
     ENDLOOP.
     ok = abap_true.
   ENDMETHOD.
@@ -857,7 +891,6 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD replay.
-    answer-required_keys = key_profile( sources[ 1 ]-name ).
     APPEND '按提供的 SQL 绑定重查当前数据。样例键只用于缩小诊断，不代表原 SQL 条件或报表运行结果。' TO answer-notes.
     IF answer-driver_name IS NOT INITIAL AND request-driver_rows IS INITIAL.
       IF request-driver_supplied = abap_true.
@@ -894,11 +927,14 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
     ENDLOOP.
     answer-sample_key = request-sample_key.
     DATA: BEGIN OF binding_snapshot,
-            bindings TYPE ty_bindings,
+            bindings TYPE STANDARD TABLE OF ty_binding_fingerprint WITH EMPTY KEY,
             sample TYPE ty_values,
             drivers TYPE ty_rows,
           END OF binding_snapshot.
-    binding_snapshot-bindings = request-sql_bindings.
+    " 指纹保持旧快照结构。空范围声明表示已知，SQL 实际绑定内容不变。
+    LOOP AT request-sql_bindings INTO DATA(binding).
+      APPEND VALUE #( name = binding-name format = binding-format ranges = binding-ranges ) TO binding_snapshot-bindings.
+    ENDLOOP.
     binding_snapshot-sample = request-sample_key.
     binding_snapshot-drivers = request-driver_rows.
     answer-input_sha256 = hash( zcl_llm_common=>to_json( data = binding_snapshot compress = abap_true ) ).

@@ -51,6 +51,9 @@ CLASS lcl_chat_view DEFINITION FINAL CREATE PRIVATE.
       IMPORTING is_message TYPE zllm_msg
                 iv_round   TYPE i
       RETURNING VALUE(rv_html) TYPE string.
+    CLASS-METHODS table_data_result
+      IMPORTING iv_content TYPE string
+      RETURNING VALUE(rv_html) TYPE string.
 
     CLASS-METHODS input_area
       IMPORTING iv_status_html TYPE string
@@ -67,6 +70,7 @@ CLASS lcl_chat_view DEFINITION FINAL CREATE PRIVATE.
     CLASS-METHODS escape_text
       IMPORTING iv_text       TYPE string
                 iv_line_break TYPE string DEFAULT '<br>'
+                iv_preserve_whitespace TYPE abap_bool DEFAULT abap_false
       RETURNING VALUE(rv_html) TYPE string.
 ENDCLASS.
 
@@ -221,8 +225,14 @@ CLASS lcl_chat_view IMPLEMENTATION.
           lv_content = '<pre class="replyRaw"><span>' && lv_content && '</span></pre>'.
           lv_bubble = '<div class="msg msgAi"><div class="role">DEEPSEEK</div><div class="bubble bubbleAi markdownReply">'.
 
+        WHEN zif_llm_client=>role_tool.
+          IF <message>-name = zcl_ai_tool_read_table_data=>gc_name.
+            rv_html = rv_html && table_data_result( <message>-content ).
+          ENDIF.
+          CONTINUE.
+
         WHEN OTHERS.
-          " 系统消息和原始工具回传留在框架历史中，聊天区只展示原有的可见角色。
+          " 系统消息留在框架历史中。
           CONTINUE.
       ENDCASE.
       rv_html = rv_html && lv_bubble && lv_content && '</div></div>'.
@@ -232,6 +242,83 @@ CLASS lcl_chat_view IMPLEMENTATION.
       rv_html = '<div class="empty"><div>请输入问题开始对话。</div>'
         && '<div>也可以从导航选择快捷操作，填写程序名或错误描述。</div></div>'.
     ENDIF.
+  ENDMETHOD.
+
+  METHOD table_data_result.
+    DATA result TYPE zcl_ai_tool_read_table_data=>ty_result.
+    DATA summary TYPE string.
+    DATA show_table TYPE abap_bool.
+    DATA invalid_result TYPE abap_bool.
+    TRY.
+        zcl_llm_common=>from_json( EXPORTING json = iv_content CHANGING data = result ).
+      CATCH cx_root.
+        invalid_result = abap_true.
+    ENDTRY.
+
+    CASE result-status.
+      WHEN 'OK' OR 'NO_ROWS'.
+        DATA(column_count) = lines( result-columns ).
+        DATA(row_count) = lines( result-rows ).
+        IF column_count = 0 OR ( result-status = 'OK' AND row_count = 0 )
+          OR ( result-status = 'NO_ROWS' AND ( row_count > 0 OR result-more_rows = abap_true ) ).
+          invalid_result = abap_true.
+        ENDIF.
+        LOOP AT result-rows ASSIGNING FIELD-SYMBOL(<row>).
+          IF lines( <row>-cells ) <> column_count.
+            invalid_result = abap_true.
+            EXIT.
+          ENDIF.
+        ENDLOOP.
+        show_table = abap_true.
+        summary = |已返回 { row_count } 行。|.
+        IF result-more_rows = abap_true. summary = summary && '还有更多符合条件的行。'. ENDIF.
+      WHEN OTHERS.
+        summary = result-message.
+        IF summary IS INITIAL. summary = '表查询未完成。'. ENDIF.
+    ENDCASE.
+    IF invalid_result = abap_true.
+      summary = '表查询结果格式异常，无法显示数据。'.
+      CLEAR show_table.
+    ENDIF.
+
+    DATA fragments TYPE string_table.
+    APPEND '<div class="msg msgAi"><div class="role">SAP 表查询结果</div><div class="bubble bubbleAi tableDataResult">' TO fragments.
+    APPEND |<div>{ escape_text( iv_text = summary ) }</div>| TO fragments.
+    IF show_table = abap_true.
+      IF result-mode = 'SOURCE_SELECT' AND result-physical_include IS NOT INITIAL AND result-line > 0.
+        DATA(source_note) = |活动源码 { result-physical_include }:{ result-line }|.
+        IF result-projection_limited = abap_true.
+          source_note = source_note && '。星号按获准字段展示。'.
+        ENDIF.
+        APPEND |<div>{ escape_text( iv_text = source_note ) }</div>| TO fragments.
+      ELSEIF result-mode = 'SELECT' AND result-projection_note IS NOT INITIAL.
+        " 通配列说明由查询工具生成，和返回行数分开显示。
+        APPEND |<div>{ escape_text( iv_text = result-projection_note ) }</div>| TO fragments.
+      ENDIF.
+      " 直接生成原生表格，列与值依照工具回执中的顺序，不交给 Markdown 重新解析。
+      APPEND '<div class="replyTableWrap" role="region" aria-label="SAP 查询数据" tabindex="0">' TO fragments.
+      APPEND '<table class="replyTable"><thead><tr>' TO fragments.
+      LOOP AT result-columns ASSIGNING FIELD-SYMBOL(<column>).
+        DATA(label) = escape_text( iv_text = <column>-label iv_preserve_whitespace = abap_true ).
+        APPEND |<th scope="col"><pre class="tableDataText"><span>{ label }</span></pre></th>| TO fragments.
+      ENDLOOP.
+      APPEND '</tr></thead><tbody>' TO fragments.
+      LOOP AT result-rows ASSIGNING <row>.
+        APPEND '<tr>' TO fragments.
+        LOOP AT <row>-cells ASSIGNING FIELD-SYMBOL(<cell>).
+          IF <cell>-is_null = abap_true.
+            APPEND '<td><span class="tableDataNull" title="数据库 NULL">NULL</span></td>' TO fragments.
+          ELSE.
+            DATA(value) = escape_text( iv_text = <cell>-value iv_preserve_whitespace = abap_true ).
+            APPEND |<td><pre class="tableDataText"><span>{ value }</span></pre></td>| TO fragments.
+          ENDIF.
+        ENDLOOP.
+        APPEND '</tr>' TO fragments.
+      ENDLOOP.
+      APPEND '</tbody></table></div>' TO fragments.
+    ENDIF.
+    APPEND '</div></div>' TO fragments.
+    CONCATENATE LINES OF fragments INTO rv_html.
   ENDMETHOD.
 
   METHOD tool_round.
@@ -378,13 +465,18 @@ CLASS lcl_chat_view IMPLEMENTATION.
       IN rv_html WITH '&quot;'.
     REPLACE ALL OCCURRENCES OF ''''
       IN rv_html WITH '&#39;'.
-    " 先替换 CRLF，再处理单独的 CR 和 LF，每个物理换行只输出一次。
-    REPLACE ALL OCCURRENCES OF cl_abap_char_utilities=>cr_lf
-      IN rv_html WITH iv_line_break.
-    REPLACE ALL OCCURRENCES OF lv_cr
-      IN rv_html WITH iv_line_break.
-    REPLACE ALL OCCURRENCES OF cl_abap_char_utilities=>newline
-      IN rv_html WITH iv_line_break.
+    IF iv_preserve_whitespace = abap_true.
+      " 通过定长 HTML 传输行和浏览器解析后仍保留空格、制表和原始 CR/LF。
+      REPLACE ALL OCCURRENCES OF ` ` IN rv_html WITH '&#32;'.
+      REPLACE ALL OCCURRENCES OF cl_abap_char_utilities=>horizontal_tab IN rv_html WITH '&#9;'.
+      REPLACE ALL OCCURRENCES OF lv_cr IN rv_html WITH '&#13;'.
+      REPLACE ALL OCCURRENCES OF cl_abap_char_utilities=>newline IN rv_html WITH '&#10;'.
+    ELSE.
+      " 普通消息按原规则把 CRLF、单独 CR 或 LF 换为指定的换行形式。
+      REPLACE ALL OCCURRENCES OF cl_abap_char_utilities=>cr_lf IN rv_html WITH iv_line_break.
+      REPLACE ALL OCCURRENCES OF lv_cr IN rv_html WITH iv_line_break.
+      REPLACE ALL OCCURRENCES OF cl_abap_char_utilities=>newline IN rv_html WITH iv_line_break.
+    ENDIF.
   ENDMETHOD.
 
   METHOD styles.
@@ -467,6 +559,10 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '.replyTable{border-collapse:collapse;font-size:inherit;line-height:1.45;}'
       && '.replyTable th,.replyTable td{border:1px solid #cbd5e1;padding:5px 9px;vertical-align:top;text-align:left;}'
       && '.replyTable th{background:#edf2f7;font-weight:bold;}'
+      && '.tableDataResult{display:block;max-width:100%;}'
+      && '.tableDataResult .replyTableWrap{max-height:32em;overflow:auto;}'
+      && '.tableDataText{margin:0;font:inherit;white-space:pre;white-space:pre-wrap;min-width:2em;max-width:32em;word-wrap:break-word;}'
+      && '.tableDataNull{color:#657487;font-style:italic;}'
       && '.inputArea{background:#fff;'
       && 'border-top:1px solid #dce2e9;vertical-align:top;padding:13px 16px;}'
       && '#chatForm{margin:0;}'
