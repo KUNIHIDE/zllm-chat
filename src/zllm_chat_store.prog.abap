@@ -1,0 +1,340 @@
+" 会话存档的主键和锁范围始终来自当前 SAP 客户端与用户。
+CLASS lcl_chat_store DEFINITION FINAL CREATE PRIVATE.
+  PUBLIC SECTION.
+    TYPES: BEGIN OF ty_entry,
+             conv_id TYPE sysuuid_c32,
+             updated_at TYPE timestampl,
+             title TYPE zllm_chat_hist-title,
+             revision TYPE i,
+             pinned TYPE abap_bool,
+           END OF ty_entry,
+           ty_entries TYPE STANDARD TABLE OF ty_entry WITH EMPTY KEY.
+
+    CLASS-METHODS read_page EXPORTING et_entries TYPE ty_entries ev_error TYPE string.
+    CLASS-METHODS load IMPORTING iv_id TYPE sysuuid_c32
+      EXPORTING es_entry TYPE ty_entry es_snapshot TYPE lcl_chat_session=>ty_snapshot ev_error TYPE string.
+    CLASS-METHODS save IMPORTING is_snapshot TYPE lcl_chat_session=>ty_snapshot EXPORTING ev_error TYPE string
+      CHANGING cs_entry TYPE ty_entry.
+    CLASS-METHODS remove IMPORTING is_entry TYPE ty_entry RETURNING VALUE(rv_error) TYPE string.
+    CLASS-METHODS set_pinned IMPORTING is_entry TYPE ty_entry iv_pinned TYPE abap_bool
+      EXPORTING es_entry TYPE ty_entry ev_error TYPE string.
+
+  PRIVATE SECTION.
+    TYPES: BEGIN OF ty_key,
+             owner TYPE syuname,
+             conv_id TYPE sysuuid_c32,
+           END OF ty_key,
+           ty_ids TYPE STANDARD TABLE OF sysuuid_c32 WITH EMPTY KEY,
+           BEGIN OF ty_saved_message,
+             role TYPE c LENGTH 1,
+             content TYPE string,
+           END OF ty_saved_message,
+           ty_saved_messages TYPE STANDARD TABLE OF ty_saved_message WITH EMPTY KEY,
+           BEGIN OF ty_saved_hint,
+             kind TYPE string,
+             name TYPE string,
+           END OF ty_saved_hint,
+           BEGIN OF ty_saved_clarification,
+             decision TYPE string,
+             investigation TYPE string,
+             entry_hints TYPE STANDARD TABLE OF ty_saved_hint WITH EMPTY KEY,
+             action TYPE string,
+             goal TYPE string,
+             conditions TYPE string,
+             package_name TYPE string,
+             clarification TYPE string,
+           END OF ty_saved_clarification,
+           BEGIN OF ty_v1_snapshot,
+             messages TYPE ty_saved_messages,
+             interrupted TYPE abap_bool,
+           END OF ty_v1_snapshot,
+           BEGIN OF ty_v2_snapshot,
+             messages TYPE ty_saved_messages,
+             interrupted TYPE abap_bool,
+             clarification TYPE ty_saved_clarification,
+           END OF ty_v2_snapshot.
+
+    CONSTANTS gc_format TYPE i VALUE 2.
+    CONSTANTS gc_max_saved TYPE i VALUE 20.
+    CONSTANTS gc_max_pinned TYPE i VALUE 10.
+    CONSTANTS gc_conflict TYPE string VALUE '会话已在其他窗口更新或删除。请重新打开，或将本窗口内容另存为新会话。'.
+
+    CLASS-METHODS read_header IMPORTING iv_id TYPE sysuuid_c32 RETURNING VALUE(rs_entry) TYPE ty_entry
+      RAISING cx_sy_open_sql_db.
+    CLASS-METHODS read_snapshot IMPORTING iv_id TYPE sysuuid_c32
+      EXPORTING es_snapshot TYPE lcl_chat_session=>ty_snapshot ev_error TYPE string.
+    CLASS-METHODS choose_victims EXPORTING et_victims TYPE ty_ids ev_error TYPE string
+      RAISING cx_sy_open_sql_db.
+    CLASS-METHODS valid_snapshot IMPORTING is_snapshot TYPE lcl_chat_session=>ty_snapshot
+      RETURNING VALUE(rv_valid) TYPE abap_bool.
+    CLASS-METHODS lock_owner IMPORTING iv_mode TYPE enqmode RETURNING VALUE(rv_error) TYPE string.
+    CLASS-METHODS unlock_owner IMPORTING iv_mode TYPE enqmode.
+    CLASS-METHODS finish_write IMPORTING iv_error TYPE string.
+ENDCLASS.
+
+CLASS lcl_chat_store IMPLEMENTATION.
+  METHOD read_page.
+    CLEAR: et_entries, ev_error.
+    TRY.
+        SELECT conv_id updated_at title revision pinned FROM zllm_chat_hist
+          INTO TABLE et_entries UP TO gc_max_saved ROWS
+          WHERE relid = 'CH' AND owner = sy-uname AND srtf2 = 0
+          ORDER BY updated_at DESCENDING conv_id DESCENDING.
+      CATCH cx_sy_open_sql_db.
+        CLEAR et_entries.
+        ev_error = '读取会话列表失败，请重试。'.
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD read_header.
+    SELECT SINGLE conv_id updated_at title revision pinned FROM zllm_chat_hist
+      INTO rs_entry WHERE relid = 'CH' AND owner = sy-uname AND conv_id = iv_id AND srtf2 = 0.
+  ENDMETHOD.
+
+  METHOD read_snapshot.
+    DATA(ls_key) = VALUE ty_key( owner = sy-uname conv_id = iv_id ).
+    DATA lv_format TYPE i.
+    DATA ls_cluster TYPE zllm_chat_hist.
+    IMPORT format = lv_format FROM DATABASE zllm_chat_hist(ch) TO ls_cluster ID ls_key.
+    IF sy-subrc <> 0.
+      ev_error = '会话存档不可读取。'.
+      RETURN.
+    ENDIF.
+    CASE lv_format.
+      WHEN 1.
+        DATA ls_legacy TYPE ty_v1_snapshot.
+        IMPORT snapshot = ls_legacy FROM DATABASE zllm_chat_hist(ch) TO ls_cluster ID ls_key.
+        IF sy-subrc = 0.
+          es_snapshot-messages = ls_legacy-messages.
+          es_snapshot-interrupted = ls_legacy-interrupted.
+        ENDIF.
+      WHEN gc_format.
+        DATA ls_saved TYPE ty_v2_snapshot.
+        IMPORT snapshot = ls_saved FROM DATABASE zllm_chat_hist(ch) TO ls_cluster ID ls_key.
+        IF sy-subrc = 0.
+          es_snapshot-messages = ls_saved-messages.
+          es_snapshot-interrupted = ls_saved-interrupted.
+          es_snapshot-clarification = ls_saved-clarification.
+        ENDIF.
+    ENDCASE.
+    IF valid_snapshot( es_snapshot ) = abap_false.
+      ev_error = '会话存档格式无法读取，请联系管理员。'.
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD load.
+    CLEAR: es_entry, es_snapshot, ev_error.
+    IF iv_id IS INITIAL.
+      ev_error = '当前账号没有这条已保存会话。'.
+      RETURN.
+    ENDIF.
+    ev_error = lock_owner( 'S' ).
+    CHECK ev_error IS INITIAL.
+    TRY.
+        es_entry = read_header( iv_id ).
+        IF es_entry-revision > 0.
+          read_snapshot( EXPORTING iv_id = iv_id IMPORTING es_snapshot = es_snapshot ev_error = ev_error ).
+        ELSE.
+          ev_error = '当前账号没有这条已保存会话。'.
+        ENDIF.
+      CATCH cx_root.
+        ev_error = '读取会话存档失败，请重试。'.
+    ENDTRY.
+    unlock_owner( 'S' ).
+    IF ev_error IS NOT INITIAL.
+      CLEAR: es_entry, es_snapshot.
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD choose_victims.
+    DATA lv_count TYPE i.
+    SELECT COUNT( * ) FROM zllm_chat_hist INTO lv_count WHERE relid = 'CH' AND owner = sy-uname AND srtf2 = 0.
+    IF lv_count > gc_max_saved.
+      ev_error = '旧存档超过 20 条，请先整理已有会话。'.
+      RETURN.
+    ENDIF.
+    DATA(lv_excess) = lv_count + 1 - gc_max_saved.
+    CHECK lv_excess > 0.
+    SELECT conv_id FROM zllm_chat_hist INTO TABLE et_victims UP TO lv_excess ROWS
+      WHERE relid = 'CH' AND owner = sy-uname AND srtf2 = 0 AND ( pinned = space OR pinned IS NULL )
+      ORDER BY updated_at ASCENDING conv_id ASCENDING.
+    IF lines( et_victims ) <> lv_excess.
+      ev_error = '可淘汰的未置顶会话不足，请先取消部分置顶。'.
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD save.
+    CLEAR ev_error.
+    IF valid_snapshot( is_snapshot ) = abap_false.
+      ev_error = '会话内容为空或超出存档容量。'.
+      RETURN.
+    ENDIF.
+    DATA ls_saved TYPE ty_v2_snapshot.
+    ls_saved-messages = is_snapshot-messages.
+    ls_saved-interrupted = is_snapshot-interrupted.
+    ls_saved-clarification = is_snapshot-clarification.
+    DATA(ls_next) = cs_entry.
+    DATA lt_victims TYPE ty_ids.
+    DATA ls_row TYPE zllm_chat_hist.
+
+    ev_error = lock_owner( 'E' ).
+    CHECK ev_error IS INITIAL.
+    TRY.
+        IF ls_next-conv_id IS INITIAL.
+          CLEAR ls_next.
+          choose_victims( IMPORTING et_victims = lt_victims ev_error = ev_error ).
+          IF ev_error IS INITIAL.
+            ls_next-conv_id = cl_system_uuid=>create_uuid_c32_static( ).
+            IF read_header( ls_next-conv_id ) IS NOT INITIAL.
+              ev_error = '无法分配会话编号，请重试保存。'.
+            ENDIF.
+            DATA(lv_title) = is_snapshot-messages[ 1 ]-content.
+            REPLACE ALL OCCURRENCES OF REGEX '[[:space:]]+' IN lv_title WITH ` `.
+            CONDENSE lv_title.
+            ls_next-title = lv_title.
+          ENDIF.
+        ELSE.
+          ls_next = read_header( cs_entry-conv_id ).
+          IF ls_next-revision <= 0 OR ls_next-revision <> cs_entry-revision.
+            ev_error = gc_conflict.
+          ENDIF.
+        ENDIF.
+        IF ev_error IS INITIAL.
+          " 同一账号的新增、淘汰与置顶共享短锁；写入和淘汰必须同进同退。
+          GET TIME STAMP FIELD ls_next-updated_at.
+          ADD 1 TO ls_next-revision.
+          MOVE-CORRESPONDING ls_next TO ls_row.
+          DATA(ls_key) = VALUE ty_key( owner = sy-uname conv_id = ls_next-conv_id ).
+          EXPORT format = gc_format snapshot = ls_saved
+            TO DATABASE zllm_chat_hist(ch) FROM ls_row ID ls_key COMPRESSION ON.
+          IF sy-subrc <> 0.
+            ev_error = '会话存档写入失败，请重试。'.
+          ELSE.
+            LOOP AT lt_victims INTO DATA(lv_victim).
+              ls_key-conv_id = lv_victim.
+              DELETE FROM DATABASE zllm_chat_hist(ch) ID ls_key.
+              IF sy-subrc <> 0.
+                ev_error = '淘汰旧会话失败，本次存档未写入。'.
+                EXIT.
+              ENDIF.
+            ENDLOOP.
+          ENDIF.
+        ENDIF.
+      CATCH cx_root.
+        ev_error = '会话存档写入失败，请重试。'.
+    ENDTRY.
+    finish_write( ev_error ).
+    IF ev_error IS INITIAL.
+      cs_entry = ls_next.
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD remove.
+    CHECK is_entry-conv_id IS NOT INITIAL.
+    rv_error = lock_owner( 'E' ).
+    CHECK rv_error IS INITIAL.
+    TRY.
+        DATA(ls_current) = read_header( is_entry-conv_id ).
+        IF ls_current-revision <= 0 OR ls_current-revision <> is_entry-revision.
+          rv_error = gc_conflict.
+        ELSEIF ls_current-pinned = abap_true.
+          rv_error = '置顶会话受保护，请先取消置顶。'.
+        ELSE.
+          DATA(ls_key) = VALUE ty_key( owner = sy-uname conv_id = is_entry-conv_id ).
+          DELETE FROM DATABASE zllm_chat_hist(ch) ID ls_key.
+          IF sy-subrc <> 0.
+            rv_error = '删除会话存档失败，请重试。'.
+          ENDIF.
+        ENDIF.
+      CATCH cx_root.
+        rv_error = '删除会话存档失败，请重试。'.
+    ENDTRY.
+    finish_write( rv_error ).
+  ENDMETHOD.
+
+  METHOD set_pinned.
+    CLEAR: es_entry, ev_error.
+    IF is_entry-conv_id IS INITIAL OR ( iv_pinned <> abap_true AND iv_pinned <> abap_false ).
+      ev_error = '请选择一条已保存会话。'.
+      RETURN.
+    ENDIF.
+    ev_error = lock_owner( 'E' ).
+    CHECK ev_error IS INITIAL.
+    TRY.
+        DATA(ls_current) = read_header( is_entry-conv_id ).
+        IF ls_current-revision <= 0 OR ls_current-revision <> is_entry-revision.
+          ev_error = gc_conflict.
+        ELSEIF ls_current-pinned <> iv_pinned.
+          IF iv_pinned = abap_true.
+            DATA lv_count TYPE i.
+            SELECT COUNT( * ) FROM zllm_chat_hist INTO lv_count
+              WHERE relid = 'CH' AND owner = sy-uname AND srtf2 = 0 AND pinned = abap_true.
+            IF lv_count >= gc_max_pinned.
+              ev_error = '最多置顶 10 条会话，请先取消一条置顶。'.
+            ENDIF.
+          ENDIF.
+          IF ev_error IS INITIAL.
+            ADD 1 TO ls_current-revision.
+            UPDATE zllm_chat_hist SET pinned = iv_pinned revision = ls_current-revision
+              WHERE relid = 'CH' AND owner = sy-uname AND conv_id = is_entry-conv_id AND srtf2 = 0 AND revision = is_entry-revision.
+            IF sy-subrc = 0.
+              ls_current-pinned = iv_pinned.
+            ELSE.
+              ev_error = gc_conflict.
+            ENDIF.
+          ENDIF.
+        ENDIF.
+      CATCH cx_root.
+        ev_error = '无法更新会话置顶状态，请重试。'.
+    ENDTRY.
+    finish_write( ev_error ).
+    IF ev_error IS INITIAL.
+      es_entry = ls_current.
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD valid_snapshot.
+    CHECK is_snapshot-messages IS NOT INITIAL AND lines( is_snapshot-messages ) <= 1000.
+    CHECK is_snapshot-messages[ 1 ]-role = 'U'.
+    DATA lv_size TYPE i.
+    LOOP AT is_snapshot-messages ASSIGNING FIELD-SYMBOL(<ls_message>).
+      IF ( <ls_message>-role <> 'U' AND <ls_message>-role <> 'A' AND <ls_message>-role <> 'Q' )
+        OR <ls_message>-content IS INITIAL.
+        RETURN.
+      ENDIF.
+      lv_size = lv_size + strlen( <ls_message>-content ).
+      IF lv_size > 4000000.
+        RETURN.
+      ENDIF.
+    ENDLOOP.
+    IF is_snapshot-clarification IS NOT INITIAL.
+      CHECK is_snapshot-clarification-decision = 'ASK'.
+    ENDIF.
+    rv_valid = abap_true.
+  ENDMETHOD.
+
+  METHOD lock_owner.
+    " 只给客户端、存档区和用户名，锁住当前账号所有会话的键值前缀。
+    CALL FUNCTION 'ENQUEUE_EZLLM_CHAT_OWNER'
+      EXPORTING mode_zllm_chat_hist = iv_mode mandt = sy-mandt relid = 'CH' owner = sy-uname _scope = '1'
+      EXCEPTIONS foreign_lock = 1 system_failure = 2 OTHERS = 3.
+    CASE sy-subrc.
+      WHEN 1. rv_error = '会话正在另一个窗口保存或修改，请重试。'.
+      WHEN 2 OR 3. rv_error = '无法锁定会话存档，请重试。'.
+    ENDCASE.
+  ENDMETHOD.
+
+  METHOD unlock_owner.
+    CALL FUNCTION 'DEQUEUE_EZLLM_CHAT_OWNER'
+      EXPORTING mode_zllm_chat_hist = iv_mode mandt = sy-mandt relid = 'CH' owner = sy-uname _scope = '1' _synchron = abap_true.
+  ENDMETHOD.
+
+  METHOD finish_write.
+    IF iv_error IS INITIAL.
+      COMMIT WORK.
+    ELSE.
+      ROLLBACK WORK.
+    ENDIF.
+    unlock_owner( 'E' ).
+  ENDMETHOD.
+ENDCLASS.

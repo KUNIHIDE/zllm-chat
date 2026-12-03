@@ -277,9 +277,33 @@ CLASS lcl_chat_session DEFINITION.
              elapsed_ms TYPE i,
            END OF ty_tool_trace,
            ty_tool_traces TYPE STANDARD TABLE OF ty_tool_trace WITH EMPTY KEY.
+    TYPES: BEGIN OF ty_entry_hint,
+             kind TYPE string,
+             name TYPE string,
+           END OF ty_entry_hint,
+           BEGIN OF ty_action_intent,
+             decision TYPE string,
+             investigation TYPE string,
+             entry_hints TYPE STANDARD TABLE OF ty_entry_hint WITH EMPTY KEY,
+             action TYPE string,
+             goal TYPE string,
+             conditions TYPE string,
+             package_name TYPE string,
+             clarification TYPE string,
+           END OF ty_action_intent,
+           BEGIN OF ty_saved_message,
+             role TYPE c LENGTH 1,
+             content TYPE string,
+           END OF ty_saved_message,
+           BEGIN OF ty_snapshot,
+             messages TYPE STANDARD TABLE OF ty_saved_message WITH EMPTY KEY,
+             interrupted TYPE abap_bool,
+             clarification TYPE ty_action_intent,
+           END OF ty_snapshot.
     DATA registered_tools TYPE string READ-ONLY.
     METHODS initialize IMPORTING iv_round_ceiling TYPE i DEFAULT 20
                                  iv_max_total_tokens TYPE i DEFAULT 1000000
+                                  is_transcript TYPE ty_snapshot OPTIONAL
                        RETURNING VALUE(rv_error) TYPE string.
     CLASS-METHODS validate_image IMPORTING iv_image TYPE xstring
       EXPORTING ev_mime TYPE string ev_error TYPE string.
@@ -288,6 +312,10 @@ CLASS lcl_chat_session DEFINITION.
     METHODS send IMPORTING iv_prompt TYPE string iv_image_context TYPE string OPTIONAL
                  RETURNING VALUE(rv_error) TYPE string.
     METHODS get_messages RETURNING VALUE(rt_messages) TYPE zllm_msgs.
+    METHODS get_transcript RETURNING VALUE(rs_transcript) TYPE ty_snapshot.
+    CLASS-METHODS transcript_messages IMPORTING is_transcript TYPE ty_snapshot
+                                                iv_for_model TYPE abap_bool DEFAULT abap_false
+                                      RETURNING VALUE(rt_messages) TYPE zllm_msgs.
     METHODS get_metrics RETURNING VALUE(rs_metrics) TYPE ty_metrics.
     METHODS get_tool_trace RETURNING VALUE(rt_trace) TYPE ty_tool_traces.
     EVENTS progress EXPORTING VALUE(iv_text) TYPE string.
@@ -333,20 +361,10 @@ CLASS lcl_chat_session DEFINITION.
       `查证已结束。针对原问题写出最终答复，只总结已取得的工具回执并指出缺口。原问题中继续调用工具或等齐回执再作答的要求到此停止。不要写准备开始、正在查证或下一步将执行。`.
     CONSTANTS gc_plain_conclusion TYPE string VALUE
       `仅当最终答复较长或术语较多时，末尾另起一段，以“简单说：”开头，不加粗。用日常中文讲查到了什么、对用户有什么影响，篇幅以讲明白为准。用具体业务含义代替术语，把程序名、行号和工具名留在正文。保留影响结论的范围和条件。证据不足时，说清已确认什么、还要核实什么，勿推测最可能的原因。简短易懂的答复、澄清、拒绝和状态提示省略这段，并遵循用户指定的格式。`.
-    TYPES: BEGIN OF ty_entry_hint,
-             kind TYPE string,
-             name TYPE string,
-           END OF ty_entry_hint,
-           BEGIN OF ty_action_intent,
-             decision TYPE string,
-             investigation TYPE string,
-             entry_hints TYPE STANDARD TABLE OF ty_entry_hint WITH EMPTY KEY,
-             action TYPE string,
-             goal TYPE string,
-             conditions TYPE string,
-             package_name TYPE string,
-             clarification TYPE string,
-           END OF ty_action_intent.
+    TYPES: BEGIN OF ty_sql_summary,
+             tool_id TYPE string,
+             content TYPE string,
+           END OF ty_sql_summary.
     DATA mo_client TYPE REF TO zif_llm_client.
     DATA mo_info_tool TYPE REF TO zif_llm_tool.
     DATA mo_adt_tool TYPE REF TO zif_llm_tool.
@@ -372,7 +390,12 @@ CLASS lcl_chat_session DEFINITION.
     DATA ms_action_intent TYPE ty_action_intent.
     DATA ms_pending_intent TYPE ty_action_intent.
     DATA mv_auto_scopes TYPE i.
+    DATA ms_restored TYPE ty_snapshot.
+    DATA mv_restored_count TYPE i.
+    DATA mt_sql_summaries TYPE HASHED TABLE OF ty_sql_summary WITH UNIQUE KEY tool_id.
 
+    METHODS sql_history_summary IMPORTING iv_receipt TYPE string
+                                RETURNING VALUE(rv_summary) TYPE string.
     METHODS clarify_action IMPORTING iv_prompt TYPE string it_history TYPE zllm_msgs iv_image_context TYPE string OPTIONAL
       EXPORTING ev_question TYPE string ev_policy TYPE string ev_error TYPE string
       RAISING zcx_llm_validation zcx_llm_authorization.
@@ -663,6 +686,10 @@ CLASS lcl_chat_session IMPLEMENTATION.
           && gc_plain_conclusion
           && `所有源码分析必须基于真实 Tool 返回的数据，不得虚构源码。` ).
 
+        IF is_transcript-messages IS NOT INITIAL.
+          lo_new->add_messages( transcript_messages( is_transcript = is_transcript iv_for_model = abap_true ) ).
+        ENDIF.
+        DATA(restored_count) = lines( lo_new->get_messages( ) ).
         " 新客户端准备好之后才接管会话，任何一步失败都保留原历史。
         mo_client = lo_new.
         mo_info_tool = lo_info.
@@ -674,6 +701,10 @@ CLASS lcl_chat_session IMPLEMENTATION.
         mv_round_ceiling = round_ceiling.
         mv_max_total_tokens = iv_max_total_tokens.
         CLEAR: mv_pause_message, mv_source_scope.
+        ms_restored = is_transcript.
+        mv_restored_count = restored_count.
+        ms_pending_intent = is_transcript-clarification.
+        CLEAR mt_sql_summaries.
       CATCH cx_root INTO lx_error.
         rv_error = lx_error->get_text( ).
     ENDTRY.
@@ -682,7 +713,87 @@ CLASS lcl_chat_session IMPLEMENTATION.
   METHOD get_messages.
     IF mo_client IS BOUND.
       rt_messages = mo_client->get_messages( ).
+      IF ms_restored-messages IS NOT INITIAL.
+        " 历史 SQL 摘要只恢复到界面，后续查证仍走现有授权与工具入口。
+        DELETE rt_messages FROM 1 TO mv_restored_count.
+        DATA(visible_history) = transcript_messages( ms_restored ).
+        APPEND LINES OF rt_messages TO visible_history.
+        rt_messages = visible_history.
+      ENDIF.
     ENDIF.
+  ENDMETHOD.
+
+  METHOD transcript_messages.
+    LOOP AT is_transcript-messages INTO DATA(saved).
+      CASE saved-role.
+        WHEN 'U'.
+          APPEND VALUE #( role = zif_llm_client=>role_user content = saved-content ) TO rt_messages.
+        WHEN 'A'.
+          APPEND VALUE #( role = zif_llm_client=>role_assistant content = saved-content ) TO rt_messages.
+        WHEN 'Q'.
+          IF iv_for_model = abap_false.
+            APPEND VALUE #( role = zif_llm_client=>role_assistant name = 'ZAI_HISTORY_QUERY'
+                            content = saved-content ) TO rt_messages.
+          ENDIF.
+      ENDCASE.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD get_transcript.
+    DATA role TYPE c LENGTH 1.
+    rs_transcript = ms_restored.
+    IF mo_client IS NOT BOUND.
+      RETURN.
+    ENDIF.
+
+    DATA(history) = mo_client->get_messages( ).
+    DATA(first_new) = mv_restored_count + 1.
+    LOOP AT history INTO DATA(message) FROM first_new.
+      IF sy-tabix = mv_pause_message.
+        CONTINUE.
+      ENDIF.
+      CASE message-role.
+        WHEN zif_llm_client=>role_user OR zif_llm_client=>role_assistant.
+          FIND REGEX '[^[:space:]]' IN message-content.
+          IF sy-subrc = 0.
+            role = COND #( WHEN message-role = zif_llm_client=>role_user THEN 'U' ELSE 'A' ).
+            APPEND VALUE #( role = role content = message-content ) TO rs_transcript-messages.
+          ENDIF.
+        WHEN zif_llm_client=>role_tool.
+          READ TABLE mt_sql_summaries WITH TABLE KEY tool_id = message-tool_call_id INTO DATA(summary).
+          IF sy-subrc = 0.
+            APPEND VALUE #( role = 'Q' content = summary-content ) TO rs_transcript-messages.
+          ENDIF.
+      ENDCASE.
+    ENDLOOP.
+    IF rs_transcript-messages <> ms_restored-messages OR mv_pause_message > 0.
+      rs_transcript-interrupted = boolc( mv_pause_message > 0 ).
+    ENDIF.
+    rs_transcript-clarification = ms_pending_intent.
+  ENDMETHOD.
+
+  METHOD sql_history_summary.
+    DATA result TYPE zcl_ai_tool_read_table_data=>ty_result.
+    DATA utc_date TYPE d.
+    DATA utc_time TYPE t.
+    DATA(observed_at) = get_time( ).
+    CONVERT TIME STAMP observed_at TIME ZONE 'UTC' INTO DATE utc_date TIME utc_time.
+    rv_summary = |已归档的 SAP 表查询摘要（{ utc_date DATE = ISO } { utc_time TIME = ISO } UTC）|.
+    TRY.
+        zcl_llm_common=>from_json( EXPORTING json = iv_receipt CHANGING data = result ).
+        CASE result-status.
+          WHEN 'OK' OR 'NO_ROWS'.
+            rv_summary = rv_summary && |。查询返回 { lines( result-rows ) } 行。|.
+            IF result-more_rows = abap_true.
+              rv_summary = rv_summary && '结果已截断。'.
+            ENDIF.
+          WHEN OTHERS.
+            rv_summary = rv_summary && '。查询未完成。'.
+        ENDCASE.
+      CATCH cx_root.
+        rv_summary = rv_summary && '。查询状态无法确认。'.
+    ENDTRY.
+    rv_summary = rv_summary && '需要查看数据时请重新查询。'.
   ENDMETHOD.
 
   METHOD get_metrics.
@@ -861,6 +972,9 @@ CLASS lcl_chat_session IMPLEMENTATION.
         CATCH cx_root.
           " 工具回执不一定采用带状态字段的结构。
       ENDTRY.
+      IF is_call-function-name = zcl_ai_tool_read_table_data=>gc_name.
+        INSERT VALUE #( tool_id = is_call-id content = sql_history_summary( message-content ) ) INTO TABLE mt_sql_summaries.
+      ENDIF.
     ENDIF.
     APPEND trace TO mt_tool_trace.
     IF trace-elapsed_ms > gc_tool_ms.
@@ -2167,7 +2281,8 @@ CLASS lcl_chat_session IMPLEMENTATION.
     CONDENSE command.
     IF iv_image_context IS INITIAL AND ( command = gc_continue OR command = gc_finish ).
       IF mv_pause_message = 0 OR ms_metrics-stop_reason <> 'TOKEN_BUDGET'.
-        rv_error = '当前没有等待确认的 Token 预算。'.
+        rv_error = COND #( WHEN ms_restored-interrupted = abap_true
+          THEN '归档中的查证已结束，请重新提交问题。' ELSE '当前没有等待确认的 Token 预算。' ).
         RETURN.
       ENDIF.
       retire_pause( ).

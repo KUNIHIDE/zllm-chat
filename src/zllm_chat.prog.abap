@@ -25,6 +25,7 @@ DATA go_html TYPE REF TO cl_gui_html_viewer.
 DATA go_events TYPE REF TO lcl_event_receiver.
 
 INCLUDE zllm_chat_session.
+INCLUDE zllm_chat_store.
 INCLUDE zllm_chat_view.
 INCLUDE zllm_chat_app.
 
@@ -37,16 +38,23 @@ CLASS lcl_event_receiver IMPLEMENTATION.
     DATA lv_error TYPE string.
     DATA lv_action TYPE string.
     DATA lv_draft_action TYPE string.
+    DATA lv_session_id TYPE string.
     lv_action = action.
     " 先解码完整的 POST 数据，再将动作和正文交给应用层。
     IF lv_action = 'SEND'.
       PERFORM read_submission USING postdata CHANGING lv_action lv_program lv_prompt lv_error.
     ELSEIF lv_action = 'HISTORY_OLDER' OR lv_action = 'HISTORY_NEWER'
-      OR lv_action = 'IMAGE_ATTACH' OR lv_action = 'IMAGE_REMOVE'.
+      OR lv_action = 'IMAGE_ATTACH' OR lv_action = 'IMAGE_REMOVE'
+      OR lv_action = 'NEW'
+      OR lv_action = 'SESSION_RETRY' OR lv_action = 'SESSION_COPY' OR lv_action = 'SESSION_DISCARD'.
+      PERFORM read_submission USING postdata CHANGING lv_draft_action lv_program lv_prompt lv_error.
+    ELSEIF lv_action = 'CLEAR' OR lv_action = 'SESSION_OPEN' OR lv_action = 'SESSION_PIN'
+      OR lv_action = 'SESSION_UNPIN' OR lv_action = 'SESSION_DELETE'.
+      PERFORM get_post_value USING postdata `conversation_id` CHANGING lv_session_id.
       PERFORM read_submission USING postdata CHANGING lv_draft_action lv_program lv_prompt lv_error.
     ENDIF.
     go_app->on_action( iv_action = lv_action iv_program = lv_program iv_prompt = lv_prompt iv_error = lv_error
-                       iv_draft_action = lv_draft_action ).
+                       iv_draft_action = lv_draft_action iv_session_id = lv_session_id ).
   ENDMETHOD.
 ENDCLASS.
 

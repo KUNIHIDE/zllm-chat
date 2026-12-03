@@ -289,6 +289,9 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
     result-message = |只支持能限定当前客户端的活动透明表，表 { name } 不符合要求。|.
     DATA(identifier) = CONV string( name ).
     CHECK identifier IS NOT INITIAL AND identifier CO gc_identifier_chars.
+    IF name = 'ZLLM_CHAT_HIST'.
+      result-status = 'PROTECTED_TABLE'. result-message = '会话存档只通过本人会话目录访问。'. RETURN.
+    ENDIF.
     DATA auth_group TYPE tddat-cclass.
     SELECT SINGLE cclass FROM tddat INTO auth_group WHERE tabname = name.
     IF auth_group = 'SPWD' OR name = 'USR02' OR name = 'USH02'

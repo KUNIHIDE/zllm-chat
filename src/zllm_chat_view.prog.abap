@@ -2,7 +2,15 @@
 " SAP GUI 控件、模型客户端和工具执行都由调用方管理。
 CLASS lcl_chat_view DEFINITION FINAL CREATE PRIVATE.
   PUBLIC SECTION.
-    TYPES: BEGIN OF ty_history_options,
+    TYPES: BEGIN OF ty_session_entry,
+             conv_id TYPE sysuuid_c32,
+             updated_at TYPE timestampl,
+             title TYPE c LENGTH 100,
+             revision TYPE i,
+             pinned TYPE abap_bool,
+           END OF ty_session_entry,
+           ty_session_entries TYPE STANDARD TABLE OF ty_session_entry WITH EMPTY KEY,
+           BEGIN OF ty_history_options,
              page TYPE i,
              draft_action TYPE string,
              draft_prompt TYPE string,
@@ -10,6 +18,10 @@ CLASS lcl_chat_view DEFINITION FINAL CREATE PRIVATE.
              image_name TYPE string,
              image_bytes TYPE i,
              image_recognized TYPE abap_bool,
+             sessions TYPE ty_session_entries,
+             session_id TYPE sysuuid_c32,
+             session_list_ok TYPE abap_bool,
+             save_failed TYPE abap_bool,
            END OF ty_history_options,
            BEGIN OF ty_history_range,
              page TYPE i,
@@ -30,6 +42,8 @@ CLASS lcl_chat_view DEFINITION FINAL CREATE PRIVATE.
 
   PRIVATE SECTION.
     CONSTANTS gc_questions_per_page TYPE i VALUE 10.
+    CONSTANTS gc_sessions_per_list TYPE i VALUE 20.
+    CONSTANTS gc_pinned_per_list TYPE i VALUE 10.
     CLASS-METHODS styles RETURNING VALUE(rv_html) TYPE string.
     CLASS-METHODS client_script RETURNING VALUE(rv_html) TYPE string.
     CLASS-METHODS composer_script RETURNING VALUE(rv_html) TYPE string.
@@ -39,8 +53,13 @@ CLASS lcl_chat_view DEFINITION FINAL CREATE PRIVATE.
     CLASS-METHODS page_header RETURNING VALUE(rv_html) TYPE string.
 
     CLASS-METHODS navigation
-      IMPORTING iv_session_no TYPE i
-                iv_count      TYPE i
+      IMPORTING is_history TYPE ty_history_options
+      RETURNING VALUE(rv_html) TYPE string.
+    CLASS-METHODS session_navigation
+      IMPORTING is_history TYPE ty_history_options
+      RETURNING VALUE(rv_html) TYPE string.
+    CLASS-METHODS session_time
+      IMPORTING iv_stamp TYPE timestampl
       RETURNING VALUE(rv_html) TYPE string.
 
     CLASS-METHODS history
@@ -100,7 +119,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && client_script( )
       && '</head><body onload="initChat()" onresize="fitChat()" onkeydown="chatPanelKey(event)">'
       && '<div class="layout" id="chatLayout">'
-      && navigation( iv_session_no = iv_session_no iv_count = lv_count )
+      && navigation( is_history )
       && '<div class="middle" id="chatMain" role="main">'
       && '<table class="mainTable" width="100%" cellspacing="0" cellpadding="0" border="0">'
       && page_header( )
@@ -124,21 +143,110 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '<div class="leftInner">'
       && '<div class="brand">SAP AI</div>'
       && '<div class="brandSub">Developer Assistant</div>'
-      && '<a class="menuPrimary" href="SAPEVENT:NEW">+ 新建会话</a>'
-      && '<a class="menu" href="SAPEVENT:CLEAR">清空当前对话</a>'
-      && '<div class="section">Quick Actions</div>'
+      && '<button type="button" class="menuPrimary navAction"'
+      && ' onclick="return requestSessionAction(&quot;NEW&quot;)">+ 新建会话</button>'.
+    IF is_history-session_id IS INITIAL.
+      rv_html = rv_html && '<button type="button" class="menu navAction" data-session-id=""'
+        && ' onclick="return requestSessionAction(&quot;CLEAR&quot;,this)">清空当前对话</button>'.
+    ENDIF.
+    rv_html = rv_html && '<div class="section">Quick Actions</div>'
       && '<button type="button" class="menu quickButton" onclick="chooseQuick(&quot;Q1&quot;)">读取 SAP 源码</button>'
       && '<button type="button" class="menu quickButton" onclick="chooseQuick(&quot;Q2&quot;)">分析程序</button>'
       && '<button type="button" class="menu quickButton" onclick="chooseQuick(&quot;Q3&quot;)">分析错误</button>'
-      && '<div class="section">Current</div>'
-      && '<div class="menu">Session: '
-      && iv_session_no
-      && '</div>'
-      && '<div class="menu">Messages: '
-      && iv_count
-      && '</div>'
+      && session_navigation( is_history )
       && '<a class="menuDanger" href="SAPEVENT:EXIT">退出</a>'
       && '</div></div>'.
+  ENDMETHOD.
+
+  METHOD session_navigation.
+    DATA lt_sessions TYPE ty_session_entries.
+    DATA lv_pinned_count TYPE i.
+    DATA lv_normal_group TYPE abap_bool.
+    IF is_history-session_list_ok = abap_true.
+      LOOP AT is_history-sessions INTO DATA(ls_entry).
+        DATA(lv_key) = CONV string( ls_entry-conv_id ).
+        IF strlen( lv_key ) = 32 AND lv_key CO '0123456789ABCDEFabcdef'.
+          APPEND ls_entry TO lt_sessions.
+        ENDIF.
+      ENDLOOP.
+      SORT lt_sessions BY pinned DESCENDING updated_at DESCENDING conv_id DESCENDING.
+      DATA(lv_overflow) = gc_sessions_per_list + 1.
+      IF lines( lt_sessions ) >= lv_overflow.
+        DELETE lt_sessions FROM lv_overflow.
+      ENDIF.
+      LOOP AT lt_sessions TRANSPORTING NO FIELDS WHERE pinned = abap_true.
+        ADD 1 TO lv_pinned_count.
+      ENDLOOP.
+      rv_html = |<div class="section">我的会话 { lines( lt_sessions ) }/{ gc_sessions_per_list }</div>|.
+    ELSE.
+      rv_html = '<div class="section">我的会话</div>'.
+    ENDIF.
+    IF is_history-save_failed = abap_true.
+      rv_html = rv_html && '<div class="sessionNotice">当前会话未保存</div><div class="sessionActions">'
+        && '<button type="button" onclick="return requestSessionAction(&quot;SESSION_RETRY&quot;)">重试保存</button>'
+        && '<button type="button" onclick="return requestSessionAction(&quot;SESSION_COPY&quot;)">另存为新会话</button>'
+        && '<button type="button" onclick="return requestSessionAction(&quot;SESSION_DISCARD&quot;)">舍弃未保存记录</button></div>'.
+    ENDIF.
+    IF is_history-session_list_ok = abap_false.
+      rv_html = rv_html && '<div class="sessionNotice">暂时无法读取历史会话。</div>'.
+      RETURN.
+    ENDIF.
+    IF lines( lt_sessions ) = gc_sessions_per_list.
+      rv_html = rv_html && '<div class="sessionNotice sessionLimit">会话已满。保存新会话时会移除最早更新的未置顶会话。</div>'.
+    ENDIF.
+    rv_html = rv_html && |<div class="sessionGroup">置顶 { lv_pinned_count }/{ gc_pinned_per_list }</div>|.
+    IF lt_sessions IS INITIAL.
+      rv_html = rv_html && '<div class="sessionNotice">暂无历史会话。</div>'.
+      RETURN.
+    ENDIF.
+
+    " 列表仅使用已授权会话的元数据，标题按文本转义。动作只提交会话键。
+    LOOP AT lt_sessions INTO DATA(ls_session).
+      IF ls_session-pinned = abap_false AND lv_normal_group = abap_false.
+        rv_html = rv_html && '<div class="sessionGroup">最近会话</div>'.
+        lv_normal_group = abap_true.
+      ENDIF.
+      DATA(lv_id) = CONV string( ls_session-conv_id ).
+      DATA(lv_title) = escape_text( iv_text = CONV string( ls_session-title ) iv_line_break = ` ` ).
+      DATA(lv_pin_action) = COND string( WHEN ls_session-pinned = abap_true THEN 'SESSION_UNPIN' ELSE 'SESSION_PIN' ).
+      DATA(lv_pin_label) = COND string( WHEN ls_session-pinned = abap_true THEN '取消置顶' ELSE '置顶' ).
+      IF lv_title IS INITIAL.
+        lv_title = '未命名会话'.
+      ENDIF.
+      IF ls_session-conv_id = is_history-session_id.
+        rv_html = rv_html && '<div class="sessionEntry sessionCurrent">'
+          && |<div class="sessionTitle" aria-current="true" title="{ lv_title }">{ lv_title }</div>|.
+      ELSE.
+        rv_html = rv_html && '<div class="sessionEntry">'
+          && |<button type="button" class="sessionTitle navAction" title="{ lv_title }" data-session-id="{ lv_id }"|
+          && ' onclick="return requestSessionAction(&quot;SESSION_OPEN&quot;,this)">' && lv_title && '</button>'.
+      ENDIF.
+      rv_html = rv_html && session_time( ls_session-updated_at ) && '<div class="sessionActions">'
+        && |<button type="button" data-session-id="{ lv_id }"|
+        && | onclick="return requestSessionAction(&quot;{ lv_pin_action }&quot;,this)">{ lv_pin_label }</button>|.
+      IF ls_session-pinned = abap_false.
+        DATA(lv_current) = COND string( WHEN ls_session-conv_id = is_history-session_id THEN '1' ELSE '0' ).
+        rv_html = rv_html && |<button type="button" data-session-id="{ lv_id }" data-session-current="{ lv_current }"|
+          && | data-session-title="{ lv_title }" onclick="return requestSessionAction(&quot;SESSION_DELETE&quot;,this)">删除</button>|.
+      ENDIF.
+      rv_html = rv_html && '</div></div>'.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD session_time.
+    CHECK iv_stamp IS NOT INITIAL.
+    DATA lv_day TYPE d.
+    DATA lv_time TYPE t.
+    DATA(lv_zone) = sy-zonlo.
+    CONVERT TIME STAMP iv_stamp TIME ZONE lv_zone INTO DATE lv_day TIME lv_time.
+    IF sy-subrc <> 0 OR lv_zone IS INITIAL.
+      lv_zone = 'UTC'.
+      CONVERT TIME STAMP iv_stamp TIME ZONE lv_zone INTO DATE lv_day TIME lv_time.
+    ENDIF.
+    CHECK sy-subrc = 0.
+    DATA(lv_zone_html) = escape_text( CONV string( lv_zone ) ).
+    rv_html = |<div class="sessionTime" title="更新时间（{ lv_zone_html }）">|
+      && |{ lv_day+0(4) }-{ lv_day+4(2) }-{ lv_day+6(2) } { lv_time+0(2) }:{ lv_time+2(2) }</div>|.
   ENDMETHOD.
 
   METHOD page_header.
@@ -201,6 +309,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
     DATA lv_round TYPE i.
     DATA lv_bubble TYPE string.
     DATA lv_content TYPE string.
+    DATA lv_role TYPE string.
     FIELD-SYMBOLS <message> LIKE LINE OF it_messages.
 
     LOOP AT it_messages ASSIGNING <message> FROM is_range-first TO is_range-last.
@@ -226,7 +335,8 @@ CLASS lcl_chat_view IMPLEMENTATION.
           " 换行用字符引用穿过 HTML Viewer 的固定宽度传输行，与源码行号无关。
           lv_content = escape_text( iv_text = <message>-content iv_line_break = '&#10;' ).
           lv_content = '<pre class="replyRaw"><span>' && lv_content && '</span></pre>'.
-          lv_bubble = '<div class="msg msgAi"><div class="role">DEEPSEEK</div><div class="bubble bubbleAi markdownReply">'.
+          lv_role = COND string( WHEN <message>-name = 'ZAI_HISTORY_QUERY' THEN 'SAP 表查询摘要' ELSE 'DEEPSEEK' ).
+          lv_bubble = |<div class="msg msgAi"><div class="role">{ lv_role }</div><div class="bubble bubbleAi markdownReply">|.
 
         WHEN zif_llm_client=>role_tool.
           IF <message>-name = zcl_ai_tool_read_table_data=>gc_name.
@@ -378,6 +488,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '<form id="chatForm" method="post" action="SAPEVENT:SEND" onsubmit="return prepareSubmit();">'
       && '<input type="hidden" id="quick_mode" name="quick_mode" value="' && lv_mode && '">'
       && '<input type="hidden" id="program_b64" name="program_b64" value="">'
+      && '<input type="hidden" id="conversation_id" name="conversation_id" value="">'
       && '<div id="quickOptions" class="quickOptions" style="display:none">'
       && '<div class="quickHeading"><strong id="quickTitle"></strong>'
       && '<button type="button" class="quickCancel" onclick="chooseQuick(&quot;&quot;)">返回普通聊天</button></div>'
@@ -394,7 +505,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '<button class="sendButton" type="submit">发送</button>'
       && '<button type="button" class="smallButton imageButton" title="一张 PNG 或 JPEG 图片，最大 2 MiB"'
       && ' onclick="return requestDraft(&quot;IMAGE_ATTACH&quot;)">' && lv_image_label && '</button>'
-      && '<a class="smallButton" href="SAPEVENT:NEW">新会话</a>'
+      && '<button type="button" class="smallButton" onclick="return requestSessionAction(&quot;NEW&quot;)">新会话</button>'
       && '<span id="quickError" class="quickError" role="alert"></span>'
       && '<span class="status">'
       && iv_status_html
@@ -459,11 +570,11 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '</div>'
       && '</div>'
       && '<div class="card">'
-      && '<div class="cardTitle">Planned</div>'
+      && '<div class="cardTitle">Features</div>'
       && '<div class="cardValue">'
       && tool_html
       && '<span class="ok">Tool Calling ✓</span><br>'
-      && 'Session Persistence — Later'
+      && '<span class="ok">Session Persistence ✓</span>'
       && '</div>'
       && '</div>'
       && '</div></div>'.
@@ -523,6 +634,20 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '.menuDanger{display:block;color:#dce5f2;text-decoration:none;'
       && 'padding:9px 10px;margin:3px 0;background:#263348;}'
       && '.menu:hover{background:#26364d;color:#fff;}'
+      && '.navAction{display:block;width:100%;border:0;font:inherit;text-align:left;cursor:pointer;}'
+      && '.navAction.menuPrimary{font-weight:bold;}'
+      && '.navAction.menu{background:transparent;}.navAction.menu:hover{background:#26364d;}'
+      && '.sessionEntry{margin:3px 0;padding:4px 7px;color:#dbe4f1;}'
+      && '.sessionCurrent{background:#26364d;border-left:2px solid #8eb1fa;}'
+      && '.sessionTitle{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;'
+      && 'padding:3px 0;color:inherit;background:transparent;}'
+      && '.navAction.sessionTitle{color:#bfdbfe;}'
+      && '.sessionGroup{margin:9px 3px 3px;color:#b5c1d4;font-size:11px;}'
+      && '.sessionTime{color:#a6b2c5;font-size:11px;margin:0 0 2px;}'
+      && '.sessionActions button{font:inherit;font-size:11px;margin:2px 5px 2px 0;'
+      && 'padding:2px 5px;color:#dbe4f1;background:#263348;border:1px solid #53627b;cursor:pointer;}'
+      && '.sessionNotice{margin:4px 3px;color:#b5c1d4;font-size:12px;}'
+      && '.sessionLimit{color:#ffd79d;}'
       && '.mainTable{width:100%;table-layout:fixed;}'
       && '.header{background:#fff;border-bottom:1px solid #dce2e9;vertical-align:middle;}'
       && '.headerInfo{padding:1em 0 1em 1.5em;}'
@@ -597,8 +722,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && 'padding:8px 18px;font-weight:bold;}'
       && '.smallButton{display:inline-block;background:#e9edf3;'
       && 'color:#344154;padding:8px 14px;margin-left:6px;'
-      && 'text-decoration:none;}'
-      && '.imageButton{border:0;font:inherit;cursor:pointer;}'
+      && 'border:0;font:inherit;cursor:pointer;text-decoration:none;}'
       && '.imageAttachment{margin:4px 0 0;color:#344154;font-size:12px;word-wrap:break-word;}'
       && '.imageAttachment button{margin-left:8px;background:transparent;border:0;color:#2457b8;cursor:pointer;}'
       && '.status{margin-left:12px;color:#6d788a;font-size:11px;}'
@@ -859,11 +983,32 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '  if(typeof closeChatPanels==="function"){closeChatPanels();}fitChat();'
       && '  if(focusComposer!==false){(mode&&!errorMode?field("programName"):p).focus();}'
       && '}'
-      && 'function requestDraft(action){'
+      && 'function requestSessionAction(action,button){'
+      && '  var id=button?button.getAttribute("data-session-id"):"", question="";'
+      && '  if(button&&!(action==="CLEAR"&&id==="")&&!/^[0-9A-Fa-f]{32}$/.test(id)){return false;}'
+      && '  var draft=field("prompt").value||field("programName").value||field("imageAttachment");'
+      && '  if(action==="SESSION_DELETE"){'
+      && '    if(!button){return false;}'
+      && '    var title=button.getAttribute("data-session-title");'
+      && '    question=title?"删除会话「"+title+"」？":"删除这条已保存的会话？";'
+      && '    if(draft&&button.getAttribute("data-session-current")==="1"){question+=" 当前未发送的内容也会清除。";}'
+      && '  }else if(action==="SESSION_DISCARD"){'
+      && '    question="舍弃本次未保存的会话记录？";'
+      && '  }else if(action==="CLEAR"){'
+      && '    question="清空当前对话？";if(draft){question+=" 当前未发送的内容也会清除。";}'
+      && '  }else if(draft&&(action==="SESSION_OPEN"||action==="NEW")){'
+      && '    question="切换会话后，当前未发送的内容会清除。继续吗？";'
+      && '  }'
+      && '  if(question&&!window.confirm(question)){return false;}'
+      && '  return requestDraft(action,id);'
+      && '}'
+      && 'function requestDraft(action,id){'
       && '  var form=field("chatForm");if(!form){return false;}'
+      && '  var conversation=field("conversation_id");conversation.value=id||"";'
       && '  field("program_b64").value=utf8ToBase64Url(field("programName").value);'
       && '  field("prompt_b64").value=utf8ToBase64Url(field("prompt").value);'
-      && '  form.action="SAPEVENT:"+action;try{form.submit();}finally{form.action="SAPEVENT:SEND";}return false;'
+      && '  form.action="SAPEVENT:"+action;'
+      && '  try{form.submit();}finally{form.action="SAPEVENT:SEND";conversation.value="";}return false;'
       && '}'
       && 'function toggleToolDetails(button){'
       && '  var host=button.parentNode,details=button.toolDetailsText;'
