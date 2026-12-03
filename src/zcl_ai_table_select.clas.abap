@@ -4,19 +4,39 @@ CLASS zcl_ai_table_select DEFINITION PUBLIC FINAL CREATE PRIVATE.
              qualifier TYPE string,
              field_name TYPE fieldname,
            END OF ty_ref,
+           ty_refs TYPE STANDARD TABLE OF ty_ref WITH EMPTY KEY,
+           ty_group_opens TYPE STANDARD TABLE OF abap_bool WITH EMPTY KEY,
            BEGIN OF ty_literal,
              kind TYPE string,
              value TYPE string,
            END OF ty_literal,
+           ty_literals TYPE STANDARD TABLE OF ty_literal WITH EMPTY KEY,
            BEGIN OF ty_predicate,
              lhs TYPE ty_ref,
+             lhs_aggregate TYPE string,
+             lhs_aggregate_distinct TYPE abap_bool,
              operator TYPE string,
              rhs_kind TYPE string,
              rhs TYPE ty_ref,
              literal TYPE ty_literal,
+             literal2 TYPE ty_literal,
+             list_literals TYPE ty_literals,
              literal_values TYPE string_table,
+             escape TYPE string,
+             subquery_index TYPE i,
+             connector TYPE string,
+             open_groups TYPE ty_group_opens,
+             close_groups TYPE i,
+             negated TYPE abap_bool,
            END OF ty_predicate,
            ty_predicates TYPE STANDARD TABLE OF ty_predicate WITH EMPTY KEY,
+           BEGIN OF ty_subquery,
+             table_name TYPE tabname,
+             alias TYPE string,
+             column TYPE ty_ref,
+             filters TYPE ty_predicates,
+           END OF ty_subquery,
+           ty_subqueries TYPE STANDARD TABLE OF ty_subquery WITH EMPTY KEY,
            BEGIN OF ty_source,
              table_name TYPE tabname,
              alias TYPE string,
@@ -27,6 +47,8 @@ CLASS zcl_ai_table_select DEFINITION PUBLIC FINAL CREATE PRIVATE.
            BEGIN OF ty_column,
              ref TYPE ty_ref,
              alias TYPE string,
+             aggregate TYPE string,
+             aggregate_distinct TYPE abap_bool,
            END OF ty_column,
            ty_columns TYPE STANDARD TABLE OF ty_column WITH EMPTY KEY,
            BEGIN OF ty_order,
@@ -40,7 +62,13 @@ CLASS zcl_ai_table_select DEFINITION PUBLIC FINAL CREATE PRIVATE.
              sources TYPE ty_sources,
              columns TYPE ty_columns,
              star_projection TYPE abap_bool,
+             single TYPE abap_bool,
+             row_limit TYPE i,
+             distinct TYPE abap_bool,
              filters TYPE ty_predicates,
+             subqueries TYPE ty_subqueries,
+             grouping TYPE ty_refs,
+             having TYPE ty_predicates,
              ordering TYPE ty_ordering,
            END OF ty_plan.
     CLASS-METHODS parse IMPORTING sql TYPE string RETURNING VALUE(result) TYPE ty_plan.
@@ -60,6 +88,7 @@ CLASS zcl_ai_table_select DEFINITION PUBLIC FINAL CREATE PRIVATE.
     CONSTANTS gc_max_sources TYPE i VALUE 3.
     CONSTANTS gc_max_columns TYPE i VALUE 16.
     CONSTANTS gc_max_conditions TYPE i VALUE 12.
+    CONSTANTS gc_max_group_depth TYPE i VALUE 12.
     CONSTANTS gc_max_in_values TYPE i VALUE 50.
     CONSTANTS gc_max_sort TYPE i VALUE 8.
     DATA tokens TYPE STANDARD TABLE OF ty_token WITH EMPTY KEY.
@@ -67,20 +96,34 @@ CLASS zcl_ai_table_select DEFINITION PUBLIC FINAL CREATE PRIVATE.
     DATA failure_status TYPE string.
     DATA failure_text TYPE string.
     DATA source_select TYPE abap_bool.
+    DATA subqueries TYPE ty_subqueries.
 
     METHODS tokenize IMPORTING sql TYPE string.
     METHODS read_quoted IMPORTING sql TYPE string EXPORTING result TYPE string CHANGING offset TYPE i.
     METHODS read_number IMPORTING sql TYPE string EXPORTING result TYPE string CHANGING offset TYPE i.
     METHODS read_query RETURNING VALUE(result) TYPE ty_plan.
+    METHODS read_row_limit RETURNING VALUE(result) TYPE i.
     METHODS read_source_query RETURNING VALUE(result) TYPE ty_plan.
     METHODS read_destination.
     METHODS require_end.
     METHODS read_columns RETURNING VALUE(result) TYPE ty_columns.
+    METHODS read_projection CHANGING column TYPE ty_column.
     METHODS has_abap_ref IMPORTING token_index TYPE i RETURNING VALUE(result) TYPE abap_bool.
     METHODS read_sources RETURNING VALUE(result) TYPE ty_sources.
-    METHODS read_predicates IMPORTING in_join TYPE abap_bool RETURNING VALUE(result) TYPE ty_predicates.
-    METHODS read_predicate IMPORTING in_join TYPE abap_bool RETURNING VALUE(result) TYPE ty_predicate.
-    METHODS read_in_values RETURNING VALUE(result) TYPE string_table.
+    METHODS read_predicates IMPORTING in_join TYPE abap_bool in_subquery TYPE abap_bool DEFAULT abap_false
+      RETURNING VALUE(result) TYPE ty_predicates.
+    METHODS read_boolean_predicates IMPORTING in_having TYPE abap_bool DEFAULT abap_false
+      RETURNING VALUE(result) TYPE ty_predicates.
+    METHODS read_predicate IMPORTING in_join TYPE abap_bool in_subquery TYPE abap_bool DEFAULT abap_false
+      RETURNING VALUE(result) TYPE ty_predicate.
+    METHODS read_like CHANGING predicate TYPE ty_predicate.
+    METHODS read_in IMPORTING in_subquery TYPE abap_bool CHANGING predicate TYPE ty_predicate.
+    METHODS read_subquery RETURNING VALUE(result) TYPE ty_subquery.
+    METHODS read_condition_literal RETURNING VALUE(result) TYPE ty_literal.
+    METHODS read_compare_operator RETURNING VALUE(result) TYPE string.
+    METHODS read_having_predicate RETURNING VALUE(result) TYPE ty_predicate.
+    METHODS read_in_values RETURNING VALUE(result) TYPE ty_literals.
+    METHODS read_grouping RETURNING VALUE(result) TYPE ty_refs.
     METHODS read_ordering RETURNING VALUE(result) TYPE ty_ordering.
     METHODS read_ref IMPORTING allow_wildcard TYPE abap_bool DEFAULT abap_false RETURNING VALUE(result) TYPE ty_ref.
     METHODS read_alias RETURNING VALUE(result) TYPE string.
@@ -295,6 +338,8 @@ CLASS zcl_ai_table_select IMPLEMENTATION.
       result = read_source_query( ).
       RETURN.
     ENDIF.
+    result-single = accept( 'SINGLE' ).
+    result-distinct = accept( 'DISTINCT' ).
     result-star_projection = accept( '*' ).
     IF result-star_projection = abap_false.
       result-columns = read_columns( ).
@@ -304,8 +349,24 @@ CLASS zcl_ai_table_select IMPLEMENTATION.
     CHECK failure_status IS INITIAL.
     result-sources = read_sources( ).
     CHECK failure_status IS INITIAL.
+    IF accept( 'UP' ) = abap_true.
+      expect( 'TO' ).
+      result-row_limit = read_row_limit( ).
+      expect( 'ROWS' ).
+    ENDIF.
+    CHECK failure_status IS INITIAL.
     IF accept( 'WHERE' ) = abap_true.
-      result-filters = read_predicates( abap_false ).
+      result-filters = read_boolean_predicates( ).
+    ENDIF.
+    CHECK failure_status IS INITIAL.
+    IF accept( 'GROUP' ) = abap_true.
+      expect( 'BY' ).
+      CHECK failure_status IS INITIAL.
+      result-grouping = read_grouping( ).
+    ENDIF.
+    CHECK failure_status IS INITIAL.
+    IF accept( 'HAVING' ) = abap_true.
+      result-having = read_boolean_predicates( in_having = abap_true ).
     ENDIF.
     CHECK failure_status IS INITIAL.
     IF accept( 'ORDER' ) = abap_true.
@@ -314,8 +375,36 @@ CLASS zcl_ai_table_select IMPLEMENTATION.
       result-ordering = read_ordering( ).
     ENDIF.
     CHECK failure_status IS INITIAL.
+    IF result-row_limit = 0.
+      IF accept( 'LIMIT' ) = abap_true.
+        result-row_limit = read_row_limit( ).
+      ELSEIF accept( 'UP' ) = abap_true.
+        expect( 'TO' ).
+        result-row_limit = read_row_limit( ).
+        expect( 'ROWS' ).
+      ENDIF.
+    ENDIF.
+    CHECK failure_status IS INITIAL.
+    IF result-single = abap_true AND ( result-distinct = abap_true OR result-ordering IS NOT INITIAL OR result-row_limit > 0 ).
+      set_error( text = 'SELECT SINGLE cannot be combined with DISTINCT, ORDER BY or a row limit.' status = 'UNSUPPORTED_SQL' ).
+      RETURN.
+    ENDIF.
     accept( ';' ).
     require_end( ).
+    result-subqueries = subqueries.
+  ENDMETHOD.
+
+  METHOD read_row_limit.
+    CHECK failure_status IS INITIAL.
+    DATA(token) = peek( ).
+    IF token-kind <> 'NUMBER' OR token-text IS INITIAL OR strlen( token-text ) > 3 OR token-text CN gc_digits.
+      set_error( text = 'A row limit requires an integer from 1 to 100.' status = 'LIMIT_EXCEEDED' ). RETURN.
+    ENDIF.
+    result = token-text.
+    IF result < 1 OR result > 100.
+      set_error( text = 'A row limit requires an integer from 1 to 100.' status = 'LIMIT_EXCEEDED' ). RETURN.
+    ENDIF.
+    ADD 1 TO position.
   ENDMETHOD.
 
   METHOD read_source_query.
@@ -342,7 +431,7 @@ CLASS zcl_ai_table_select IMPLEMENTATION.
     expect( 'WHERE' ).
     CHECK failure_status IS INITIAL.
     APPEND source TO result-sources.
-    result-filters = read_predicates( abap_false ).
+    result-filters = read_predicates( in_join = abap_false ).
     CHECK failure_status IS INITIAL.
     READ TABLE result-filters WITH KEY rhs_kind = 'LITERAL' TRANSPORTING NO FIELDS.
     IF sy-subrc <> 0.
@@ -387,10 +476,14 @@ CLASS zcl_ai_table_select IMPLEMENTATION.
         RETURN.
       ENDIF.
       CLEAR column.
-      column-ref = read_ref( allow_wildcard = boolc( source_select = abap_false ) ).
+      IF source_select = abap_false AND classic_abap = abap_false.
+        read_projection( CHANGING column = column ).
+      ELSE.
+        column-ref = read_ref( allow_wildcard = boolc( source_select = abap_false ) ).
+      ENDIF.
       IF source_select = abap_true.
         IF accept( 'AS' ) = abap_true. column-alias = take_name( ). ENDIF.
-      ELSEIF classic_abap = abap_false AND column-ref-field_name <> '*'.
+      ELSEIF classic_abap = abap_false AND ( column-ref-field_name <> '*' OR column-aggregate IS NOT INITIAL ).
         column-alias = read_alias( ).
       ENDIF.
       IF failure_status IS NOT INITIAL.
@@ -414,6 +507,32 @@ CLASS zcl_ai_table_select IMPLEMENTATION.
         separator = next_separator.
       ENDIF.
     ENDDO.
+  ENDMETHOD.
+
+  METHOD read_projection.
+    DATA(function) = peek( ).
+    DATA opening TYPE ty_token.
+    DATA(next_index) = position + 1.
+    READ TABLE tokens INDEX next_index INTO opening.
+    IF function-kind <> 'WORD' OR opening-kind <> 'SYMBOL' OR opening-text <> '('
+        OR ( function-text <> 'COUNT' AND function-text <> 'MIN' AND function-text <> 'MAX'
+          AND function-text <> 'SUM' AND function-text <> 'AVG' ).
+      column-ref = read_ref( allow_wildcard = abap_true ).
+      RETURN.
+    ENDIF.
+    column-aggregate = function-text.
+    ADD 2 TO position.
+    column-aggregate_distinct = accept( 'DISTINCT' ).
+    IF accept( '*' ) = abap_true.
+      IF column-aggregate <> 'COUNT' OR column-aggregate_distinct = abap_true.
+        set_error( text = 'Only COUNT(*) accepts a wildcard argument.' status = 'UNSUPPORTED_SQL' ).
+        RETURN.
+      ENDIF.
+      column-ref-field_name = '*'.
+    ELSE.
+      column-ref = read_ref( ).
+    ENDIF.
+    expect( ')' ).
   ENDMETHOD.
 
   METHOD has_abap_ref.
@@ -446,7 +565,7 @@ CLASS zcl_ai_table_select IMPLEMENTATION.
         IF failure_status IS NOT INITIAL.
           RETURN.
         ENDIF.
-        source-on_predicates = read_predicates( abap_true ).
+        source-on_predicates = read_predicates( in_join = abap_true ).
         IF failure_status IS NOT INITIAL.
           RETURN.
         ENDIF.
@@ -482,13 +601,59 @@ CLASS zcl_ai_table_select IMPLEMENTATION.
         set_error( text = 'A clause exceeds the predicate limit.' status = 'LIMIT_EXCEEDED' ).
         RETURN.
       ENDIF.
-      DATA(predicate) = read_predicate( in_join ).
+      DATA(predicate) = read_predicate( in_join = in_join in_subquery = in_subquery ).
       IF failure_status IS NOT INITIAL.
         RETURN.
       ENDIF.
       APPEND predicate TO result.
       IF accept( 'AND' ) = abap_false.
         EXIT.
+      ENDIF.
+    ENDDO.
+  ENDMETHOD.
+
+  METHOD read_boolean_predicates.
+    DATA depth TYPE i.
+    DATA connector TYPE string.
+    DATA opening TYPE ty_group_opens.
+    DATA negated TYPE abap_bool.
+
+    DO.
+      IF lines( result ) >= gc_max_conditions.
+        set_error( text = 'A clause exceeds the predicate limit.' status = 'LIMIT_EXCEEDED' ).
+        RETURN.
+      ENDIF.
+      CLEAR opening.
+      DO.
+        negated = accept( 'NOT' ).
+        IF accept( '(' ) = abap_false. EXIT. ENDIF.
+        ADD 1 TO depth.
+        IF depth > gc_max_group_depth.
+          set_error( text = 'A clause exceeds the parenthesis nesting limit.' status = 'LIMIT_EXCEEDED' ).
+          RETURN.
+        ENDIF.
+        APPEND negated TO opening.
+      ENDDO.
+
+      DATA(predicate) = COND ty_predicate( WHEN in_having = abap_true THEN read_having_predicate( )
+                                         ELSE read_predicate( in_join = abap_false ) ).
+      IF failure_status IS NOT INITIAL. RETURN. ENDIF.
+      predicate-connector = connector.
+      predicate-open_groups = opening.
+      predicate-negated = negated.
+      WHILE depth > 0 AND accept( ')' ) = abap_true.
+        SUBTRACT 1 FROM depth.
+        ADD 1 TO predicate-close_groups.
+      ENDWHILE.
+      APPEND predicate TO result.
+
+      IF accept( 'AND' ) = abap_true.
+        connector = 'AND'.
+      ELSEIF accept( 'OR' ) = abap_true.
+        connector = 'OR'.
+      ELSE.
+        IF depth > 0. expect( ')' ). ENDIF.
+        RETURN.
       ENDIF.
     ENDDO.
   ENDMETHOD.
@@ -503,35 +668,30 @@ CLASS zcl_ai_table_select IMPLEMENTATION.
       result-operator = COND #( WHEN accept( 'NOT' ) = abap_true THEN 'IS_NOT_NULL' ELSE 'IS_NULL' ).
       expect( 'NULL' ).
       RETURN.
-    ELSEIF source_select = abap_false AND accept( 'IN' ) = abap_true.
-      result-operator = 'IN'.
-      result-literal_values = read_in_values( ).
-      RETURN.
     ELSE.
-      DATA(comparison) = peek( ).
-      IF source_select = abap_true AND comparison-kind = 'WORD'.
-        CASE comparison-text.
-          WHEN 'EQ'. comparison-text = '='.
-          WHEN 'NE'. comparison-text = '<>'.
-          WHEN 'LT'. comparison-text = '<'.
-          WHEN 'LE'. comparison-text = '<='.
-          WHEN 'GT'. comparison-text = '>'.
-          WHEN 'GE'. comparison-text = '>='.
-        ENDCASE.
-        comparison-kind = 'SYMBOL'.
-      ENDIF.
-      IF comparison-kind <> 'SYMBOL'.
-        set_error( text = 'Expected a comparison operator, IN list or IS NULL.' ).
-        RETURN.
-      ENDIF.
-      CASE comparison-text.
-        WHEN '=' OR '<>' OR '<' OR '<=' OR '>' OR '>='.
-          result-operator = comparison-text.
-          ADD 1 TO position.
-        WHEN OTHERS.
-          set_error( text = 'Unsupported comparison operator.' status = 'UNSUPPORTED_SQL' ).
+      IF source_select = abap_false.
+        DATA(negative_operator) = accept( 'NOT' ).
+        IF accept( 'LIKE' ) = abap_true.
+          result-operator = COND #( WHEN negative_operator = abap_true THEN 'NOT_LIKE' ELSE 'LIKE' ).
+          read_like( CHANGING predicate = result ).
           RETURN.
-      ENDCASE.
+        ELSEIF accept( 'IN' ) = abap_true.
+          result-operator = COND #( WHEN negative_operator = abap_true THEN 'NOT_IN' ELSE 'IN' ).
+          read_in( EXPORTING in_subquery = in_subquery CHANGING predicate = result ).
+          RETURN.
+        ELSEIF accept( 'BETWEEN' ) = abap_true.
+          result-operator = COND #( WHEN negative_operator = abap_true THEN 'NOT_BETWEEN' ELSE 'BETWEEN' ).
+          result-rhs_kind = 'LITERAL'.
+          result-literal = read_condition_literal( ).
+          expect( 'AND' ).
+          IF failure_status IS INITIAL. result-literal2 = read_condition_literal( ). ENDIF.
+          RETURN.
+        ELSEIF negative_operator = abap_true.
+          set_error( text = 'NOT after a field requires LIKE, IN or BETWEEN.' status = 'UNSUPPORTED_SQL' ).
+          RETURN.
+        ENDIF.
+      ENDIF.
+      result-operator = read_compare_operator( ).
     ENDIF.
     CHECK failure_status IS INITIAL.
     DATA(token) = peek( ).
@@ -548,24 +708,166 @@ CLASS zcl_ai_table_select IMPLEMENTATION.
     ENDIF.
   ENDMETHOD.
 
-  METHOD read_in_values.
+  METHOD read_compare_operator.
+    DATA(comparison) = peek( ).
+    IF source_select = abap_true AND comparison-kind = 'WORD'.
+      CASE comparison-text.
+        WHEN 'EQ'. comparison-text = '='.
+        WHEN 'NE'. comparison-text = '<>'.
+        WHEN 'LT'. comparison-text = '<'.
+        WHEN 'LE'. comparison-text = '<='.
+        WHEN 'GT'. comparison-text = '>'.
+        WHEN 'GE'. comparison-text = '>='.
+      ENDCASE.
+      comparison-kind = 'SYMBOL'.
+    ENDIF.
+    IF comparison-kind <> 'SYMBOL'.
+      set_error( text = 'Expected a supported comparison operator.' ).
+      RETURN.
+    ENDIF.
+    CASE comparison-text.
+      WHEN '=' OR '<>' OR '<' OR '<=' OR '>' OR '>='.
+        result = comparison-text.
+        ADD 1 TO position.
+      WHEN OTHERS.
+        set_error( text = 'Unsupported comparison operator.' status = 'UNSUPPORTED_SQL' ).
+    ENDCASE.
+  ENDMETHOD.
+
+  METHOD read_having_predicate.
+    DATA(column) = VALUE ty_column( ).
+    read_projection( CHANGING column = column ).
+    CHECK failure_status IS INITIAL.
+    IF column-aggregate IS INITIAL.
+      set_error( text = 'HAVING requires a supported aggregate expression.' status = 'UNSUPPORTED_SQL' ).
+      RETURN.
+    ENDIF.
+    result-lhs = column-ref.
+    result-lhs_aggregate = column-aggregate.
+    result-lhs_aggregate_distinct = column-aggregate_distinct.
+    result-operator = read_compare_operator( ).
+    CHECK failure_status IS INITIAL.
+    DATA(bound) = peek( ).
+    IF bound-kind <> 'NUMBER'.
+      set_error( text = 'HAVING aggregate comparisons require a numeric literal.' status = 'UNSUPPORTED_SQL' ).
+      RETURN.
+    ENDIF.
+    result-rhs_kind = 'LITERAL'.
+    result-literal = VALUE #( kind = bound-kind value = bound-text ).
+    ADD 1 TO position.
+  ENDMETHOD.
+
+  METHOD read_like.
+    DATA(pattern) = peek( ).
+    IF pattern-kind <> 'STRING'.
+      set_error( text = 'LIKE requires one single-quoted pattern.' status = 'UNSUPPORTED_SQL' ).
+      RETURN.
+    ENDIF.
+    predicate-rhs_kind = 'LITERAL'.
+    predicate-literal = VALUE #( kind = pattern-kind value = pattern-text ).
+    ADD 1 TO position.
+    IF accept( 'ESCAPE' ) = abap_true.
+      DATA(escape_char) = peek( ).
+      IF escape_char-kind <> 'STRING' OR strlen( escape_char-text ) <> 1.
+        set_error( text = 'ESCAPE requires one single-quoted character.' status = 'UNSUPPORTED_SQL' ).
+        RETURN.
+      ENDIF.
+      predicate-escape = escape_char-text.
+      ADD 1 TO position.
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD read_in.
     expect( '(' ).
     CHECK failure_status IS INITIAL.
+    IF accept( 'SELECT' ) = abap_true.
+      IF in_subquery = abap_true.
+        set_error( text = 'IN subqueries cannot be nested.' status = 'UNSUPPORTED_SQL' ).
+        RETURN.
+      ENDIF.
+      DATA(query) = read_subquery( ).
+      CHECK failure_status IS INITIAL.
+      APPEND query TO subqueries.
+      predicate-rhs_kind = 'SUBQUERY'.
+      predicate-subquery_index = lines( subqueries ).
+    ELSE.
+      predicate-list_literals = read_in_values( ).
+      LOOP AT predicate-list_literals INTO DATA(item).
+        APPEND item-value TO predicate-literal_values.
+      ENDLOOP.
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD read_subquery.
+    " 只接受独立的单表单列子查询。子句内字段始终由内层数据源校验。
+    result-column = read_ref( ).
+    expect( 'FROM' ).
+    CHECK failure_status IS INITIAL.
+    result-table_name = take_name( ).
+    IF accept( 'AS' ) = abap_true. result-alias = take_name( ). ENDIF.
+    CHECK failure_status IS INITIAL.
+    IF accept( 'WHERE' ) = abap_true.
+      result-filters = read_predicates( in_join = abap_false in_subquery = abap_true ).
+    ENDIF.
+    CHECK failure_status IS INITIAL.
+    IF accept( ')' ) = abap_false.
+      set_error( text = 'An IN subquery allows only one field, one table, an optional AS alias, and AND-connected WHERE predicates.'
+        status = 'UNSUPPORTED_SQL' ).
+      RETURN.
+    ENDIF.
+
+    DATA(qualifier) = COND string( WHEN result-alias IS NOT INITIAL THEN result-alias ELSE result-table_name ).
+    IF result-column-qualifier IS NOT INITIAL AND result-column-qualifier <> qualifier.
+      set_error( text = 'An IN subquery cannot reference fields of the outer query.' status = 'UNSUPPORTED_SQL' ).
+      RETURN.
+    ENDIF.
+    LOOP AT result-filters INTO DATA(predicate) WHERE lhs-qualifier IS NOT INITIAL.
+      IF predicate-lhs-qualifier <> qualifier.
+        set_error( text = 'An IN subquery cannot reference fields of the outer query.' status = 'UNSUPPORTED_SQL' ).
+        RETURN.
+      ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD read_condition_literal.
+    DATA(token) = peek( ).
+    IF token-kind <> 'STRING' AND token-kind <> 'NUMBER'.
+      set_error( text = 'WHERE comparisons require a quoted string or a numeric literal.' status = 'UNSUPPORTED_SQL' ).
+      RETURN.
+    ENDIF.
+    result = VALUE #( kind = token-kind value = token-text ).
+    ADD 1 TO position.
+  ENDMETHOD.
+
+  METHOD read_in_values.
     DO.
       IF lines( result ) >= gc_max_in_values.
         set_error( text = 'An IN list may contain at most 50 values.' status = 'LIMIT_EXCEEDED' ).
         RETURN.
       ENDIF.
       DATA(token) = peek( ).
-      IF token-kind <> 'STRING'.
-        set_error( text = 'IN lists require one or more single-quoted text values.' status = 'UNSUPPORTED_SQL' ).
+      IF token-kind <> 'STRING' AND token-kind <> 'NUMBER'.
+        set_error( text = 'IN lists require one or more quoted strings or numeric literals.' status = 'UNSUPPORTED_SQL' ).
         RETURN.
       ENDIF.
-      APPEND token-text TO result.
+      APPEND VALUE #( kind = token-kind value = token-text ) TO result.
       ADD 1 TO position.
       IF accept( ',' ) = abap_false. EXIT. ENDIF.
     ENDDO.
     expect( ')' ).
+  ENDMETHOD.
+
+  METHOD read_grouping.
+    DO.
+      IF lines( result ) >= gc_max_columns.
+        set_error( text = 'GROUP BY exceeds the field limit.' status = 'LIMIT_EXCEEDED' ).
+        RETURN.
+      ENDIF.
+      DATA(column) = read_ref( ).
+      IF failure_status IS NOT INITIAL. RETURN. ENDIF.
+      APPEND column TO result.
+      IF accept( ',' ) = abap_false. RETURN. ENDIF.
+    ENDDO.
   ENDMETHOD.
 
   METHOD read_ordering.

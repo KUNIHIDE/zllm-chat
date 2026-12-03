@@ -10,6 +10,24 @@ CLASS lcl_chat_view DEFINITION FINAL CREATE PRIVATE.
              pinned TYPE abap_bool,
            END OF ty_session_entry,
            ty_session_entries TYPE STANDARD TABLE OF ty_session_entry WITH EMPTY KEY,
+           BEGIN OF ty_skill_entry,
+             skill_id TYPE string,
+             name TYPE string,
+             description TYPE string,
+             enabled TYPE abap_bool,
+             etag TYPE sysuuid_c32,
+           END OF ty_skill_entry,
+           ty_skill_entries TYPE STANDARD TABLE OF ty_skill_entry WITH EMPTY KEY,
+           BEGIN OF ty_skill_panel,
+             mode TYPE string,
+             can_manage TYPE abap_bool,
+             entries TYPE ty_skill_entries,
+             selection TYPE string_table,
+             list_error TYPE string,
+             preview TYPE ty_skill_entry,
+             preview_markdown TYPE string,
+             preview_token TYPE sysuuid_c32,
+           END OF ty_skill_panel,
            BEGIN OF ty_history_options,
              page TYPE i,
              draft_action TYPE string,
@@ -22,6 +40,7 @@ CLASS lcl_chat_view DEFINITION FINAL CREATE PRIVATE.
              session_id TYPE sysuuid_c32,
              session_list_ok TYPE abap_bool,
              save_failed TYPE abap_bool,
+             skills TYPE ty_skill_panel,
            END OF ty_history_options,
            BEGIN OF ty_history_range,
              page TYPE i,
@@ -61,6 +80,9 @@ CLASS lcl_chat_view DEFINITION FINAL CREATE PRIVATE.
     CLASS-METHODS session_time
       IMPORTING iv_stamp TYPE timestampl
       RETURNING VALUE(rv_html) TYPE string.
+    CLASS-METHODS skill_content IMPORTING is_panel TYPE ty_skill_panel RETURNING VALUE(rv_html) TYPE string.
+    CLASS-METHODS skill_admin IMPORTING is_panel TYPE ty_skill_panel RETURNING VALUE(rv_html) TYPE string.
+    CLASS-METHODS skill_selection IMPORTING is_panel TYPE ty_skill_panel RETURNING VALUE(rv_html) TYPE string.
 
     CLASS-METHODS history
       IMPORTING it_messages TYPE zllm_msgs is_range TYPE ty_history_range
@@ -110,6 +132,16 @@ CLASS lcl_chat_view IMPLEMENTATION.
       " 状态可能来自模型或 HTTP 错误消息。两个显示位置都按普通文字输出。
       lv_status_html = escape_text( iv_text = iv_status ).
     ENDIF.
+    DATA(lv_pager) = CONV string( '' ).
+    DATA(lv_chat_body) = CONV string( '' ).
+    DATA(lv_scroll_page) = ls_range-page.
+    IF is_history-skills-mode IS INITIAL.
+      lv_pager = history_navigation( ls_range ).
+      lv_chat_body = history( it_messages = it_messages is_range = ls_range ).
+    ELSE.
+      lv_chat_body = skill_content( is_history-skills ).
+      lv_scroll_page = 1.
+    ENDIF.
 
     rv_html =
       '<!DOCTYPE html><html><head>'
@@ -124,9 +156,9 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '<table class="mainTable" width="100%" cellspacing="0" cellpadding="0" border="0">'
       && page_header( )
       && '<tr><td class="chatCell" valign="top">'
-      && history_navigation( ls_range )
-      && |<div class="chat" id="chatHistory" data-history-page="{ ls_range-page }"><div class="chatInner">|
-      && history( it_messages = it_messages is_range = ls_range )
+      && lv_pager
+      && |<div class="chat" id="chatHistory" data-history-page="{ lv_scroll_page }"><div class="chatInner">|
+      && lv_chat_body
       && '</div></div></td></tr>'
       && input_area( iv_status_html = lv_status_html is_history = is_history )
       && '</table></div>'
@@ -148,6 +180,10 @@ CLASS lcl_chat_view IMPLEMENTATION.
     IF is_history-session_id IS INITIAL.
       rv_html = rv_html && '<button type="button" class="menu navAction" data-session-id=""'
         && ' onclick="return requestSessionAction(&quot;CLEAR&quot;,this)">清空当前对话</button>'.
+    ENDIF.
+    IF is_history-skills-can_manage = abap_true.
+      rv_html = rv_html && '<button type="button" class="menu navAction"'
+        && ' onclick="return requestSkillAction(&quot;SKILL_MANAGE&quot;)">技能管理</button>'.
     ENDIF.
     rv_html = rv_html && '<div class="section">Quick Actions</div>'
       && '<button type="button" class="menu quickButton" onclick="chooseQuick(&quot;Q1&quot;)">读取 SAP 源码</button>'
@@ -247,6 +283,88 @@ CLASS lcl_chat_view IMPLEMENTATION.
     DATA(lv_zone_html) = escape_text( CONV string( lv_zone ) ).
     rv_html = |<div class="sessionTime" title="更新时间（{ lv_zone_html }）">|
       && |{ lv_day+0(4) }-{ lv_day+4(2) }-{ lv_day+6(2) } { lv_time+0(2) }:{ lv_time+2(2) }</div>|.
+  ENDMETHOD.
+
+  METHOD skill_content.
+    DATA(lv_title) = COND string( WHEN is_panel-mode = 'ADMIN' THEN '技能管理' ELSE '本会话技能' ).
+    rv_html = |<div class="skillBox" role="region" aria-labelledby="skillHeading"><h2 id="skillHeading">{ lv_title }</h2>|
+      && '<button type="button" class="smallButton" onclick="return requestSkillAction(&quot;SKILL_CLOSE&quot;)">返回对话</button>'.
+    IF is_panel-list_error IS NOT INITIAL.
+      rv_html = rv_html && |<div class="skillNotice" role="alert">{ escape_text( is_panel-list_error ) }</div>|.
+    ENDIF.
+    IF is_panel-mode = 'ADMIN'.
+      IF is_panel-can_manage = abap_true. rv_html = rv_html && skill_admin( is_panel ). ENDIF.
+    ELSE.
+      rv_html = rv_html && skill_selection( is_panel ).
+    ENDIF.
+    rv_html = rv_html && '</div>'.
+  ENDMETHOD.
+
+  METHOD skill_admin.
+    rv_html = '<button type="button" class="smallButton" onclick="return requestSkillAction(&quot;SKILL_UPLOAD&quot;)">上传 SKILL.md</button>'.
+    IF is_panel-preview_token IS NOT INITIAL.
+      DATA(lv_preview_action) = COND string( WHEN is_panel-preview-etag IS INITIAL THEN '确认安装' ELSE '确认替换' ).
+      DATA(lv_preview_note) = COND string( WHEN is_panel-preview-etag IS INITIAL THEN '首次安装后为停用状态。'
+                                           ELSE '替换后保留当前启停状态。' ).
+      DATA(lv_name) = escape_text( is_panel-preview-name ).
+      DATA(lv_id) = escape_text( is_panel-preview-skill_id ).
+      DATA(lv_key) = escape_text( CONV string( is_panel-preview_token ) ).
+      rv_html = rv_html && '<div class="skillPreview"><h3>安装预览</h3>'
+        && |<div><strong>{ lv_name }</strong> ({ lv_id })</div><p>{ lv_preview_note }</p>|
+        && '<pre class="skillMarkdown" aria-label="SKILL.md 原文">'
+        && escape_text( iv_text = is_panel-preview_markdown iv_preserve_whitespace = abap_true ) && '</pre>'
+        && |<button type="button" data-skill-etag="{ lv_key }"|
+        && | onclick="return requestSkillAction(&quot;SKILL_INSTALL&quot;,this)">{ lv_preview_action }</button>|
+        && '<button type="button" onclick="return requestSkillAction(&quot;SKILL_CANCEL&quot;)">取消预览</button></div>'.
+    ENDIF.
+
+    IF is_panel-list_error IS NOT INITIAL. RETURN. ENDIF.
+    rv_html = rv_html && '<h3>已安装技能</h3>'.
+    IF is_panel-entries IS INITIAL.
+      rv_html = rv_html && '<p>暂无已安装技能。</p>'. RETURN.
+    ENDIF.
+    LOOP AT is_panel-entries INTO DATA(entry).
+      lv_name = escape_text( iv_text = entry-name iv_line_break = ` ` ).
+      lv_id = escape_text( iv_text = entry-skill_id iv_line_break = ` ` ).
+      lv_key = escape_text( iv_text = CONV string( entry-etag ) iv_line_break = ` ` ).
+      DATA(lv_state) = COND string( WHEN entry-enabled = abap_true THEN '已启用' ELSE '已停用' ).
+      DATA(lv_label) = COND string( WHEN entry-enabled = abap_true THEN '停用' ELSE '启用' ).
+      DATA(lv_operation) = COND string( WHEN entry-enabled = abap_true THEN 'SKILL_DISABLE' ELSE 'SKILL_ENABLE' ).
+      rv_html = rv_html && '<div class="skillRow">'
+        && |<div><strong>{ lv_name }</strong> ({ lv_id }) <span class="skillState">{ lv_state }</span></div>|
+        && |<p>{ escape_text( entry-description ) }</p>|
+        && |<button type="button" data-skill-id="{ lv_id }" data-skill-etag="{ lv_key }"|
+        && | onclick="return requestSkillAction(&quot;{ lv_operation }&quot;,this)">{ lv_label }</button>|
+        && |<button type="button" data-skill-id="{ lv_id }" data-skill-etag="{ lv_key }" data-skill-title="{ lv_name }"|
+        && ' onclick="return requestSkillAction(&quot;SKILL_DELETE&quot;,this)">卸载</button></div>'.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD skill_selection.
+    rv_html = '<p>选择要用于当前会话的已启用技能。</p>'.
+    IF is_panel-selection IS NOT INITIAL.
+      rv_html = rv_html && '<button type="button" class="smallButton"'
+        && ' onclick="return requestSkillAction(&quot;SKILL_CLEAR&quot;)">清空选择</button>'.
+    ENDIF.
+    IF is_panel-list_error IS NOT INITIAL. RETURN. ENDIF.
+    IF is_panel-entries IS INITIAL.
+      rv_html = rv_html && '<p>暂无已启用的技能。</p>'. RETURN.
+    ENDIF.
+    LOOP AT is_panel-selection INTO DATA(lv_selected).
+      IF NOT line_exists( is_panel-entries[ skill_id = lv_selected ] ).
+        rv_html = rv_html && '<p>原选择中有技能已停用或卸载，应用选择后会移除。</p>'. EXIT.
+      ENDIF.
+    ENDLOOP.
+    rv_html = rv_html && '<div id="skillSelection">'.
+    LOOP AT is_panel-entries INTO DATA(entry) WHERE enabled = abap_true.
+      DATA(lv_id) = escape_text( iv_text = entry-skill_id iv_line_break = ` ` ).
+      DATA(lv_checked) = COND string( WHEN line_exists( is_panel-selection[ table_line = entry-skill_id ] ) THEN ` checked="checked"` ).
+      rv_html = rv_html && '<div class="skillRow"><label>'
+        && |<input type="checkbox" value="{ lv_id }"{ lv_checked }><strong>{ escape_text( entry-name ) }</strong></label>|
+        && |<p>{ escape_text( entry-description ) }</p></div>|.
+    ENDLOOP.
+    rv_html = rv_html && '</div><button type="button" class="smallButton"'
+      && ' onclick="return requestSkillAction(&quot;SKILL_APPLY&quot;)">应用选择</button>'.
   ENDMETHOD.
 
   METHOD page_header.
@@ -467,6 +585,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
     DATA(lv_draft_attr) = CONV string( '' ).
     DATA(lv_attachment) = CONV string( '' ).
     DATA(lv_image_label) = CONV string( '附加图片' ).
+    DATA(lv_send_disabled) = COND string( WHEN is_history-skills-mode IS NOT INITIAL THEN ` disabled="disabled"` ).
     IF is_history-draft_prompt IS NOT INITIAL.
       " 用占位字符保护开头的换行，页面初始化时移除。
       lv_draft = ` ` && escape_text( iv_text = is_history-draft_prompt iv_line_break = '&#10;' ).
@@ -489,6 +608,8 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '<input type="hidden" id="quick_mode" name="quick_mode" value="' && lv_mode && '">'
       && '<input type="hidden" id="program_b64" name="program_b64" value="">'
       && '<input type="hidden" id="conversation_id" name="conversation_id" value="">'
+      && '<input type="hidden" id="skill_value_b64" name="skill_value_b64" value="">'
+      && '<input type="hidden" id="skill_etag" name="skill_etag" value="">'
       && '<div id="quickOptions" class="quickOptions" style="display:none">'
       && '<div class="quickHeading"><strong id="quickTitle"></strong>'
       && '<button type="button" class="quickCancel" onclick="chooseQuick(&quot;&quot;)">返回普通聊天</button></div>'
@@ -502,9 +623,11 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '<input type="hidden" id="prompt_b64" name="prompt_b64" value="">'
       && lv_attachment
       && '<div class="buttonRow">'
-      && '<button class="sendButton" type="submit">发送</button>'
+      && |<button class="sendButton" type="submit"{ lv_send_disabled }>发送</button>|
       && '<button type="button" class="smallButton imageButton" title="一张 PNG 或 JPEG 图片，最大 2 MiB"'
       && ' onclick="return requestDraft(&quot;IMAGE_ATTACH&quot;)">' && lv_image_label && '</button>'
+      && '<button type="button" class="smallButton" onclick="return requestSkillAction(&quot;SKILL_PICK&quot;)">'
+      && |本会话技能 ({ lines( is_history-skills-selection ) })</button>|
       && '<button type="button" class="smallButton" onclick="return requestSessionAction(&quot;NEW&quot;)">新会话</button>'
       && '<span id="quickError" class="quickError" role="alert"></span>'
       && '<span class="status">'
@@ -648,6 +771,14 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && 'padding:2px 5px;color:#dbe4f1;background:#263348;border:1px solid #53627b;cursor:pointer;}'
       && '.sessionNotice{margin:4px 3px;color:#b5c1d4;font-size:12px;}'
       && '.sessionLimit{color:#ffd79d;}'
+      && '.skillBox{padding:14px;background:#fff;border:1px solid #dce2e9;}'
+      && '.skillBox h2{margin:0 0 10px;font-size:18px;}.skillBox h3{margin:14px 0 8px;font-size:14px;}'
+      && '.skillBox p{margin:4px 0 7px;color:#4d5b70;word-wrap:break-word;}'
+      && '.skillBox button{margin:3px 7px 3px 0;cursor:pointer;}'
+      && '.skillRow,.skillPreview{margin:6px 0;padding:8px;border:1px solid #dce2e9;}'
+      && '.skillNotice{margin:8px 0;color:#9b321f;word-wrap:break-word;}'
+      && '.skillState{padding-left:5px;color:#526d96;}'
+      && '.skillMarkdown{margin:8px 0;padding:8px;background:#f3f6fa;white-space:pre-wrap;word-wrap:break-word;overflow:auto;}'
       && '.mainTable{width:100%;table-layout:fixed;}'
       && '.header{background:#fff;border-bottom:1px solid #dce2e9;vertical-align:middle;}'
       && '.headerInfo{padding:1em 0 1em 1.5em;}'
@@ -1002,6 +1133,26 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '  if(question&&!window.confirm(question)){return false;}'
       && '  return requestDraft(action,id);'
       && '}'
+      && 'function requestSkillAction(action,button){'
+      && '  var payload=button?button.getAttribute("data-skill-id")||"":"";'
+      && '  var tag=button?button.getAttribute("data-skill-etag")||"":"";'
+      && '  if(action==="SKILL_DELETE"){'
+      && '    if(!button||!payload){return false;}'
+      && '    var title=button.getAttribute("data-skill-title")||payload;'
+      && '    var target=title===payload?payload:title+"（"+payload+"）";'
+      && '    if(!window.confirm("卸载技能「"+target+"」？")){return false;}'
+      && '  }'
+      && '  if(action==="SKILL_APPLY"){'
+      && '    var list=field("skillSelection"),selected=[];if(!list){return false;}'
+      && '    var inputs=list.getElementsByTagName("input");'
+      && '    for(var i=0;i<inputs.length;i++){if(inputs[i].type==="checkbox"&&inputs[i].checked){selected.push(inputs[i].value);}}'
+      && '    payload=selected.join(",");'
+      && '  }'
+      && '  var encoded=field("skill_value_b64"),etag=field("skill_etag");'
+      && '  if(!encoded||!etag){return false;}'
+      && '  encoded.value=utf8ToBase64Url(payload);etag.value=tag;'
+      && '  try{return requestDraft(action);}finally{encoded.value="";etag.value="";}'
+      && '}'
       && 'function requestDraft(action,id){'
       && '  var form=field("chatForm");if(!form){return false;}'
       && '  var conversation=field("conversation_id");conversation.value=id||"";'
@@ -1022,6 +1173,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && 'function inputError(el,text){labelText(field("quickError"),text);fitChat();el.focus();return false;}'
       && 'function prepareSubmit(){'
       && '  var p=field("prompt"),hidden=field("prompt_b64");if(!p||!hidden){return false;}'
+      && '  if(field("skillHeading")){return false;}'
       && '  var mode=field("quick_mode").value,pr=field("programName"),name=pr.value.replace(/^\s+|\s+$/g,"").toUpperCase();'
       && '  field("program_b64").value="";hidden.value="";labelText(field("quickError"),"");'
       && '  if((mode==="Q1"||mode==="Q2")&&!name){return inputError(pr,"请输入程序名。");}'

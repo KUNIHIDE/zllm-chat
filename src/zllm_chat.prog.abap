@@ -39,6 +39,9 @@ CLASS lcl_event_receiver IMPLEMENTATION.
     DATA lv_action TYPE string.
     DATA lv_draft_action TYPE string.
     DATA lv_session_id TYPE string.
+    DATA lv_skill_payload TYPE string.
+    DATA lv_skill_etag TYPE string.
+    DATA lv_encoded TYPE string.
     lv_action = action.
     " 先解码完整的 POST 数据，再将动作和正文交给应用层。
     IF lv_action = 'SEND'.
@@ -52,9 +55,24 @@ CLASS lcl_event_receiver IMPLEMENTATION.
       OR lv_action = 'SESSION_UNPIN' OR lv_action = 'SESSION_DELETE'.
       PERFORM get_post_value USING postdata `conversation_id` CHANGING lv_session_id.
       PERFORM read_submission USING postdata CHANGING lv_draft_action lv_program lv_prompt lv_error.
+    ELSEIF lv_action = 'SKILL_MANAGE' OR lv_action = 'SKILL_PICK' OR lv_action = 'SKILL_CLOSE'
+      OR lv_action = 'SKILL_UPLOAD' OR lv_action = 'SKILL_CANCEL' OR lv_action = 'SKILL_INSTALL'
+      OR lv_action = 'SKILL_ENABLE' OR lv_action = 'SKILL_DISABLE' OR lv_action = 'SKILL_DELETE'
+      OR lv_action = 'SKILL_APPLY' OR lv_action = 'SKILL_CLEAR'.
+      PERFORM read_submission USING postdata CHANGING lv_draft_action lv_program lv_prompt lv_error.
+      IF lv_error IS INITIAL.
+        PERFORM get_post_value USING postdata `skill_value_b64` CHANGING lv_encoded.
+        PERFORM get_post_value USING postdata `skill_etag` CHANGING lv_skill_etag.
+        IF strlen( lv_skill_etag ) > 32.
+          lv_error = '技能确认参数无效，请刷新后重试。'.
+        ELSEIF lv_encoded IS NOT INITIAL.
+          PERFORM decode_b64url USING lv_encoded CHANGING lv_skill_payload.
+          IF lv_skill_payload IS INITIAL. lv_error = '技能操作参数解码失败。'. ENDIF.
+        ENDIF.
+      ENDIF.
     ENDIF.
     go_app->on_action( iv_action = lv_action iv_program = lv_program iv_prompt = lv_prompt iv_error = lv_error
-                       iv_draft_action = lv_draft_action iv_session_id = lv_session_id ).
+      iv_draft_action = lv_draft_action iv_session_id = lv_session_id iv_skill_payload = lv_skill_payload iv_skill_etag = lv_skill_etag ).
   ENDMETHOD.
 ENDCLASS.
 

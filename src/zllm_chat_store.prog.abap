@@ -18,6 +18,8 @@ CLASS lcl_chat_store DEFINITION FINAL CREATE PRIVATE.
     CLASS-METHODS remove IMPORTING is_entry TYPE ty_entry RETURNING VALUE(rv_error) TYPE string.
     CLASS-METHODS set_pinned IMPORTING is_entry TYPE ty_entry iv_pinned TYPE abap_bool
       EXPORTING es_entry TYPE ty_entry ev_error TYPE string.
+    CLASS-METHODS set_selected_skills IMPORTING is_entry TYPE ty_entry it_names TYPE lcl_chat_session=>ty_skill_names
+      EXPORTING es_entry TYPE ty_entry ev_error TYPE string.
 
   PRIVATE SECTION.
     TYPES: BEGIN OF ty_key,
@@ -52,9 +54,15 @@ CLASS lcl_chat_store DEFINITION FINAL CREATE PRIVATE.
              messages TYPE ty_saved_messages,
              interrupted TYPE abap_bool,
              clarification TYPE ty_saved_clarification,
-           END OF ty_v2_snapshot.
+           END OF ty_v2_snapshot,
+           BEGIN OF ty_v3_snapshot,
+             messages TYPE ty_saved_messages,
+             interrupted TYPE abap_bool,
+             clarification TYPE ty_saved_clarification,
+             selected_skills TYPE STANDARD TABLE OF string WITH EMPTY KEY,
+           END OF ty_v3_snapshot.
 
-    CONSTANTS gc_format TYPE i VALUE 2.
+    CONSTANTS gc_format TYPE i VALUE 3.
     CONSTANTS gc_max_saved TYPE i VALUE 20.
     CONSTANTS gc_max_pinned TYPE i VALUE 10.
     CONSTANTS gc_conflict TYPE string VALUE '会话已在其他窗口更新或删除。请重新打开，或将本窗口内容另存为新会话。'.
@@ -63,6 +71,8 @@ CLASS lcl_chat_store DEFINITION FINAL CREATE PRIVATE.
       RAISING cx_sy_open_sql_db.
     CLASS-METHODS read_snapshot IMPORTING iv_id TYPE sysuuid_c32
       EXPORTING es_snapshot TYPE lcl_chat_session=>ty_snapshot ev_error TYPE string.
+    CLASS-METHODS write_snapshot IMPORTING is_entry TYPE ty_entry is_snapshot TYPE lcl_chat_session=>ty_snapshot
+      RETURNING VALUE(rv_error) TYPE string.
     CLASS-METHODS choose_victims EXPORTING et_victims TYPE ty_ids ev_error TYPE string
       RAISING cx_sy_open_sql_db.
     CLASS-METHODS valid_snapshot IMPORTING is_snapshot TYPE lcl_chat_session=>ty_snapshot
@@ -108,7 +118,7 @@ CLASS lcl_chat_store IMPLEMENTATION.
           es_snapshot-messages = ls_legacy-messages.
           es_snapshot-interrupted = ls_legacy-interrupted.
         ENDIF.
-      WHEN gc_format.
+      WHEN 2.
         DATA ls_saved TYPE ty_v2_snapshot.
         IMPORT snapshot = ls_saved FROM DATABASE zllm_chat_hist(ch) TO ls_cluster ID ls_key.
         IF sy-subrc = 0.
@@ -116,10 +126,32 @@ CLASS lcl_chat_store IMPLEMENTATION.
           es_snapshot-interrupted = ls_saved-interrupted.
           es_snapshot-clarification = ls_saved-clarification.
         ENDIF.
+      WHEN gc_format.
+        DATA ls_latest TYPE ty_v3_snapshot.
+        IMPORT snapshot = ls_latest FROM DATABASE zllm_chat_hist(ch) TO ls_cluster ID ls_key.
+        IF sy-subrc = 0.
+          es_snapshot-messages = ls_latest-messages.
+          es_snapshot-interrupted = ls_latest-interrupted.
+          es_snapshot-clarification = ls_latest-clarification.
+          es_snapshot-selected_skills = ls_latest-selected_skills.
+        ENDIF.
     ENDCASE.
     IF valid_snapshot( es_snapshot ) = abap_false.
       ev_error = '会话存档格式无法读取，请联系管理员。'.
     ENDIF.
+  ENDMETHOD.
+
+  METHOD write_snapshot.
+    DATA ls_saved TYPE ty_v3_snapshot.
+    ls_saved-messages = is_snapshot-messages.
+    ls_saved-interrupted = is_snapshot-interrupted.
+    ls_saved-clarification = is_snapshot-clarification.
+    ls_saved-selected_skills = is_snapshot-selected_skills.
+    DATA ls_row TYPE zllm_chat_hist.
+    MOVE-CORRESPONDING is_entry TO ls_row.
+    DATA(ls_key) = VALUE ty_key( owner = sy-uname conv_id = is_entry-conv_id ).
+    EXPORT format = gc_format snapshot = ls_saved TO DATABASE zllm_chat_hist(ch) FROM ls_row ID ls_key COMPRESSION ON.
+    IF sy-subrc <> 0. rv_error = '会话存档写入失败，请重试。'. ENDIF.
   ENDMETHOD.
 
   METHOD load.
@@ -169,13 +201,8 @@ CLASS lcl_chat_store IMPLEMENTATION.
       ev_error = '会话内容为空或超出存档容量。'.
       RETURN.
     ENDIF.
-    DATA ls_saved TYPE ty_v2_snapshot.
-    ls_saved-messages = is_snapshot-messages.
-    ls_saved-interrupted = is_snapshot-interrupted.
-    ls_saved-clarification = is_snapshot-clarification.
     DATA(ls_next) = cs_entry.
     DATA lt_victims TYPE ty_ids.
-    DATA ls_row TYPE zllm_chat_hist.
 
     ev_error = lock_owner( 'E' ).
     CHECK ev_error IS INITIAL.
@@ -203,13 +230,10 @@ CLASS lcl_chat_store IMPLEMENTATION.
           " 同一账号的新增、淘汰与置顶共享短锁；写入和淘汰必须同进同退。
           GET TIME STAMP FIELD ls_next-updated_at.
           ADD 1 TO ls_next-revision.
-          MOVE-CORRESPONDING ls_next TO ls_row.
-          DATA(ls_key) = VALUE ty_key( owner = sy-uname conv_id = ls_next-conv_id ).
-          EXPORT format = gc_format snapshot = ls_saved
-            TO DATABASE zllm_chat_hist(ch) FROM ls_row ID ls_key COMPRESSION ON.
-          IF sy-subrc <> 0.
-            ev_error = '会话存档写入失败，请重试。'.
-          ELSE.
+          ev_error = write_snapshot( is_entry = ls_next is_snapshot = is_snapshot ).
+          IF ev_error IS INITIAL.
+            DATA ls_key TYPE ty_key.
+            ls_key-owner = sy-uname.
             LOOP AT lt_victims INTO DATA(lv_victim).
               ls_key-conv_id = lv_victim.
               DELETE FROM DATABASE zllm_chat_hist(ch) ID ls_key.
@@ -291,6 +315,33 @@ CLASS lcl_chat_store IMPLEMENTATION.
     IF ev_error IS INITIAL.
       es_entry = ls_current.
     ENDIF.
+  ENDMETHOD.
+
+  METHOD set_selected_skills.
+    CLEAR: es_entry, ev_error.
+    IF is_entry-conv_id IS INITIAL.
+      ev_error = '请选择一条已保存会话。'. RETURN.
+    ENDIF.
+    ev_error = lock_owner( 'E' ).
+    CHECK ev_error IS INITIAL.
+    TRY.
+        DATA(ls_current) = read_header( is_entry-conv_id ).
+        IF ls_current-revision <= 0 OR ls_current-revision <> is_entry-revision.
+          ev_error = gc_conflict.
+        ELSE.
+          read_snapshot( EXPORTING iv_id = is_entry-conv_id IMPORTING es_snapshot = DATA(ls_snapshot) ev_error = ev_error ).
+          IF ev_error IS INITIAL AND ls_snapshot-selected_skills <> it_names.
+            " 勾选只更新版本与规则标识。聊天时间和消息保持原样。
+            ls_snapshot-selected_skills = it_names.
+            ADD 1 TO ls_current-revision.
+            ev_error = write_snapshot( is_entry = ls_current is_snapshot = ls_snapshot ).
+          ENDIF.
+        ENDIF.
+      CATCH cx_root.
+        ev_error = '无法保存会话的规则选择，请重试。'.
+    ENDTRY.
+    finish_write( ev_error ).
+    IF ev_error IS INITIAL. es_entry = ls_current. ENDIF.
   ENDMETHOD.
 
   METHOD valid_snapshot.
