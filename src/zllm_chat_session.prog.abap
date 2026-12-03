@@ -370,6 +370,8 @@ CLASS lcl_chat_session DEFINITION.
       `查证已结束。针对原问题写出最终答复，只总结已取得的工具回执并指出缺口。原问题中继续调用工具或等齐回执再作答的要求到此停止。不要写准备开始、正在查证或下一步将执行。`.
     CONSTANTS gc_plain_conclusion TYPE string VALUE
       `仅当最终答复较长或术语较多时，末尾另起一段，以“简单说：”开头，不加粗。用日常中文讲查到了什么、对用户有什么影响，篇幅以讲明白为准。用具体业务含义代替术语，把程序名、行号和工具名留在正文。保留影响结论的范围和条件。证据不足时，说清已确认什么、还要核实什么，勿推测最可能的原因。简短易懂的答复、澄清、拒绝和状态提示省略这段，并遵循用户指定的格式。`.
+    CONSTANTS gc_table_answer TYPE string VALUE
+      `回答已完成的表查询时，先给用户要的业务值，再按结果列的 source_table、source_field 写来源。只问一个字段时通常两句足够：值和取数路径。只展示所问字段和必要的业务键。联查成功时，说明按什么键从哪张表取值即可，省略基表字段清单、重复查询、无关缺口及“简单说”段落。结果字段的来源只证明该列实际取自哪里，不能据此推断其他表有无同名字段。`.
     TYPES: BEGIN OF ty_sql_summary,
              tool_id TYPE string,
              content TYPE string,
@@ -708,20 +710,21 @@ CLASS lcl_chat_session IMPLEMENTATION.
           && `只问字段长度时一次 TABL 调用即可。域未请求固定值、已查但无固定值、存在空白单值要分别说明。`
           && `域的固定值只描述字典定义，业务上允许哪些输入还取决于应用校验。`
           && `查当前表数据用 READ_TABLE_DATA。只要求预览前 N 行且未指定列或筛选条件时，用 PREVIEW，传精确表名和行数，源码参数留空。`
-          && `已给出表名和业务条件时，首轮直接用 FILTERED_READ，把全部原筛选传入 filters，请求列传入 columns。列名可以是精确的 DDIC 标签。用户说“查出这条记录”且未指定展示列时，columns 可留空。`
+          && `已给出表名和业务条件时，用 FILTERED_READ，把全部原筛选传入 filters。columns 只填用户所问字段及识别结果所需的键，不顺带查询其他字段。列名可以是精确的 DDIC 标签。用户说“查出这条记录”且未指定展示列时，columns 可留空。若所问字段的位置不明确，先用 READ_DDIC 定点核实表、字段和必要的关联键。`
           && `filters 按 {field,op,value} 传参，等于用 EQ。value 是用户原值的字符串，保留前导零和大小写，执行器校验 DDIC 并转换受支持的编号。不要把条件写成 SQL 文本。`
           && `自然语言说名字带、包含、含有某段文字时，用 CONTAINS，value 只传那段原文。不要在两侧添加百分号，也不要把其中的百分号或下划线当通配符。不必为名称匹配查程序源码。`
           && `用户明确指定 LIKE 模式时，用 LIKE 并原样传入模式，其中 % 和 _ 保留通配语义。重试只纠正已核实的字段，保留原来的匹配方式和搜索文字。`
-          && `未知字段用 READ_DDIC 的 field_description 核实。回执 AMBIGUOUS 时列出候选技术名、标签和路径，请用户选择后再查询；NO_MATCH 时说明未匹配并请补字段名或说明。`
+          && `只有中文字段描述时，用 READ_DDIC 的 field_description 在目标表内核实。回执 AMBIGUOUS 时列出候选技术名、标签和路径，请用户选择后再查询。某张表的 NO_MATCH 只说明该表内未匹配；已有可信的关联候选时，在候选表继续按同一描述核实。仍无法匹配时再请用户补字段名或说明。`
           && `修正查询须保留全部原筛选与请求列，绝不改成空条件或 PREVIEW。`
           && `对于只要求查看当前匹配数据的问题，正确字段和完整条件的授权查询返回 OK 或 NO_ROWS 后立即回答，以该回执为准。NO_ROWS 已经完成查询，无需尝试其他值、弱化条件、改找程序或探测无关表。`
           && `要返回相关表字段时，核实候选表和关系。可用用户给出的关联、活动源码或 DDIC 业务数据元素与完整键证据，核实每个关联字段。相同列名或金额、数量参考字段本身不能证明关联。`
-          && `已核实关联后，FILTERED_READ 用 join_table、join_fields 的 left_field/right_field，A~ 指基表、B~ 指关联表。保留原筛选条件。需要分开读取时，用已核实的键做后续查询并说明关联来源。没有关联证据时说明缺口。`
+          && `已核实关联后，FILTERED_READ 用 join_table、join_fields 的 left_field/right_field，A~ 指基表、B~ 指关联表。投影可填已限定表的 DDIC 中文标签或技术字段。短查询已点名基表和单个业务编号时，用保留基表及原筛选条件的联查完成取数。没有关联证据时说明缺口。`
           && `联表参数形状示例 {"mode":"FILTERED_READ","table_name":"ZITEM","join_table":"ZHEAD","join_fields":[{"left_field":"DOCNO","right_field":"DOCNO"}],"columns":["A~DOCNO","B~ORG"],`
           && `"filters":[{"field":"A~DOCNO","op":"EQ","value":"001234"}]}。只参照结构，表名、字段和值均用本题的证据替换。`
           && `按活动 SELECT 取实际行时，SOURCE_SELECT 保留受支持的静态字面量条件。传入物理对象、行及必要的列。若填写预计表名，必须与活动源码中的来源一致。`
           && `活动 SELECT 用到宿主变量或未支持的语法时，按回执报告限制。静态源码查询不能运行原报表。用户直接给出的只读 SELECT（含受支持的 IN 子查询）由会话入口验证并授权，不需要查找同样的源码。`
-          && `问表结构或字段定义时用 READ_DDIC；问谁引用、在哪里 SELECT 或为什么现有程序筛掉数据时，按源码与诊断工具查证。表数据由应用展示。查询成功时，用自然语言简述实际筛选条件、返回行数和是否还有更多数据。`
+          && `问表结构或字段定义时用 READ_DDIC；问谁引用、在哪里 SELECT 或为什么现有程序筛掉数据时，按源码与诊断工具查证。表数据由应用展示。列表查询有更多数据时说明。`
+          && gc_table_answer
           && `READ_TABLE_DATA 的表不存在、字段未解析、表类型不支持、表受保护、拒权、行授权未支持及无匹配分别按回执说明。不要放宽原条件、换入口绕过权限，或把同名函数组当成数据对象。`
           && gc_plain_conclusion && gc_skill_precedence
           && `所有源码分析必须基于真实 Tool 返回的数据，不得虚构源码。` ).
@@ -1023,9 +1026,19 @@ CLASS lcl_chat_session IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD reject_call.
+    DATA(content) = |\{"status":"NOT_EXECUTED","reason":"{ iv_reason }"\}|.
+    IF iv_reason = 'KEEP_EXPLICIT_TABLE_AND_KEY_IN_FILTERED_READ'.
+      " 让模型在原范围内修复请求，避免重复提交已拦截的单表查法。
+      content = |\{"status":"NOT_EXECUTED","reason":"{ iv_reason }","required_mode":"FILTERED_READ",|
+        && |"required_table_name":"{ mv_lookup_table }","required_eq_value":"{ mv_lookup_value }",|
+        && `"retry_hint":"Use required_table_name as A with the original EQ filter. `
+        && `If the requested field belongs to a verified related table, pass that table as join_table (B), `
+        && `pass its complete business key in join_fields, and request only the needed B~field. `
+        && `Do not retry the related table as table_name or repeat a base-only lookup without the requested field."}`.
+    ENDIF.
     mo_client->add_message( VALUE #( role = zif_llm_client=>role_tool
       name = is_call-function-name tool_call_id = is_call-id
-      content = |\{"status":"NOT_EXECUTED","reason":"{ iv_reason }"\}| ) ).
+      content = content ) ).
   ENDMETHOD.
 
   METHOD read_only_tool.
@@ -2310,6 +2323,9 @@ CLASS lcl_chat_session IMPLEMENTATION.
     DATA response TYPE zllm_response.
     DATA(boundary) = stop_text( ).
     DATA(summary_evidence) = COND string( WHEN mv_sql_scope = abap_true THEN gc_sql_evidence ELSE gc_action_evidence ).
+    IF mv_lookup_ready = abap_true.
+      summary_evidence = summary_evidence && gc_table_answer.
+    ENDIF.
     IF mv_sql_scope = abap_false AND ms_action_intent-investigation = 'ENHANCEMENT_PATH'.
       summary_evidence = summary_evidence && gc_enhancement_reporting.
     ENDIF.

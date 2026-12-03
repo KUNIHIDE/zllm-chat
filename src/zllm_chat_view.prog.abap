@@ -91,9 +91,12 @@ CLASS lcl_chat_view DEFINITION FINAL CREATE PRIVATE.
       IMPORTING is_range TYPE ty_history_range
       RETURNING VALUE(rv_html) TYPE string.
 
+    CLASS-METHODS tool_chain
+      IMPORTING it_rounds TYPE string_table
+                iv_requests TYPE i
+      RETURNING VALUE(rv_html) TYPE string.
     CLASS-METHODS tool_round
-      IMPORTING is_message TYPE zllm_msg
-                iv_round   TYPE i
+      IMPORTING is_message TYPE zllm_msg iv_round TYPE i
       RETURNING VALUE(rv_html) TYPE string.
     CLASS-METHODS table_data_result
       IMPORTING iv_content TYPE string
@@ -424,30 +427,38 @@ CLASS lcl_chat_view IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD history.
-    DATA lv_round TYPE i.
+    DATA lv_requests TYPE i.
     DATA lv_bubble TYPE string.
     DATA lv_content TYPE string.
     DATA lv_role TYPE string.
+    DATA lv_turn_html TYPE string.
+    DATA lt_rounds TYPE string_table.
     FIELD-SYMBOLS <message> LIKE LINE OF it_messages.
 
     LOOP AT it_messages ASSIGNING <message> FROM is_range-first TO is_range-last.
       CASE <message>-role.
         WHEN zif_llm_client=>role_user.
-          " 每次遇到新的用户问题，下一批工具请求重新从第 1 轮计数。
-          CLEAR lv_round.
+          rv_html = rv_html && tool_chain( it_rounds = lt_rounds iv_requests = lv_requests ) && lv_turn_html.
+          CLEAR: lv_requests, lt_rounds, lv_turn_html.
           lv_content = escape_text( iv_text = <message>-content ).
           lv_bubble = '<div class="msg msgUser"><div class="role">YOU</div><div class="bubble bubbleUser">'.
+          rv_html = rv_html && lv_bubble && lv_content && '</div></div>'.
+          CONTINUE.
 
         WHEN zif_llm_client=>role_assistant.
           IF <message>-tool_calls IS NOT INITIAL.
-            " 同一条助手消息中的多个工具共用同一轮次。
-            ADD 1 TO lv_round.
-            rv_html = rv_html && tool_round( is_message = <message> iv_round = lv_round ).
+            lv_requests = lv_requests + lines( <message>-tool_calls ).
+            APPEND tool_round( is_message = <message> iv_round = lines( lt_rounds ) + 1 ) TO lt_rounds.
           ENDIF.
-          " 工具请求单独显示，只有可见正文才另生成回答气泡。
+          " 只有可见正文才生成回答气泡。
           FIND REGEX '[^[:space:]]' IN <message>-content.
           IF sy-subrc <> 0.
             CONTINUE.
+          ENDIF.
+          IF <message>-name = 'ZAI_HISTORY_QUERY'.
+            " 旧会话只保留查询摘要，隐藏没有返回数据的摘要。
+            FIND REGEX '。查询返回 [1-9][0-9]* 行。' IN <message>-content.
+            IF sy-subrc <> 0. CONTINUE. ENDIF.
           ENDIF.
           " 先让 PRE 保护模型原文的缩进，再按 Markdown 排版。SPAN 保留正文开头的换行。
           " 换行用字符引用穿过 HTML Viewer 的固定宽度传输行，与源码行号无关。
@@ -458,7 +469,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
 
         WHEN zif_llm_client=>role_tool.
           IF <message>-name = zcl_ai_tool_read_table_data=>gc_name.
-            rv_html = rv_html && table_data_result( <message>-content ).
+            lv_turn_html = lv_turn_html && table_data_result( <message>-content ).
           ENDIF.
           CONTINUE.
 
@@ -466,8 +477,9 @@ CLASS lcl_chat_view IMPLEMENTATION.
           " 系统消息留在框架历史中。
           CONTINUE.
       ENDCASE.
-      rv_html = rv_html && lv_bubble && lv_content && '</div></div>'.
+      lv_turn_html = lv_turn_html && lv_bubble && lv_content && '</div></div>'.
     ENDLOOP.
+    rv_html = rv_html && tool_chain( it_rounds = lt_rounds iv_requests = lv_requests ) && lv_turn_html.
     " 新会话已有一条内部系统消息，按可见内容判断是否给出输入提示。
     IF rv_html IS INITIAL.
       rv_html = '<div class="empty"><div>请输入问题开始对话。</div>'
@@ -477,105 +489,78 @@ CLASS lcl_chat_view IMPLEMENTATION.
 
   METHOD table_data_result.
     DATA result TYPE zcl_ai_tool_read_table_data=>ty_result.
-    DATA summary TYPE string.
-    DATA show_table TYPE abap_bool.
-    DATA invalid_result TYPE abap_bool.
     TRY.
         zcl_llm_common=>from_json( EXPORTING json = iv_content CHANGING data = result ).
       CATCH cx_root.
-        invalid_result = abap_true.
+        RETURN.
     ENDTRY.
-
-    CASE result-status.
-      WHEN 'OK' OR 'NO_ROWS'.
-        DATA(column_count) = lines( result-columns ).
-        DATA(row_count) = lines( result-rows ).
-        IF column_count = 0 OR ( result-status = 'OK' AND row_count = 0 )
-          OR ( result-status = 'NO_ROWS' AND ( row_count > 0 OR result-more_rows = abap_true ) ).
-          invalid_result = abap_true.
-        ENDIF.
-        LOOP AT result-rows ASSIGNING FIELD-SYMBOL(<row>).
-          IF lines( <row>-cells ) <> column_count.
-            invalid_result = abap_true.
-            EXIT.
-          ENDIF.
-        ENDLOOP.
-        show_table = abap_true.
-        summary = |已返回 { row_count } 行。|.
-        IF result-more_rows = abap_true. summary = summary && '还有更多符合条件的行。'. ENDIF.
-      WHEN OTHERS.
-        summary = result-message.
-        IF summary IS INITIAL. summary = '表查询未完成。'. ENDIF.
-    ENDCASE.
-    IF invalid_result = abap_true.
-      summary = '表查询结果格式异常，无法显示数据。'.
-      CLEAR show_table.
-    ENDIF.
+    CHECK result-status = 'OK' AND result-columns IS NOT INITIAL AND result-rows IS NOT INITIAL.
+    DATA(column_count) = lines( result-columns ).
+    LOOP AT result-rows ASSIGNING FIELD-SYMBOL(<row>).
+      IF lines( <row>-cells ) <> column_count. RETURN. ENDIF.
+    ENDLOOP.
+    DATA(summary) = |已返回 { lines( result-rows ) } 行。|.
+    IF result-more_rows = abap_true. summary = summary && '还有更多符合条件的行。'. ENDIF.
 
     DATA fragments TYPE string_table.
     APPEND '<div class="msg msgAi"><div class="role">SAP 表查询结果</div><div class="bubble bubbleAi tableDataResult">' TO fragments.
     APPEND |<div>{ escape_text( iv_text = summary ) }</div>| TO fragments.
-    IF show_table = abap_true.
-      IF result-mode = 'SOURCE_SELECT' AND result-physical_include IS NOT INITIAL AND result-line > 0.
-        DATA(source_note) = |活动源码 { result-physical_include }:{ result-line }|.
-        IF result-projection_limited = abap_true.
-          source_note = source_note && '。星号按获准字段展示。'.
-        ENDIF.
-        APPEND |<div>{ escape_text( iv_text = source_note ) }</div>| TO fragments.
-      ELSEIF result-mode = 'SELECT' AND result-projection_note IS NOT INITIAL.
-        " 通配列说明由查询工具生成，和返回行数分开显示。
-        APPEND |<div>{ escape_text( iv_text = result-projection_note ) }</div>| TO fragments.
+    IF result-mode = 'SOURCE_SELECT' AND result-physical_include IS NOT INITIAL AND result-line > 0.
+      DATA(source_note) = |活动源码 { result-physical_include }:{ result-line }|.
+      IF result-projection_limited = abap_true.
+        source_note = source_note && '。星号按获准字段展示。'.
       ENDIF.
-      " 直接生成原生表格，列与值依照工具回执中的顺序，不交给 Markdown 重新解析。
-      APPEND '<div class="replyTableWrap" role="region" aria-label="SAP 查询数据" tabindex="0">' TO fragments.
-      APPEND '<table class="replyTable"><thead><tr>' TO fragments.
-      LOOP AT result-columns ASSIGNING FIELD-SYMBOL(<column>).
-        DATA(label) = escape_text( iv_text = <column>-label iv_preserve_whitespace = abap_true ).
-        APPEND |<th scope="col"><pre class="tableDataText"><span>{ label }</span></pre></th>| TO fragments.
-      ENDLOOP.
-      APPEND '</tr></thead><tbody>' TO fragments.
-      LOOP AT result-rows ASSIGNING <row>.
-        APPEND '<tr>' TO fragments.
-        LOOP AT <row>-cells ASSIGNING FIELD-SYMBOL(<cell>).
-          IF <cell>-is_null = abap_true.
-            APPEND '<td><span class="tableDataNull" title="数据库 NULL">NULL</span></td>' TO fragments.
-          ELSE.
-            DATA(value) = escape_text( iv_text = <cell>-value iv_preserve_whitespace = abap_true ).
-            APPEND |<td><pre class="tableDataText"><span>{ value }</span></pre></td>| TO fragments.
-          ENDIF.
-        ENDLOOP.
-        APPEND '</tr>' TO fragments.
-      ENDLOOP.
-      APPEND '</tbody></table></div>' TO fragments.
+      APPEND |<div>{ escape_text( iv_text = source_note ) }</div>| TO fragments.
+    ELSEIF result-mode = 'SELECT' AND result-projection_note IS NOT INITIAL.
+      " 通配列说明由查询工具生成，和返回行数分开显示。
+      APPEND |<div>{ escape_text( iv_text = result-projection_note ) }</div>| TO fragments.
     ENDIF.
-    APPEND '</div></div>' TO fragments.
+    " 直接按工具回执的顺序输出列与值。
+    APPEND '<div class="replyTableWrap" role="region" aria-label="SAP 查询数据" tabindex="0">' TO fragments.
+    APPEND '<table class="replyTable"><thead><tr>' TO fragments.
+    LOOP AT result-columns ASSIGNING FIELD-SYMBOL(<column>).
+      DATA(label) = escape_text( iv_text = <column>-label iv_preserve_whitespace = abap_true ).
+      DATA(source_title) = COND string( WHEN <column>-source_table IS NOT INITIAL AND <column>-source_field IS NOT INITIAL
+        THEN | title="{ escape_text( iv_text = |{ <column>-source_table }.{ <column>-source_field }| ) }"| ).
+      APPEND |<th scope="col"{ source_title }><pre class="tableDataText"><span>{ label }</span></pre></th>| TO fragments.
+    ENDLOOP.
+    APPEND '</tr></thead><tbody>' TO fragments.
+    LOOP AT result-rows ASSIGNING <row>.
+      APPEND '<tr>' TO fragments.
+      LOOP AT <row>-cells ASSIGNING FIELD-SYMBOL(<cell>).
+        IF <cell>-is_null = abap_true.
+          APPEND '<td><span class="tableDataNull" title="数据库 NULL">NULL</span></td>' TO fragments.
+        ELSE.
+          DATA(value) = escape_text( iv_text = <cell>-value iv_preserve_whitespace = abap_true ).
+          APPEND |<td><pre class="tableDataText"><span>{ value }</span></pre></td>| TO fragments.
+        ENDIF.
+      ENDLOOP.
+      APPEND '</tr>' TO fragments.
+    ENDLOOP.
+    APPEND '</tbody></table></div></div></div>' TO fragments.
     CONCATENATE LINES OF fragments INTO rv_html.
   ENDMETHOD.
 
+  METHOD tool_chain.
+    CHECK it_rounds IS NOT INITIAL.
+    rv_html = '<div class="msg msgAi toolChain">'
+      && '<button type="button" aria-expanded="false" onclick="return toggleToolDetails(this)">'
+      && |工具调用链（{ lines( it_rounds ) } 轮，{ iv_requests } 项）</button>|
+      && '<div class="toolDetails" style="display:none" aria-hidden="true">'
+      && concat_lines_of( table = it_rounds ) && '</div></div>'.
+  ENDMETHOD.
+
   METHOD tool_round.
-    DATA lt_names TYPE string_table.
-    DATA lt_details TYPE string_table.
-    DATA lv_names TYPE string.
-    DATA lv_details TYPE string.
-    FIELD-SYMBOLS <call> LIKE LINE OF is_message-tool_calls.
-    LOOP AT is_message-tool_calls ASSIGNING <call>.
-      IF lt_details IS NOT INITIAL. APPEND `` TO lt_details. ENDIF.
-      APPEND <call>-function-name TO lt_names.
-      APPEND <call>-function-name TO lt_details.
-      " json_response 保留模型发出的原始参数，包括引号、换行以及 ABAP 字段符号。
-      APPEND COND string( WHEN <call>-function-json_response IS INITIAL THEN '（参数为空）'
-        ELSE <call>-function-json_response ) TO lt_details.
+    rv_html = |<div class="toolRound"><div class="toolRoundTitle">第 { iv_round } 轮工具请求</div>|.
+    LOOP AT is_message-tool_calls ASSIGNING FIELD-SYMBOL(<call>).
+      DATA(name) = escape_text( iv_text = <call>-function-name ).
+      DATA(parameters) = COND string( WHEN <call>-function-json_response IS INITIAL THEN '（参数为空）'
+        ELSE <call>-function-json_response ).
+      " 参数中的引号、空格和换行作为原文显示，保留行首换行。
+      rv_html = rv_html && |<div class="toolCall"><div class="toolCallName">{ name }</div>|
+        && |<pre class="toolArgs"><span>{ escape_text( iv_text = parameters iv_preserve_whitespace = abap_true ) }</span></pre></div>|.
     ENDLOOP.
-    CONCATENATE LINES OF lt_names INTO lv_names SEPARATED BY '、'.
-    CONCATENATE LINES OF lt_details INTO lv_details SEPARATED BY cl_abap_char_utilities=>newline.
-    rv_html = '<div class="msg msgAi"><div class="role">'
-      && |第 { iv_round } 轮工具请求|
-      && '</div><div class="bubble bubbleAi toolRound">'
-      && '<span class="toolNames">' && escape_text( iv_text = lv_names ) && '</span>'
-      && |<button type="button" aria-expanded="false" onclick="return toggleToolDetails(this)">参数（{ lines( lt_names ) }）</button>|
-      && '<textarea class="toolRaw" style="display:none" aria-hidden="true">'
-      && escape_text( iv_text = lv_details iv_line_break = '&#10;' )
-      && '</textarea></div></div>'.
+    rv_html = rv_html && '</div>'.
   ENDMETHOD.
 
   METHOD input_area.
@@ -804,9 +789,18 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '.msg{margin-bottom:16px;clear:both;}'
       && '.msgUser{text-align:right;}'
       && '.msgAi{text-align:left;}'
-      && '.toolRound button{margin-left:8px;cursor:pointer;padding:2px 6px;font-size:11px;}'
-      && '.toolNames{font-weight:bold;}'
-      && '.toolDetails{margin:6px 0 0;white-space:pre-wrap;word-wrap:break-word;overflow:auto;max-height:24em;}'
+      && '.toolChain{margin-bottom:10px;}'
+      && '.toolChain button{cursor:pointer;padding:4px 8px;font-size:12px;color:#465c77;'
+      && 'border:1px solid #cad5e2;border-radius:4px;background:#edf2f8;}'
+      && '.toolChain button:before{content:"+";display:inline-block;width:1em;}'
+      && '.toolChain button[aria-expanded="true"]:before{content:"−";}'
+      && '.toolDetails{margin:6px 0 0;overflow:auto;max-height:24em;max-width:64em;}'
+      && '.toolRound{margin:0 0 8px;border:1px solid #d8e2ee;background:#fff;}'
+      && '.toolRoundTitle{padding:5px 10px;background:#edf2f8;color:#344e6b;font-weight:bold;font-size:12px;}'
+      && '.toolCall{padding:7px 10px;}.toolCall+.toolCall{border-top:1px solid #e8edf3;}'
+      && '.toolCallName,.toolArgs{font-family:Consolas,"Courier New",monospace;font-size:12px;}'
+      && '.toolCallName{font-weight:bold;color:#263950;word-wrap:break-word;}'
+      && '.toolArgs{margin:3px 0 0;color:#4c5e72;white-space:pre-wrap;word-wrap:break-word;}'
       && '.role{font-size:11px;font-weight:bold;color:#6f7c90;margin-bottom:5px;}'
       && '.bubble{display:inline-block;max-width:82%;'
       && 'padding:11px 14px;border-radius:9px;'
@@ -1162,13 +1156,11 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '  try{form.submit();}finally{form.action="SAPEVENT:SEND";conversation.value="";}return false;'
       && '}'
       && 'function toggleToolDetails(button){'
-      && '  var host=button.parentNode,details=button.toolDetailsText;'
-      && '  if(details){host.removeChild(details);button.toolDetailsText=null;button.setAttribute("aria-expanded","false");return false;}'
-      && '  var data=host.getElementsByTagName("textarea")[0];if(!data){return false;}'
-      && '  var lines=data.value.replace(/\r\n?/g,"\n").split("\n");'
-      && '  details=document.createElement("pre");details.className="toolDetails";'
-      && '  for(var i=0;i<lines.length;i++){if(i){details.appendChild(document.createElement("br"));}details.appendChild(document.createTextNode(lines[i]));}'
-      && '  host.appendChild(details);button.toolDetailsText=details;button.setAttribute("aria-expanded","true");return false;'
+      && '  var details=button.parentNode.getElementsByTagName("div")[0];if(!details){return false;}'
+      && '  var open=button.getAttribute("aria-expanded")!=="true";'
+      && '  details.style.display=open?"block":"none";'
+      && '  details.setAttribute("aria-hidden",open?"false":"true");'
+      && '  button.setAttribute("aria-expanded",open?"true":"false");return false;'
       && '}'
       && 'function inputError(el,text){labelText(field("quickError"),text);fitChat();el.focus();return false;}'
       && 'function prepareSubmit(){'

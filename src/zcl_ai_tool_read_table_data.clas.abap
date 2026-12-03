@@ -30,6 +30,9 @@ CLASS zcl_ai_tool_read_table_data DEFINITION PUBLIC FINAL CREATE PUBLIC.
            END OF ty_input,
            BEGIN OF ty_result_column,
              label TYPE string,
+             source_table TYPE tabname,
+             source_field TYPE fieldname,
+             source_alias TYPE string,
            END OF ty_result_column,
            ty_result_columns TYPE STANDARD TABLE OF ty_result_column WITH EMPTY KEY,
            BEGIN OF ty_cell,
@@ -138,6 +141,7 @@ CLASS zcl_ai_tool_read_table_data DEFINITION PUBLIC FINAL CREATE PUBLIC.
     CLASS-METHODS preview IMPORTING input TYPE ty_input RETURNING VALUE(result) TYPE ty_result.
     CLASS-METHODS filtered_read IMPORTING input TYPE ty_input RETURNING VALUE(result) TYPE ty_result.
     CLASS-METHODS structured_ref IMPORTING name TYPE string sources TYPE ty_sources
+      allow_related_label TYPE abap_bool DEFAULT abap_false
       EXPORTING reference TYPE zcl_ai_table_select=>ty_ref error TYPE string.
     CLASS-METHODS structured_literal IMPORTING value TYPE string field TYPE dfies
       EXPORTING literal TYPE string error TYPE string.
@@ -169,7 +173,8 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
     description-description = `Number of rows requested, from 1 to 100. Use 0 for the default of 50.`.
     APPEND description TO result-parameters-descriptions.
     description-fieldname = 'columns'.
-    description-description = `FILTERED_READ projection. Technical names or exact DDIC labels. A~field means base table, B~field means joined table. Empty uses default columns for a single table.`.
+    description-description = `FILTERED_READ projection. Technical names or exact DDIC labels. A~field means base table, B~field means joined table. ` &&
+      `An unqualified label can use the joined table only when the base table has no match. Empty uses default columns for a single table.`.
     APPEND description TO result-parameters-descriptions.
     description-fieldname = 'filters'.
     description-description = `FILTERED_READ AND conditions. op is EQ, NE, LT, LE, GT, GE, IN, CONTAINS, LIKE or NOT_LIKE. Use values for IN. Other values are strings. CONTAINS takes plain text. LIKE takes a SQL pattern.`.
@@ -361,7 +366,8 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
     ENDIF.
 
     LOOP AT input-columns INTO DATA(requested).
-      structured_ref( EXPORTING name = requested sources = sources IMPORTING reference = DATA(column) error = DATA(issue) ).
+      structured_ref( EXPORTING name = requested sources = sources allow_related_label = abap_true
+                      IMPORTING reference = DATA(column) error = DATA(issue) ).
       IF issue IS NOT INITIAL. result-status = 'FIELD_UNRESOLVED'. result-message = issue. RETURN. ENDIF.
       IF NOT line_exists( plan-columns[ ref = column ] ).
         APPEND VALUE #( ref = column ) TO plan-columns.
@@ -469,14 +475,21 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
     resolve_user_field( EXPORTING label = label source = source
       IMPORTING field_name = reference-field_name error = error match_status = DATA(match_status) ).
     IF explicit = abap_false AND match_status = 'NO_MATCH' AND lines( sources ) = 2.
-      " 仅当未限定的技术字段名直接存在于右表时回退，中文标签应明确限定来源。
       DATA(related) = sources[ 2 ].
       DATA(technical) = to_upper( condense( label ) ).
+      " 筛选仅沿用原有的技术字段回退；只有返回列可按已关联表的描述匹配。
       IF strlen( technical ) <= 30 AND technical CO gc_identifier_chars
         AND line_exists( related-fields[ fieldname = technical ] ).
         reference-field_name = technical.
         qualifier = related-alias.
         CLEAR error.
+      ELSEIF allow_related_label = abap_true.
+        resolve_user_field( EXPORTING label = label source = related
+          IMPORTING field_name = reference-field_name error = error match_status = DATA(related_status) ).
+        qualifier = related-alias.
+        IF related_status = 'NO_MATCH'.
+          error = |表 { source-name } 和 { related-name } 中没有匹配的可查询字段。请指定技术字段名。|.
+        ENDIF.
       ENDIF.
     ENDIF.
     reference-qualifier = qualifier.
@@ -1077,7 +1090,9 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
           ENDIF.
           IF selection-aggregate = 'AVG'. has_average = abap_true. ENDIF.
           APPEND column TO fields.
-          APPEND VALUE #( label = label ) TO columns.
+          " 直接使用实际投影绑定的 DDIC 字段，保留用户别名与聚合标题。
+          APPEND VALUE #( label = label source_table = column-table_name source_field = column-field_name
+            source_alias = COND #( WHEN column-field_name IS NOT INITIAL THEN sources[ column-source_index ]-alias ) ) TO columns.
           APPEND |{ column-expression } AS C{ position }| TO projected.
           IF selection-aggregate = 'COUNT'.
             APPEND |' ' AS N{ position }| TO projected.
