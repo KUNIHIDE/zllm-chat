@@ -8,7 +8,20 @@ CLASS zcl_ai_tool_query_adt DEFINITION PUBLIC FINAL CREATE PUBLIC.
              package_name TYPE string,
              start_line TYPE i,
              max_results TYPE i,
+             node_kind TYPE string,
+             after_name TYPE string,
              message_number TYPE string,
+             owner_program TYPE string,
+             language TYPE string,
+             text_category TYPE string,
+             text_key TYPE string,
+             message_detail TYPE string,
+             message_v1 TYPE string,
+             message_v2 TYPE string,
+             message_v3 TYPE string,
+             message_v4 TYPE string,
+             screen_number TYPE string,
+             gui_status TYPE string,
            END OF ty_input,
            BEGIN OF ty_main_program,
              name TYPE string,
@@ -35,9 +48,13 @@ CLASS zcl_ai_tool_query_adt DEFINITION PUBLIC FINAL CREATE PUBLIC.
              source_page TYPE zcl_ai_adt_reader=>ty_source_page,
              syntax TYPE zcl_ai_syntax_check=>ty_result,
              components TYPE zcl_ai_adt_reader=>ty_components,
+             structure TYPE zcl_ai_repo_structure=>ty_result,
+             next_request TYPE ty_input,
              main_programs TYPE STANDARD TABLE OF ty_main_program WITH EMPTY KEY,
              message_number TYPE string,
              short_text TYPE string,
+             repository_text TYPE zcl_ai_repo_text_reader=>ty_text_result,
+             dynpro TYPE zcl_ai_dynpro_reader=>ty_result,
            END OF ty_result.
     CLASS-METHODS operations RETURNING VALUE(result) TYPE ty_operations.
   PRIVATE SECTION.
@@ -52,7 +69,7 @@ CLASS zcl_ai_tool_query_adt IMPLEMENTATION.
   METHOD operations.
     result = VALUE #(
       ( operation = 'CAPABILITIES' query_purpose = 'List available QUERY_ADT operations' evidence_source = 'ZAI_QUERY_CATALOG' )
-      ( operation = 'OBJECT_INFO' object_types = 'PROG INCL CLAS INTF FUNC METH TRAN DEVC TABL DTEL DOMA or empty'
+      ( operation = 'OBJECT_INFO' object_types = 'PROG INCL CLAS INTF FUGR FUNC METH TRAN DEVC TABL DTEL DOMA or empty'
         query_purpose = 'Resolve an exact repository identity and package; transactions include the entry' evidence_source = 'SAP_REPOSITORY_AND_ADT' )
       ( operation = 'OBJECT_SEARCH' object_types = 'PROG INCL CLAS INTF DEVC TABL DTEL DOMA or empty'
         query_purpose = 'Find objects by exact name or a prefix followed by *' evidence_source = 'ADT_OBJECT_SEARCH' )
@@ -60,12 +77,18 @@ CLASS zcl_ai_tool_query_adt IMPLEMENTATION.
         query_purpose = 'List direct visible directory entries in one package' evidence_source = 'ADT_PACKAGE_AND_TADIR' )
       ( operation = 'ACTIVE_SOURCE' object_types = 'PROG INCL CLAS INTF FUNC'
         query_purpose = 'Read a page of the active ADT source document' evidence_source = 'ADT_ACTIVE_SOURCE_DOCUMENT' )
-      ( operation = 'OBJECT_STRUCTURE' object_types = 'CLAS INTF'
-        query_purpose = 'List directly declared components in a class or interface' evidence_source = 'ADT_ACTIVE_OBJECT_STRUCTURE' )
+      ( operation = 'OBJECT_STRUCTURE' object_types = 'CLAS INTF FUGR PROG'
+        query_purpose = 'List class/interface declarations or one page of verified function-group/program members' evidence_source = 'ACTIVE_REPOSITORY_STRUCTURE' )
       ( operation = 'INCLUDE_CONTEXT' object_types = 'INCL'
         query_purpose = 'Find visible main programs using a physical Include' evidence_source = 'ADT_INCLUDE_METADATA_AND_D010INC' )
+      ( operation = 'PROGRAM_TEXT' object_types = 'PROG INCL'
+        query_purpose = 'Read an active program text pool by host, language, category and optional key' evidence_source = 'SAP_ACTIVE_TEXTPOOL' )
       ( operation = 'MESSAGE_TEXT' object_types = 'MSAG'
-        query_purpose = 'Read one short message text by exact message class and three-digit number' evidence_source = 'ADT_ACTIVE_MESSAGE_CLASS' )
+        query_purpose = 'Read SE91 short text or long documentation by message class and three-digit number' evidence_source = 'ADT_ACTIVE_MESSAGE_CLASS_OR_T100_DOCU' )
+      ( operation = 'SCREEN_DETAILS' object_types = 'PROG'
+        query_purpose = 'Read active classic screen elements, flow logic and verified ABAP module locations' evidence_source = 'ACTIVE_DYNPRO' )
+      ( operation = 'GUI_STATUS' object_types = 'PROG'
+        query_purpose = 'Read the active function codes and assigned keys for one exact GUI status' evidence_source = 'ACTIVE_GUI_STATUS' )
       ( operation = 'CHECK_SYNTAX' object_types = 'PROG INCL CLAS METH'
         query_purpose = 'Check the syntax of the saved active object' evidence_source = 'ADT_ACTIVE_SYNTAX_CHECK' ) ).
   ENDMETHOD.
@@ -75,7 +98,7 @@ CLASS zcl_ai_tool_query_adt IMPLEMENTATION.
     DATA desc TYPE zif_llm_tool_parser=>def_description.
     result-name = 'QUERY_ADT'.
     result-type = zif_llm_tool=>type_function.
-    result-description = 'Read-only ADT repository queries. Use it for ADT requests, package contents, class or interface structure, Include contexts, or to list its capabilities. Specialized ZAI tools remain the default for their tasks.'.
+    result-description = 'Read-only SAP repository queries. Use it for ADT requests, package contents, class/interface/function-group/program structure, and Include contexts.'.
     result-parameters-data_desc ?= cl_abap_typedescr=>describe_by_data( input ).
     desc-fieldname = 'operation'.
     LOOP AT operations( ) INTO DATA(item).
@@ -84,9 +107,15 @@ CLASS zcl_ai_tool_query_adt IMPLEMENTATION.
     ENDLOOP.
     APPEND desc TO result-parameters-descriptions.
     desc-fieldname = 'object_type'.
-    desc-description = `Use CLAS or INTF for OBJECT_STRUCTURE, INCL for INCLUDE_CONTEXT, and PROG/INCL/CLAS/INTF/FUNC for ACTIVE_SOURCE. ` &&
-      `Use MSAG for MESSAGE_TEXT. For PACKAGE_CONTENTS accept an optional repository type such as CLAS. ` &&
+    desc-description = `CLAS/INTF/FUGR/PROG for OBJECT_STRUCTURE, INCL for INCLUDE_CONTEXT, PROG/INCL for PROGRAM_TEXT, and PROG/INCL/CLAS/INTF/FUNC for ACTIVE_SOURCE. ` &&
+      `Use MSAG for MESSAGE_TEXT and PROG for SCREEN_DETAILS or GUI_STATUS. For PACKAGE_CONTENTS accept an optional repository type such as CLAS. ` &&
       `Leave empty for CAPABILITIES or automatic object identity/search.`.
+    APPEND desc TO result-parameters-descriptions.
+    desc-fieldname = 'node_kind'.
+    desc-description = 'Only for FUGR/PROG OBJECT_STRUCTURE. FUNCTION (FUGR only), INCLUDE or SCREEN. Defaults to FUNCTION for FUGR and INCLUDE for PROG.'.
+    APPEND desc TO result-parameters-descriptions.
+    desc-fieldname = 'after_name'.
+    desc-description = 'Only for FUGR/PROG OBJECT_STRUCTURE. Copy next_request.after_name from the last page, or leave empty for the first page.'.
     APPEND desc TO result-parameters-descriptions.
     desc-fieldname = 'object_name'. desc-description = 'Exact object or package name. OBJECT_SEARCH also accepts at least three leading characters followed by one *. Leave empty for CAPABILITIES.'.
     APPEND desc TO result-parameters-descriptions.
@@ -95,10 +124,32 @@ CLASS zcl_ai_tool_query_adt IMPLEMENTATION.
     desc-fieldname = 'start_line'. desc-description = 'For ACTIVE_SOURCE, first ADT document line. Use 0 for the default (1) and for other operations.'.
     APPEND desc TO result-parameters-descriptions.
     desc-fieldname = 'max_results'.
-    desc-description = `0 selects the defaults. Up to 200 lines for ACTIVE_SOURCE, 40 entries for PACKAGE_CONTENTS, OBJECT_STRUCTURE and INCLUDE_CONTEXT. ` &&
-      `For PACKAGE_CONTENTS use the exact count requested within the supported limit and stop once the requested entries are returned. Use 0 for other operations.`.
+    desc-description = `0 selects the defaults. Up to 200 lines for ACTIVE_SOURCE or PROGRAM_TEXT, 40 entries for PACKAGE_CONTENTS, OBJECT_STRUCTURE and INCLUDE_CONTEXT. ` &&
+      `For SCREEN_DETAILS or GUI_STATUS bounds the returned lists. For PACKAGE_CONTENTS use the requested count and stop once it is met.`.
     APPEND desc TO result-parameters-descriptions.
     desc-fieldname = 'message_number'. desc-description = 'Only for MESSAGE_TEXT. Use exactly three digits, e.g. 001. Leave empty for other operations.'.
+    APPEND desc TO result-parameters-descriptions.
+    desc-fieldname = 'owner_program'. desc-description = 'Optional exact host of an Include for PROGRAM_TEXT. Required when more than one host is visible.'.
+    APPEND desc TO result-parameters-descriptions.
+    desc-fieldname = 'language'. desc-description = 'Optional SAP or two-letter ISO language for PROGRAM_TEXT, MESSAGE_TEXT or GUI_STATUS. No translation fallback.'.
+    APPEND desc TO result-parameters-descriptions.
+    desc-fieldname = 'text_category'. desc-description = 'For PROGRAM_TEXT use SYMBOL, SELECTION, TITLE, LIST_HEADING, COLUMN_HEADING, a stored textpool ID, or empty for all.'.
+    APPEND desc TO result-parameters-descriptions.
+    desc-fieldname = 'text_key'. desc-description = 'Exact key for PROGRAM_TEXT, e.g. TEXT-001 or a selection parameter name. Leave empty for a category listing.'.
+    APPEND desc TO result-parameters-descriptions.
+    desc-fieldname = 'message_detail'. desc-description = 'For MESSAGE_TEXT use LONG for SE91 documentation, SHORT for exact-language short text, or empty for the original ADT short text.'.
+    APPEND desc TO result-parameters-descriptions.
+    desc-fieldname = 'message_v1'. desc-description = 'Optional actual first message value. Leave empty when the runtime value is unknown.'.
+    APPEND desc TO result-parameters-descriptions.
+    desc-fieldname = 'message_v2'. desc-description = 'Optional actual second message value. Leave empty when unknown.'.
+    APPEND desc TO result-parameters-descriptions.
+    desc-fieldname = 'message_v3'. desc-description = 'Optional actual third message value. Leave empty when unknown.'.
+    APPEND desc TO result-parameters-descriptions.
+    desc-fieldname = 'message_v4'. desc-description = 'Optional actual fourth message value. Leave empty when unknown.'.
+    APPEND desc TO result-parameters-descriptions.
+    desc-fieldname = 'screen_number'. desc-description = 'Only for SCREEN_DETAILS. Four-digit classic screen number, including leading zeroes, such as 0100.'.
+    APPEND desc TO result-parameters-descriptions.
+    desc-fieldname = 'gui_status'. desc-description = 'Only for GUI_STATUS. Exact active PF-STATUS name in the selected host program.'.
     APPEND desc TO result-parameters-descriptions.
   ENDMETHOD.
 
@@ -142,8 +193,57 @@ CLASS zcl_ai_tool_query_adt IMPLEMENTATION.
       result-message = 'Provide an object name, an optional exact package, and nonnegative limits.'. RETURN.
     ENDIF.
     result-object_type = kind. result-object_name = name. result-package_name = package_name.
+    IF operation = 'SCREEN_DETAILS' OR operation = 'GUI_STATUS'.
+      IF kind <> 'PROG' OR ( operation = 'SCREEN_DETAILS' AND input-gui_status IS NOT INITIAL )
+        OR ( operation = 'GUI_STATUS' AND input-screen_number IS NOT INITIAL ).
+        result-message = 'Use an exact PROG host and the matching screen or GUI status key.'. RETURN.
+      ENDIF.
+      IF operation = 'SCREEN_DETAILS'.
+        result-dynpro = zcl_ai_dynpro_reader=>read_screen( program_name = name package_name = package_name
+          screen_number = input-screen_number max_results = input-max_results ).
+      ELSE.
+        result-dynpro = zcl_ai_dynpro_reader=>read_status( program_name = name package_name = package_name
+          gui_status = input-gui_status language = input-language max_results = input-max_results ).
+      ENDIF.
+      result-status = result-dynpro-status.
+      result-message = result-dynpro-message.
+      result-package_name = result-dynpro-package_name.
+      result-evidence_basis = result-dynpro-evidence_basis.
+      result-limited = result-dynpro-limited.
+      RETURN.
+    ENDIF.
+    IF operation = 'PROGRAM_TEXT'.
+      result-repository_text = zcl_ai_repo_text_reader=>read_program_text( program_name = name object_type = kind
+        package_name = package_name owner_program = input-owner_program language = input-language
+        text_id = input-text_category text_key = input-text_key max_results = input-max_results ).
+      result-status = result-repository_text-status.
+      result-message = result-repository_text-message.
+      result-package_name = result-repository_text-package_name.
+      result-evidence_basis = result-repository_text-evidence_basis.
+      result-limited = result-repository_text-limited.
+      RETURN.
+    ENDIF.
     IF operation = 'MESSAGE_TEXT'.
-      read_message_text( EXPORTING message_number = input-message_number CHANGING result = result ).
+      DATA(detail) = to_upper( condense( input-message_detail ) ).
+      IF kind <> 'MSAG' OR ( detail IS NOT INITIAL AND detail <> 'SHORT' AND detail <> 'LONG' ).
+        result-message = 'Use MSAG and SHORT or LONG for a detailed message lookup.'. RETURN.
+      ENDIF.
+      IF detail IS INITIAL AND input-language IS INITIAL AND input-message_v1 IS INITIAL AND input-message_v2 IS INITIAL
+         AND input-message_v3 IS INITIAL AND input-message_v4 IS INITIAL.
+        read_message_text( EXPORTING message_number = input-message_number CHANGING result = result ).
+        RETURN.
+      ENDIF.
+      result-repository_text = zcl_ai_repo_text_reader=>read_message_long_text( message_class = name
+        message_number = input-message_number package_name = package_name language = input-language
+        message_v1 = input-message_v1 message_v2 = input-message_v2 message_v3 = input-message_v3 message_v4 = input-message_v4
+        include_long_text = CONV abap_bool( boolc( detail = 'LONG' ) ) ).
+      result-message_number = input-message_number.
+      result-status = result-repository_text-status.
+      result-message = result-repository_text-message.
+      result-package_name = result-repository_text-package_name.
+      result-evidence_basis = result-repository_text-evidence_basis.
+      result-short_text = result-repository_text-short_text.
+      result-limited = result-repository_text-limited.
       RETURN.
     ENDIF.
     DATA(lookup) = VALUE zcl_ai_repository=>ty_info_input( object_name = name object_type = kind package_name = package_name ).
@@ -174,7 +274,7 @@ CLASS zcl_ai_tool_query_adt IMPLEMENTATION.
     ENDIF.
 
     IF strlen( name ) > 40 OR name CN 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_/$'
-       OR ( operation = 'OBJECT_STRUCTURE' AND kind <> 'CLAS' AND kind <> 'INTF' )
+       OR ( operation = 'OBJECT_STRUCTURE' AND kind <> 'CLAS' AND kind <> 'INTF' AND kind <> 'FUGR' AND kind <> 'PROG' )
        OR ( operation = 'INCLUDE_CONTEXT' AND kind <> 'INCL' )
        OR ( operation = 'ACTIVE_SOURCE' AND kind <> 'CLAS' AND kind <> 'INTF' AND kind <> 'PROG' AND kind <> 'INCL' AND kind <> 'FUNC' )
        OR ( operation = 'ACTIVE_SOURCE' AND limit > 200 ) OR ( operation <> 'ACTIVE_SOURCE' AND limit > 40 ).
@@ -189,6 +289,19 @@ CLASS zcl_ai_tool_query_adt IMPLEMENTATION.
     TRY.
         CASE operation.
           WHEN 'OBJECT_STRUCTURE'.
+            IF kind = 'FUGR' OR kind = 'PROG'.
+              result-structure = zcl_ai_repo_structure=>read( root = identity-objects[ 1 ] package_name = package_name
+                node_kind = to_upper( condense( input-node_kind ) ) after_name = to_upper( condense( input-after_name ) ) page_size = limit ).
+              result-status = result-structure-status.
+              result-message = result-structure-message.
+              result-limited = result-structure-limited.
+              result-evidence_basis = 'ACTIVE_REPOSITORY_STRUCTURE'.
+              IF result-structure-next_after_name IS NOT INITIAL.
+                result-next_request = VALUE #( operation = operation object_type = kind object_name = name package_name = package_name
+                  node_kind = result-structure-node_kind after_name = result-structure-next_after_name max_results = limit ).
+              ENDIF.
+              RETURN.
+            ENDIF.
             DATA(structure) = zcl_ai_adt_reader=>read_structure( name = name kind = kind ).
             result-status = structure-status.
             IF structure-status = 'OK'.
@@ -215,7 +328,7 @@ CLASS zcl_ai_tool_query_adt IMPLEMENTATION.
             ENDIF.
         ENDCASE.
       CATCH cx_root.
-        CLEAR: result-components, result-main_programs, result-source_page, result-evidence_basis.
+        CLEAR: result-components, result-structure, result-next_request, result-main_programs, result-source_page, result-evidence_basis.
         result-status = 'ADT_UNAVAILABLE'.
     ENDTRY.
     IF result-message IS INITIAL.

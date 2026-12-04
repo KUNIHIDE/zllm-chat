@@ -2,7 +2,7 @@
 
 `ZLLM_CHAT` 是运行在 SAP GUI 中的 ABAP 开发助手。开发者通过事务 `ZAI` 提问，模型可以调用 SAP 工具读取活动源码、核实对象关系、查询运行诊断，再根据结果回答。已知运行基线为 SAP ECC 6.0、SAP_BASIS 7.40 SP03 和支持工具调用的 DeepSeek 模型。
 
-**迁移包已按 abapGit 原生格式整理，可在目标沙箱试装。** `src/` 包含 46 个应用对象的 88 个运行文件。首次部署时，先安装 JSON 库和 LLM 客户端，再导入应用并配置模型连接。新系统的导入、激活和 GUI 运行仍待验收。[安装与验收](docs/INSTALL.md) · [外部依赖与版本记录](docs/DEPENDENCIES.md)
+**迁移包已按 abapGit 原生格式整理，可在目标沙箱试装。** `src/` 包含 53 个应用对象的 105 个运行文件。首次部署时，先安装 JSON 库和 LLM 客户端，再导入应用并配置模型连接。新系统的导入、激活和 GUI 运行仍待验收。[安装与验收](docs/INSTALL.md) · [外部依赖与版本记录](docs/DEPENDENCIES.md)
 
 ## 工具
 
@@ -11,7 +11,10 @@
 | 读取、检索活动 ABAP 源码 | `READ_SOURCE`、`SEARCH_SOURCE` |
 | 查看 DDIC、对象元数据及静态调用关系 | `READ_DDIC`、`GET_OBJECT_INFO`、`FIND_REFERENCES`、`GET_CALL_HIERARCHY` |
 | 预览实际授权表数据、执行直接输入或活动源码中的受支持 SELECT | `READ_TABLE_DATA` |
-| 通过 ADT 查对象、包目录、活动源码、声明结构、Include 主程序、消息短文本和语法 | `QUERY_ADT` |
+| 读取订单长文本和指定接口日志消息 | `READ_BUSINESS_TEXT` |
+| 查 SAP 标准业务规则、操作前提和指定的 SAP Help 章节 | `SEARCH_SAP_DOCS` |
+| 核对采购订单项目的基于收货发票校验标志和当前收货 | `READ_PO_IV` |
+| 查对象、包目录、活动源码、函数组和程序成员、程序文本、消息、经典屏幕、GUI Status 和语法 | `QUERY_ADT` |
 | 定位增强及其实现 | `FIND_ENHANCEMENT`、`GET_ENHANCEMENT_INFO` |
 | 查询 Dump、应用日志、后台作业和传输请求 | `READ_DUMP`、`READ_APPLICATION_LOG`、`READ_JOB`、`READ_TRANSPORT` |
 | 核验当前账号在指定业务场景下的公司代码、工厂和销售组织权限 | `READ_ORG_AUTHORIZATIONS` |
@@ -19,6 +22,8 @@
 | 复演活动 SELECT 样例，追踪过滤并对照观测 | `REPLAY_SQL` |
 
 `GET_OBJECT_INFO` 可通过 ADT 按名称前缀（至少三个字符加尾部 `*`）查询程序、Include、类、接口、开发包以及表、结构、数据元素和域。开发包与 DDIC 对象也支持精确定位。工具核对当前用户权限和实际包归属，索引到达候选上限时返回覆盖提示。
+
+默认意图路由可从明确的业务故障或增强调查中推断一个标准 SAP GUI 事务候选，再用 `GET_OBJECT_INFO` 核对当前系统中的对象身份。用户指定的入口或渠道优先。候选查询计入当题工具预算，回答中应注明采用的入口假设。
 
 `QUERY_ADT` 可以直接接收仓库查询，也可为专用工具补查对象身份、声明和源码。用 `CAPABILITIES` 查看已注册的操作。工具按当前 SAP 会话执行，输入中的包范围会传给适用的后续查询。`READ_ORG_AUTHORIZATIONS` 按组织类型和已验证的业务场景核验当前用户权限。 [查询能力与调用示例](docs/ADT_QUERY_CAPABILITIES.md)
 
@@ -30,11 +35,15 @@
 | `ZLLM_CHAT_APP` | 发送、新会话、快捷操作与界面刷新 |
 | `ZLLM_CHAT_SESSION` | 模型选择、工具注册、会话历史与调用轮次 |
 | `ZLLM_CHAT_VIEW` | SAP GUI HTML Viewer、事件、表单与消息渲染 |
+| `ZAI_CHAT_ASYNC`、`ZCL_AI_CHAT_ASYNC_PIPE` | 同一 SAP 用户的后台会话、进度回传、技能快照和结果传输 |
+| `ZAI_USER_PREF` | 当前客户端和账号的字号偏好 |
 | `ZCL_AI_TOOL_*` | 工具参数、调用适配与返回结果 |
 | `ZCL_AI_REPOSITORY` 等服务类 | SAP 仓库查询、索引、诊断和分析 |
 | `ZCL_AI_ADT_READER` | 固定 ADT 请求、状态和 XML 解析 |
 
-应用迁移清单包括 36 个类、1 个报表、4 个 Include、1 个事务、2 张表和 2 个锁对象。屏幕、GUI 状态和文本池随主报表迁移。[逐对象文件及校验值](docs/OBJECTS.csv) · [可直接粘贴的导出名单](docs/EXPORT.md) · [技能管理](docs/SKILLS.md)
+应用迁移清单包括 45 个类、1 个函数组、1 个报表、4 个 Include、1 个事务、3 张表和 2 个锁对象。屏幕、GUI 状态和文本池随主报表迁移。[逐对象文件及校验值](docs/OBJECTS.csv) · [可直接粘贴的导出名单](docs/EXPORT.md) · [技能管理](docs/SKILLS.md)
+
+发送后可以继续编辑下一条草稿。执行状态显示在「新会话」按钮后，暂停、继续和失败重试使用独立按钮。当前请求结束后，草稿仍由用户手动发送。页首字号支持 85%、100%、115%、130% 和 150%，点击百分比恢复默认值。
 
 ## 每问的工具预算
 
@@ -58,3 +67,13 @@
 ## 后台作业组合查询
 
 `READ_JOB` 支持组合日期、ABAP 步骤程序、调度者和当前状态。结果回显筛选范围和匹配步骤。[使用和 SM37 对照](docs/READ_JOB.md)
+
+## 业务长文本和接口日志
+
+`READ_BUSINESS_TEXT` 可按业务单号或完整 SAPscript 技术键读取销售订单及采购订单的抬头和项目长文本，以及生产订单的抬头和工序长文本。它也可从 `ZCOMLOG` 和 `ZSRMLOG` 读取指定日志的返回类型与消息。[查询示例](docs/BUSINESS_TEXT.md)
+
+`SEARCH_SAP_DOCS` 可在业务排查需要标准规则时查阅官方资料。SAP ERP 6.0 EHP8 的销售范围、创建销售订单的初始录入，以及基于收货的发票校验已有精选章节。命中时返回英文原句、中文释义、官方链接和覆盖范围。单据与配置仍由 ED1 的只读工具核对。其他已登记主题可经 AstrBot 查询。用户指定受支持的 SAP Help 链接时，始终按原链接和参数读取。资料版本未知时会注明，精确版本结论需要对应的正文证据。[文档服务配置](docs/INSTALL.md#配置-sap-help-查询)
+
+`READ_PO_IV` 按订单和项目号在 ED1 核对采购订单显示权限、基于收货的发票校验标志及当前收货历史。已归档、不完整或无法解释的历史会标为证据不足。历史发票录入顺序需要该次实际凭证。
+
+SAP Note 只作为公开 SAP Help 正文中的提示。需要说明时保留正文中可核实的编号，注明全文、修正内容和适用性未查证。文档工具不发起 SAP Note 在线查询，回答不附 SAP Note 链接。

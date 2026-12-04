@@ -23,6 +23,7 @@ ENDCLASS.
 
 DATA go_html TYPE REF TO cl_gui_html_viewer.
 DATA go_events TYPE REF TO lcl_event_receiver.
+DATA gv_view_revision TYPE i.
 
 INCLUDE zllm_chat_session.
 INCLUDE zllm_chat_store.
@@ -33,6 +34,7 @@ DATA go_app TYPE REF TO lcl_chat_app.
 
 CLASS lcl_event_receiver IMPLEMENTATION.
   METHOD on_sapevent.
+    CHECK go_app IS BOUND.
     DATA lv_program TYPE string.
     DATA lv_prompt TYPE string.
     DATA lv_error TYPE string.
@@ -42,6 +44,10 @@ CLASS lcl_event_receiver IMPLEMENTATION.
     DATA lv_skill_payload TYPE string.
     DATA lv_skill_etag TYPE string.
     DATA lv_encoded TYPE string.
+    DATA lv_view_token TYPE string.
+    DATA lv_ticket TYPE string.
+    DATA lv_font_value TYPE string.
+    DATA lv_font_scale TYPE i.
     lv_action = action.
     " 先解码完整的 POST 数据，再将动作和正文交给应用层。
     IF lv_action = 'SEND'.
@@ -71,8 +77,23 @@ CLASS lcl_event_receiver IMPLEMENTATION.
         ENDIF.
       ENDIF.
     ENDIF.
+    IF postdata IS NOT INITIAL.
+      PERFORM get_post_value USING postdata `view_token` CHANGING lv_view_token.
+    ENDIF.
+    IF lv_action = 'SEND' OR lv_action = 'Q1' OR lv_action = 'Q2' OR lv_action = 'Q3'
+       OR lv_action = 'RUN_POLL' OR lv_action = 'RUN_RETRY' OR lv_action = 'RUN_CONTINUE'
+       OR lv_action = 'RUN_FINISH' OR lv_action = 'FONT_SCALE'.
+      PERFORM get_post_value USING postdata `send_ticket` CHANGING lv_ticket.
+    ENDIF.
+    IF lv_action = 'FONT_SCALE'.
+      PERFORM get_post_value USING postdata `font_scale` CHANGING lv_font_value.
+      IF strlen( lv_font_value ) BETWEEN 2 AND 3 AND lv_font_value CO '0123456789'.
+        lv_font_scale = lv_font_value.
+      ENDIF.
+    ENDIF.
     go_app->on_action( iv_action = lv_action iv_program = lv_program iv_prompt = lv_prompt iv_error = lv_error
-      iv_draft_action = lv_draft_action iv_session_id = lv_session_id iv_skill_payload = lv_skill_payload iv_skill_etag = lv_skill_etag ).
+      iv_draft_action = lv_draft_action iv_session_id = lv_session_id iv_skill_payload = lv_skill_payload iv_skill_etag = lv_skill_etag
+      iv_view_token = lv_view_token iv_ticket = lv_ticket iv_font_scale = lv_font_scale ).
   ENDMETHOD.
 ENDCLASS.
 
@@ -156,17 +177,21 @@ FORM open_view CHANGING cv_error TYPE string.
 ENDFORM.
 
 FORM display_view USING it_messages TYPE zllm_msgs iv_session_no TYPE i iv_status TYPE string
-                        iv_registered_tools TYPE string is_history TYPE lcl_chat_view=>ty_history_options
+                        iv_registered_tools TYPE string is_history TYPE lcl_chat_view=>ty_history_options iv_patch TYPE string
                   CHANGING cv_error TYPE string.
   DATA lv_html TYPE string.
   DATA lt_html TYPE w3htmltab.
   DATA lv_html_url TYPE c LENGTH 255.
-  lv_html = lcl_chat_view=>build_page(
-    it_messages   = it_messages
-    iv_session_no = iv_session_no
-    iv_status     = iv_status
-      iv_registered_tools = iv_registered_tools
-      is_history = is_history ).
+  IF iv_patch IS INITIAL.
+    CLEAR gv_view_revision.
+    lv_html = lcl_chat_view=>build_page( it_messages = it_messages iv_session_no = iv_session_no iv_status = iv_status
+      iv_registered_tools = iv_registered_tools is_history = is_history ).
+  ELSE.
+    ADD 1 TO gv_view_revision.
+    lv_html = lcl_chat_view=>build_update( it_messages = it_messages iv_session_no = iv_session_no iv_status = iv_status
+      iv_registered_tools = iv_registered_tools is_history = is_history iv_patch = iv_patch iv_revision = gv_view_revision ).
+  ENDIF.
+  IF lv_html IS INITIAL. cv_error = '无法生成页面更新。'. RETURN. ENDIF.
 
   CLEAR lt_html.
 
@@ -204,11 +229,12 @@ FORM display_view USING it_messages TYPE zllm_msgs iv_session_no TYPE i iv_statu
 
   ENDIF.
 
-  CALL METHOD go_html->show_url
-    EXPORTING
-      url = lv_html_url
-    EXCEPTIONS
-      OTHERS = 1.
+  IF iv_patch IS INITIAL.
+    CALL METHOD go_html->show_url EXPORTING url = lv_html_url EXCEPTIONS OTHERS = 1.
+  ELSE.
+    " 更新隐藏传输帧，保留父页中仍在编辑的输入控件。
+    CALL METHOD go_html->show_url EXPORTING url = lv_html_url frame = 'chatUpdateFrame' EXCEPTIONS OTHERS = 1.
+  ENDIF.
 
   IF sy-subrc = 0.
     CALL METHOD cl_gui_cfw=>flush EXCEPTIONS OTHERS = 1.

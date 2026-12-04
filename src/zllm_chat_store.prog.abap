@@ -20,6 +20,8 @@ CLASS lcl_chat_store DEFINITION FINAL CREATE PRIVATE.
       EXPORTING es_entry TYPE ty_entry ev_error TYPE string.
     CLASS-METHODS set_selected_skills IMPORTING is_entry TYPE ty_entry it_names TYPE lcl_chat_session=>ty_skill_names
       EXPORTING es_entry TYPE ty_entry ev_error TYPE string.
+    CLASS-METHODS get_font_scale RETURNING VALUE(rv_scale) TYPE i.
+    CLASS-METHODS save_font_scale IMPORTING iv_scale TYPE i RETURNING VALUE(rv_error) TYPE string.
 
   PRIVATE SECTION.
     TYPES: BEGIN OF ty_key,
@@ -66,6 +68,8 @@ CLASS lcl_chat_store DEFINITION FINAL CREATE PRIVATE.
     CONSTANTS gc_max_saved TYPE i VALUE 20.
     CONSTANTS gc_max_pinned TYPE i VALUE 10.
     CONSTANTS gc_conflict TYPE string VALUE '会话已在其他窗口更新或删除。请重新打开，或将本窗口内容另存为新会话。'.
+    CONSTANTS gc_default_font_scale TYPE i VALUE 100.
+    CONSTANTS gc_font_connection TYPE dbcon-con_name VALUE 'R/3*ZAIFONT'.
 
     CLASS-METHODS read_header IMPORTING iv_id TYPE sysuuid_c32 RETURNING VALUE(rs_entry) TYPE ty_entry
       RAISING cx_sy_open_sql_db.
@@ -80,9 +84,53 @@ CLASS lcl_chat_store DEFINITION FINAL CREATE PRIVATE.
     CLASS-METHODS lock_owner IMPORTING iv_mode TYPE enqmode RETURNING VALUE(rv_error) TYPE string.
     CLASS-METHODS unlock_owner IMPORTING iv_mode TYPE enqmode.
     CLASS-METHODS finish_write IMPORTING iv_error TYPE string.
+    CLASS-METHODS valid_font_scale IMPORTING iv_scale TYPE i RETURNING VALUE(rv_valid) TYPE abap_bool.
 ENDCLASS.
 
 CLASS lcl_chat_store IMPLEMENTATION.
+  METHOD get_font_scale.
+    rv_scale = gc_default_font_scale.
+    TRY.
+        DATA stored_scale TYPE zai_user_pref-font_scale.
+        SELECT SINGLE font_scale FROM zai_user_pref INTO stored_scale WHERE uname = sy-uname.
+        IF sy-subrc = 0 AND valid_font_scale( stored_scale ) = abap_true.
+          rv_scale = stored_scale.
+        ENDIF.
+      CATCH cx_sy_open_sql_db.
+        rv_scale = gc_default_font_scale.
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD save_font_scale.
+    IF valid_font_scale( iv_scale ) = abap_false.
+      rv_error = '字号设置无效。'.
+      RETURN.
+    ENDIF.
+    DATA(row) = VALUE zai_user_pref( mandt = sy-mandt uname = sy-uname font_scale = iv_scale ).
+    rv_error = '无法保存字号设置，请重试。'.
+    TRY.
+        " 只在字号专用连接提交这条个人设置，保留调用者的 SAP LUW。
+        MODIFY zai_user_pref CONNECTION (gc_font_connection) FROM row.
+        IF sy-subrc = 0.
+          COMMIT CONNECTION (gc_font_connection).
+          CLEAR rv_error.
+        ELSE.
+          ROLLBACK CONNECTION (gc_font_connection).
+        ENDIF.
+      CATCH cx_sy_open_sql_db.
+        TRY.
+            ROLLBACK CONNECTION (gc_font_connection).
+          CATCH cx_sy_open_sql_db.
+            RETURN.
+        ENDTRY.
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD valid_font_scale.
+    rv_valid = boolc( iv_scale = 85 OR iv_scale = gc_default_font_scale OR iv_scale = 115
+                      OR iv_scale = 130 OR iv_scale = 150 ).
+  ENDMETHOD.
+
   METHOD read_page.
     CLEAR: et_entries, ev_error.
     TRY.

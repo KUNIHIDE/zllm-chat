@@ -20,11 +20,13 @@ CLASS zcl_ai_tool_get_obj_info IMPLEMENTATION.
     result-type = zif_llm_tool=>type_function.
     result-description = 'Resolve an exact SAP transaction code or repository object, including its package. '
       && 'ADT supplements name-prefix search and package or Dictionary identity. It searches repository metadata, not table rows. '
-      && 'For direct dialog and report transactions, source_target identifies the readable entry program.'.
+      && 'For direct dialog and report transactions or an exact function group (FUGR), source_target identifies the readable entry program or function pool.'.
     result-parameters-data_desc ?= cl_abap_typedescr=>describe_by_data( input ).
     desc-fieldname = 'object_name'. desc-description = 'Exact identifier, or for ADT name search a prefix of at least three characters followed by one *. Methods require CLASS=>METHOD or CLASS=>INTERFACE~METHOD.'.
     APPEND desc TO result-parameters-descriptions.
-    desc-fieldname = 'object_type'. desc-description = 'For exact lookups: TRAN (alias TCODE), PROG, INCL, CLAS, INTF, METH, FUNC, DEVC, TABL, DTEL, DOMA, or empty. For prefix search: PROG, INCL, CLAS, INTF, DEVC, TABL, DTEL, DOMA, or empty.'.
+    desc-fieldname = 'object_type'.
+    desc-description = 'For exact lookups: TRAN (alias TCODE), PROG, INCL, CLAS, INTF, METH, FUGR (function group), FUNC (function module), DEVC, TABL, DTEL, DOMA, or empty.'
+      && ' For prefix search: PROG, INCL, CLAS, INTF, DEVC, TABL, DTEL, DOMA, or empty.'.
     APPEND desc TO result-parameters-descriptions.
     desc-fieldname = 'package_name'. desc-description = 'Exact package only. Use an empty string for unrestricted package scope.'.
     APPEND desc TO result-parameters-descriptions.

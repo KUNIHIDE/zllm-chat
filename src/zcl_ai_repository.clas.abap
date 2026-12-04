@@ -246,6 +246,8 @@ CLASS zcl_ai_repository DEFINITION
     CLASS-METHODS directory_entry IMPORTING kind TYPE tadir-object name TYPE tadir-obj_name RETURNING VALUE(key) TYPE tadir.
     METHODS describe_object IMPORTING kind TYPE string name TYPE string package_name TYPE string
                             RETURNING VALUE(info) TYPE ty_object_info.
+    METHODS describe_function_group IMPORTING name TYPE string package_name TYPE string
+                                    RETURNING VALUE(info) TYPE ty_object_info.
     METHODS describe_transaction IMPORTING name TYPE string package_name TYPE string
                                  RETURNING VALUE(info) TYPE ty_object_info.
     METHODS search_adt_objects IMPORTING name TYPE string kind TYPE string package_name TYPE string
@@ -1143,6 +1145,7 @@ ENDMETHOD.
   METHOD visible_program_owner.
     DATA: resolved TYPE tadir, secu TYPE trdir-secu, owner TYPE tadir-obj_name,
           enhanced TYPE STANDARD TABLE OF enhname WITH EMPTY KEY, independent TYPE tadir-obj_name.
+    CHECK zcl_ai_tool_search_sap_docs=>is_private_source( CONV string( program ) ) = abap_false.
     SELECT SINGLE secu FROM trdir INTO secu WHERE name = program.
     CHECK sy-subrc = 0.
     " 精确验证活动 ENHO 的反向登记。宿主程序的权限不能代替实现的权限。
@@ -1220,14 +1223,22 @@ ENDMETHOD.
             result-message = 'Transaction codes have at most 20 characters.'. RETURN.
           ENDIF.
           APPEND kind TO kinds.
+        WHEN 'FUGR'.
+          DATA(area) = CONV rs38l-area( name ).
+          IF area <> name OR name CN 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_/$'.
+            result-message = 'Use an exact function group name.'. RETURN.
+          ENDIF.
+          APPEND kind TO kinds.
         WHEN 'PROG' OR 'INCL' OR 'CLAS' OR 'INTF' OR 'FUNC'. APPEND kind TO kinds.
         WHEN OTHERS.
-          result-message = 'Supported types: PROG, INCL, CLAS, INTF, FUNC, METH, TRAN (TCODE).'. RETURN.
+          result-message = 'Supported types: PROG, INCL, CLAS, INTF, FUGR, FUNC, METH, TRAN (TCODE).'. RETURN.
       ENDCASE.
     ENDIF.
     LOOP AT kinds INTO kind.
       IF kind = 'TRAN'.
         info = describe_transaction( name = name package_name = package_name ).
+      ELSEIF kind = 'FUGR'.
+        info = describe_function_group( name = name package_name = package_name ).
       ELSE.
         info = describe_object( kind = kind name = name package_name = package_name ).
       ENDIF.
@@ -1446,6 +1457,33 @@ ENDMETHOD.
     info-entry_package = program-package_name.
   ENDMETHOD.
 
+  METHOD describe_function_group.
+    DATA(key) = directory_entry( kind = 'FUGR' name = CONV #( name ) ).
+    CHECK key-delflag IS INITIAL AND ( package_name IS INITIAL OR package_name = key-devclass ).
+    CHECK directory_allowed( key = key auth_group = space ) = abap_true.
+
+    info = VALUE #( object_type = 'FUGR' object_name = name owner_type = key-object owner_name = key-obj_name
+                    package_name = key-devclass source_status = 'SOURCE_UNAVAILABLE' ).
+
+    " 标准函数处理命名空间，随后用统一源码入口验证活动函数池及其实际归属。
+    DATA area TYPE rs38l-area.
+    DATA pool TYPE rs38l-include.
+    DATA program_type TYPE trdir-subc.
+    area = name.
+    CALL FUNCTION 'FUNCTION_INCLUDE_CONCATENATE'
+      CHANGING complete_area = area program = pool
+      EXCEPTIONS OTHERS = 1.
+    CHECK sy-subrc = 0 AND pool IS NOT INITIAL.
+    SELECT SINGLE subc INTO program_type FROM trdir WHERE name = pool.
+    CHECK sy-subrc = 0 AND program_type = 'F'.
+
+    DATA(program) = describe_object( kind = 'PROG' name = CONV #( pool ) package_name = CONV #( key-devclass ) ).
+    CHECK program-source_status = 'READABLE' AND program-owner_type = key-object
+      AND program-owner_name = key-obj_name.
+    info-source_status = program-source_status.
+    info-source_target = program-source_target.
+  ENDMETHOD.
+
   METHOD describe_object.
     DATA: key TYPE tadir, physical_key TYPE tadir, directory_name TYPE tadir-obj_name,
           program TYPE progname, subc TYPE trdir-subc, active TYPE reposrc-r3state,
@@ -1599,6 +1637,11 @@ ENDMETHOD.
 
     rs_result-object_type = lv_object_type.
     rs_result-object_name = lv_object_name.
+
+    IF zcl_ai_tool_search_sap_docs=>is_private_source( lv_object_name ) = abap_true.
+      rs_result-message = 'Source is excluded from chat because it can contain connection credentials.'.
+      RETURN.
+    ENDIF.
 
     IF lv_object_type IS INITIAL.
 
@@ -2109,6 +2152,7 @@ ENDMETHOD.
     "---------------------------------------------------------------
 
     LOOP AT lt_programs INTO ls_program.
+      CHECK zcl_ai_tool_search_sap_docs=>is_private_source( CONV string( ls_program-name ) ) = abap_false.
       IF scoped = abap_true.
         CHECK ls_program-subc IN lt_subc_range.
         DATA(owner) = visible_program_owner( ls_program-name ).

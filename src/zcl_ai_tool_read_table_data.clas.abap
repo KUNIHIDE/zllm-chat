@@ -549,10 +549,11 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
     CHECK sy-subrc = 0.
     SELECT SINGLE objct FROM tobj_off INTO found WHERE objct = auth_object.
     CHECK sy-subrc <> 0.
-    IF sy-tcode IS NOT INITIAL.
-      SELECT SINGLE okflag FROM usobx_c INTO flag WHERE name = sy-tcode AND type = 'TR' AND object = auth_object.
+    DATA(app_tcode) = zcl_ai_chat_async_pipe=>effective_tcode( ).
+    IF app_tcode IS NOT INITIAL.
+      SELECT SINGLE okflag FROM usobx_c INTO flag WHERE name = app_tcode AND type = 'TR' AND object = auth_object.
       IF sy-subrc <> 0 OR flag IS INITIAL OR flag = 'U'.
-        SELECT SINGLE okflag FROM usobx INTO flag WHERE name = sy-tcode AND type = 'TR' AND object = auth_object.
+        SELECT SINGLE okflag FROM usobx INTO flag WHERE name = app_tcode AND type = 'TR' AND object = auth_object.
       ENDIF.
       CHECK flag <> 'N'.
     ENDIF.
@@ -603,6 +604,9 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
     ENDIF.
     IF name = 'ZAI_SKILL'.
       result-status = 'PROTECTED_TABLE'. result-message = '技能配置只通过技能管理和会话技能入口访问。'. RETURN.
+    ENDIF.
+    IF name = 'ZAI_USER_PREF'.
+      result-status = 'PROTECTED_TABLE'. result-message = '个人界面设置只通过当前账号的界面访问。'. RETURN.
     ENDIF.
     DATA auth_group TYPE tddat-cclass.
     SELECT SINGLE cclass FROM tddat INTO auth_group WHERE tabname = name.

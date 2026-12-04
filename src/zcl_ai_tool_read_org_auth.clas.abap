@@ -242,12 +242,13 @@ CLASS zcl_ai_tool_read_org_auth IMPLEMENTATION.
     CHECK sy-subrc = 0.
     SELECT SINGLE objct FROM tobj_off INTO matched WHERE objct = auth_object.
     CHECK sy-subrc <> 0.
-    IF sy-tcode IS NOT INITIAL.
+    DATA(app_tcode) = zcl_ai_chat_async_pipe=>effective_tcode( ).
+    IF app_tcode IS NOT INITIAL.
       SELECT SINGLE okflag FROM usobx_c INTO check_flag
-        WHERE name = sy-tcode AND type = 'TR' AND object = auth_object.
+        WHERE name = app_tcode AND type = 'TR' AND object = auth_object.
       IF sy-subrc <> 0 OR check_flag IS INITIAL OR check_flag = 'U'.
         SELECT SINGLE okflag FROM usobx INTO check_flag
-          WHERE name = sy-tcode AND type = 'TR' AND object = auth_object.
+          WHERE name = app_tcode AND type = 'TR' AND object = auth_object.
       ENDIF.
       CHECK check_flag <> 'N'.
     ENDIF.

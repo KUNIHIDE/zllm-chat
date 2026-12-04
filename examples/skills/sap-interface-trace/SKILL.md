@@ -1,7 +1,10 @@
 ---
-id: sap-interface-trace
-name: SAP 接口执行链定位
+name: sap-interface-trace
 description: 从 ZTINTERFACE 按完整编号定位 FRMES 和 TOMES 接口的活动执行代码。
+allowed-tools: READ_TABLE_DATA GET_OBJECT_INFO READ_DDIC SEARCH_SOURCE READ_SOURCE GET_CALL_HIERARCHY FIND_REFERENCES QUERY_ADT
+metadata:
+  zai-display-name: SAP 接口执行链定位
+  zai-first-tool: READ_TABLE_DATA
 ---
 
 ## 适用场景

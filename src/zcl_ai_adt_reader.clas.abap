@@ -198,6 +198,10 @@ CLASS zcl_ai_adt_reader IMPLEMENTATION.
     result-status = 'INVALID_INPUT'.
     CHECK start_line >= 1 AND max_lines >= 1 AND max_lines <= 200 AND name IS NOT INITIAL
       AND strlen( name ) <= 40 AND name CO 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_/$'.
+    IF zcl_ai_tool_search_sap_docs=>is_private_source( name ) = abap_true.
+      result-status = 'SOURCE_UNAVAILABLE'.
+      RETURN.
+    ENDIF.
     DATA(segment) = cl_http_utility=>escape_url( to_lower( name ) ).
     DATA target TYPE string.
     IF kind = 'FUNC'.

@@ -14,6 +14,7 @@ ZAI 按问题选择查询能力。DeepSeek 提交工具名和结构化参数，S
 | `SEARCH_SOURCE` | 在指定包、主程序或物理 Include 内查源码词或模式。 | ADT 对象名搜索可帮助缩小候选。源码命中以搜索返回的对象、行和 `read_source_args` 复核。 |
 | `READ_DDIC` | 查活动表、结构、数据元素、域及字段或固定值定义。 | ADT 对象索引帮助确认身份。字段口径以活动 DDIC 接口的定义回执为准。 |
 | `READ_TABLE_DATA` | 预览活动透明表的实际授权行，按用户直接输入或指定的活动源码执行受支持的 SELECT。 | 当前客户端内，经活动 DDIC、表和行授权校验的数据库查询。源码查询附物理位置，结果由页面按回执直接显示。 |
+| `READ_BUSINESS_TEXT` | 按业务键或 SAPscript 技术键读取订单长文本，按日志键读取接口消息。 | 当前客户端内，按业务对象和事务检查显示权限。 [支持的来源和键](BUSINESS_TEXT.md) |
 | `FIND_REFERENCES` | 查目标对象的静态引用，并按物理调用点回读。`package_name` 限定引用方。 | 本版复用专用引用索引。候选对象、索引条目和源码确认的引用位置分别报告。 |
 | `GET_CALL_HIERARCHY` | 追踪入向或出向调用边；本地方法还须明确主程序、物理 Include 和方法或所在行。 | ADT 对象结构及 Include 上下文可定位搜索起点。调用边和位置由编译索引及活动源码核实。 |
 | `ANALYZE_DEPENDENCY` | 分析单个活动报表或全局类的直接依赖，返回目标、关系和源码位置。 | ADT 可补查目标身份。依赖分析沿用活动源码和活动元数据，指定包作用于源对象，依赖目标可在其他包。 |
@@ -35,13 +36,16 @@ ZAI 按问题选择查询能力。DeepSeek 提交工具名和结构化参数，S
 | 操作 | 输入与结果 | 证据来源 |
 | --- | --- | --- |
 | `CAPABILITIES` | 查询本版工具注册的操作、适用对象类型和证据来源。 | `ZAI_QUERY_CATALOG`，反映当前部署的操作目录。单次操作仍受目标系统版本和用户权限约束。 |
-| `OBJECT_INFO` | 按精确名称核对对象、包和事务入口，类型可明确指定或自动识别。 | `SAP_REPOSITORY_AND_ADT`，复用仓库身份解析及适用的 ADT 接口。 |
+| `OBJECT_INFO` | 按精确名称核对对象、包和事务入口。查函数组显式用 `FUGR`，已核实的活动宿主在 `source_target`。 | `SAP_REPOSITORY_AND_ADT`，复用仓库身份解析及适用的 ADT 接口。 |
 | `OBJECT_SEARCH` | 按精确对象名或至少三个字符加末尾 `*` 查 ADT 对象索引，可指定对象类型和包。 | `ADT_OBJECT_SEARCH`，由目录身份和包校验候选。若按输出预算截断，回执会注明覆盖限制。 |
 | `PACKAGE_CONTENTS` | 输入精确开发包，可按 `R3TR` 对象类型筛选。仅返回该包的直属且可见目录项，默认最多 20 项，上限 40 项。 | `ADT_PACKAGE_AND_TADIR`，ADT 核实包，SAP 后端查询 `TADIR` 并核对对象级显示权限。 |
 | `ACTIVE_SOURCE` | 读取 `PROG`、`INCL`、`CLAS`、`INTF` 或 `FUNC` 活动文档，默认 120 行，上限 200 行，可用 `next_start_line` 接续。 | `ADT_ACTIVE_SOURCE_DOCUMENT`。全局类和函数的 ADT 文档行号与物理 Include 行号各有口径。函数先由仓库核对活动对象、真实函数组和包，再验证 ADT 回执中的实际函数容器。 |
-| `OBJECT_STRUCTURE` | 输入活动 `CLAS` 或 `INTF` 名称，可指定精确包。返回一层声明成员及可见性。 | `ADT_ACTIVE_OBJECT_STRUCTURE`，活动对象结构接口。 |
+| `OBJECT_STRUCTURE` | 活动 `CLAS`、`INTF` 返回原有声明。`FUGR`、`PROG` 按 `node_kind` 读取一层函数、Include 或屏幕，默认 20 项，上限 40 项。 | 类和接口走活动 ADT 结构。函数组和程序走 `ACTIVE_REPOSITORY_STRUCTURE`，结合活动目录、宿主源码和编译索引。 |
 | `INCLUDE_CONTEXT` | 输入活动 `INCL` 物理名称，可指定精确包。返回同一范围内可见的主程序。 | `ADT_INCLUDE_METADATA_AND_D010INC`，使用 ADT Include 元数据与 `D010INC` 索引联合核对。 |
-| `MESSAGE_TEXT` | 输入精确 `MSAG` 消息类和三位 `message_number`，可限定包。只返回该编号的短文本。 | `ADT_ACTIVE_MESSAGE_CLASS`。先核对 `TADIR` 和 `S_DEVELOP` 显示授权，再从不超过 512 KiB 的活动消息类文档核对编号。文本语言以实际回执为准，当前接口未校验译文语言。 |
+| `PROGRAM_TEXT` | 按活动 `PROG` 或 `INCL`、语言、文本类别和可选键读程序标题、选择文本或文本符号。共享 Include 有多宿主时指定 `owner_program`。 | 活动文本池。选择文本标为词典来源时，从已核实的声明及 DDIC 标签取值。 |
+| `MESSAGE_TEXT` | 精确 `MSAG` 和三位编号；可指定语言、`SHORT` 或 `LONG` 及最多四个已知值。 | 原调用沿用 ADT 短文本。带细节的调用从 `T100` 与活动 `NA` 文档核实语言，分别返回模板、实传值和还原后的文本。 |
+| `SCREEN_DETAILS` | 按精确宿主 `PROG` 和四位 `screen_number` 查经典屏幕元素、流程和 PBO/PAI 模块。 | `ACTIVE_DYNPRO`，流程行号与 ABAP 模块正文行号分别返回。 |
+| `GUI_STATUS` | 按精确宿主 `PROG`、`gui_status` 和可选语言查功能码及已赋键。 | `ACTIVE_GUI_STATUS`，读取活动 CUA。`function_key` 是 SAP 编号，`function_key_label` 提供已核实的键名。SAP GUI 的功能码与 HTML SAPEVENT 分别核对。 |
 | `CHECK_SYNTAX` | 接收活动报表、Include、全局类或方法，返回语法诊断，方法的检查范围是所在类。 | `ADT_ACTIVE_SYNTAX_CHECK`，复用专用 `CHECK_SYNTAX` 的活动版检查，不保存或激活对象。 |
 
 <!-- END QUERY_ADT_OPERATIONS -->
@@ -49,6 +53,8 @@ ZAI 按问题选择查询能力。DeepSeek 提交工具名和结构化参数，S
 ED1 为 SAP_BASIS 7.40 SP03。实测 Include 主程序列表路径返回 `404`，包树接口的样例响应约为 3.1 MB、8,774 个节点，ADT 数据预览两个已探测入口均返回 `404`。原生函数组资源可读取元数据和主程序文档，已探测的函数模块集合路径返回 `500`。原生消息单条路径对已存在的编号也可能返回空值。ADT Where-Used 的精确包查询漏掉已知引用，对正确和无关主程序给出相同候选，且行号为 `0`。静态引用由 `FIND_REFERENCES` 核对范围与物理行。以上表格列出实现的查询操作，目标系统支持情况以实际回执为准。 [安装与验收](INSTALL.md)
 
 开发对象的显示权限、应用表数据权限以及 FI 等业务权限需要分别核查。业务授权清单须注明业务场景、授权对象和活动。运行过账、执行报表、数据写入和改变开发对象状态不属于 ADT 查询目录。
+
+`FUGR`、`PROG` 结构页按节点名称排序。`next_request` 包含下一页的原根、包、类别和游标。`search_scope` 可用于接续 `SEARCH_SOURCE`，函数节点提供精确到物理 Include 的范围，再由调用方填写关键词。`owned` 表示同一仓库对象拥有，`DIRECT_INCLUDE` 表示在活动宿主正文定位到 `INCLUDE` 语句，`INDEX_REFERENCE` 表示目前只核实了 `D010INC` 索引。`external_package` 标识已授权但在其他包的候选。显式限定包时，后续查询继续沿用该范围。
 
 ## 组织权限查询口径
 
@@ -90,6 +96,9 @@ ED1 为 SAP_BASIS 7.40 SP03。实测 Include 主程序列表路径返回 `404`�
 | `ZMM020` 对应哪个程序 | `GET_OBJECT_INFO` 直接核对事务身份、入口程序和包。若进一步问源码用途，读命中的活动程序。 |
 | 找出某开发包下的类，再查其中关于某关键词的源码 | 先用 `QUERY_ADT` 的 `PACKAGE_CONTENTS` 按 `CLAS` 缩小目录。若已知类名前缀，用 `OBJECT_SEARCH` 定位候选。代码正文由 `SEARCH_SOURCE` 在该包内搜索，再按物理位置回读。 |
 | `ZCL_AI_TOOL_GET_OBJ_INFO` 声明了哪些方法 | `QUERY_ADT` 的 `OBJECT_STRUCTURE` 核对声明。若追问 `EXECUTE` 做了什么，用 `READ_SOURCE` 查实际方法实现。 |
+| `ZMGD1` 中哪个函数处理物料长文本 | 先读 `OBJECT_STRUCTURE` 的 `FUNCTION`，再按实际主程序、包和物理 Include 用 `SEARCH_SOURCE` 缩小查找，按 `read_source_args` 回读活动正文。函数名仅用于定位。 |
+| `ZSHOW_TEXT` 的活动中文 `TEXT-001` 是什么 | `PROGRAM_TEXT` 传 `PROG`、`ZSHOW_TEXT`、`ZH`、`SYMBOL` 和 `TEXT-001`。 |
+| `ZLLM_CHAT` 的 `0100` 屏幕和 `STATUS_0100` 有哪些功能码 | `SCREEN_DETAILS` 查屏幕流程，按模块位置确认实际设置的 GUI Status，再用 `GUI_STATUS` 核对功能键。 |
 | `ZLLM_CHAT_VIEW` 被哪些主程序使用 | `QUERY_ADT` 的 `INCLUDE_CONTEXT` 核对可见主程序。若追问某个主程序内的直接引用位置，限定该程序再查引用或源码。 |
 | 消息 `F5 312` 的短文本是什么 | `QUERY_ADT` 的 `MESSAGE_TEXT` 精确核对 `F5` 与字符串 `312`。若要知道程序为何触发该消息，查实际出错位置或限定包搜索源码。 |
 | 从某个事务的保存按钮找到可写增强 | 先核对事务入口和实际操作模式，再查按钮命令与保存分支的活动源码。用 `FIND_ENHANCEMENT` 收集候选，核对候选在该分支的调用位置、接口参数方向以及当前活动实现。需要证明运行时命中时，用该次执行的记录或跟踪补证。 |
