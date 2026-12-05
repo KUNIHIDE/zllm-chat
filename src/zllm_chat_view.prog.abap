@@ -369,7 +369,9 @@ CLASS lcl_chat_view IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD skill_admin.
-    rv_html = '<button type="button" class="smallButton" onclick="return requestSkillAction(&quot;SKILL_UPLOAD&quot;)">上传 SKILL.md</button>'.
+    rv_html = '<div class="skillHelp"><p><strong>技能怎么用</strong>　技能可以指导 AI 查资料和回答，例如查 SAP 官方说明。</p>'
+      && '<p>上传 SKILL.md，确认安装后启用。回到对话点「本会话技能」，勾选后点「应用选择」。</p></div>'
+      && '<button type="button" class="smallButton" onclick="return requestSkillAction(&quot;SKILL_UPLOAD&quot;)">上传 SKILL.md</button>'.
     IF is_panel-preview_token IS NOT INITIAL.
       DATA(lv_preview_action) = COND string( WHEN is_panel-preview-etag IS INITIAL THEN '确认安装' ELSE '确认替换' ).
       DATA(lv_preview_note) = COND string( WHEN is_panel-preview-etag IS INITIAL THEN '首次安装后为停用状态。'
@@ -857,6 +859,8 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '.skillBox{padding:14px;background:#fff;border:1px solid #dce2e9;}'
       && '.skillBox h2{margin:0 0 10px;font-size:18px;}.skillBox h3{margin:14px 0 8px;font-size:14px;}'
       && '.skillBox p{margin:4px 0 7px;color:#4d5b70;word-wrap:break-word;}'
+      && '.skillHelp{margin:8px 0;padding:8px 10px;background:#eef5ff;border-left:3px solid #537eae;}'
+      && '.skillHelp p{margin:2px 0;color:#253b55;}'
       && '.skillBox button{margin:3px 7px 3px 0;cursor:pointer;}'
       && '.skillRow,.skillPreview{margin:6px 0;padding:8px;border:1px solid #dce2e9;}'
       && '.skillNotice{margin:8px 0;color:#9b321f;word-wrap:break-word;}'
