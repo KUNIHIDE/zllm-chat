@@ -2,7 +2,7 @@
 
 ## 目前只有源系统时
 
-可以将根目录的 `.abapgit.xml` 和 `src/` 归档成离线 ZIP，并将源码和安装文档纳入版本管理。本版包含 58 个应用对象，首次跨系统安装待验证。
+可以将根目录的 `.abapgit.xml` 和 `src/` 归档成离线 ZIP，并将源码和安装文档纳入版本管理。首次跨系统安装待验证。
 
 把首次导入留到取得独立的目标开发或测试系统之后。源系统内的其他客户端共享这些 ABAP 开发对象；另建包也会遇到同名的报表、类和事务。无需在源系统回导 ZIP 或删除现有对象来验包。[SAP 7.40 仓库对象说明](https://help.sap.com/docs/SAP_NETWEAVER_AS_ABAP_FOR_SOH_740/4a368c163b08418890a406d413933ba7/a7bb4a3793a0ca76e10000009b38f839.html)
 
@@ -10,11 +10,11 @@
 
 ## 本版交付核对
 
-正式交付包含 46 个类、1 个函数组、1 个报表、4 个 Include、1 个事务、3 张表和 2 个锁对象。函数组包含自己的主程序、TOP Include 和远程函数。交付包使用运行源码，开发测试单独保留。对象清单记录 ED1 活动源码和交付文件的指纹。文档工具的空凭据模板只登记交付文件指纹。[对象清单](OBJECTS.csv)
+函数组包含自己的主程序、TOP Include 和远程函数。交付包使用运行源码，开发测试单独保留。对象清单记录 ED1 活动源码和交付文件的指纹。文档工具的空凭据模板只登记交付文件指纹。[对象清单](OBJECTS.csv)
 
 异步执行依赖 `ZCL_AI_CHAT_ASYNC_PIPE` 和函数组 `ZAI_CHAT_ASYNC` 中可远程调用的 `Z_AI_CHAT_WORKER`。函数组和主报表共用 `ZLLM_CHAT_SESSION`。启用界面前应先激活这些依赖和 `ZAI_USER_PREF`。后台使用本机 aRFC 的 `NONE` 目标，沿用当前 SAP 客户端和用户，并核查 `ZAI` 事务的访问权限。
 
-技能管理依赖当前配置表 `ZAI_SKILL`、锁对象 `EZAI_SKILL` 和共享工具目录 `ZCL_AI_TOOL_CATALOG`。先激活这些依赖，再激活技能管理类和聊天报表。管理员要有 `S_TABU_NAM` 对技能表的更改权限。[技能管理](SKILLS.md)
+技能管理依赖全局技能表 `ZAI_SKILL`、个人技能表 `ZAI_SKILL_PERSON`、对应的锁对象 `EZAI_SKILL` 和 `EZAI_SKILL_PERS`，以及共享工具目录 `ZCL_AI_TOOL_CATALOG`。先激活表和锁，再激活技能管理类和聊天报表。管理员需有 `S_TABU_NAM` 对相应技能表的更改权限。工具访问审计使用 `ZAI_TOOL_AUDIT`。[技能管理](SKILLS.md)
 
 SQL 样例重查还需要目标系统具备 ZMM020 对应的活动报表、DDIC 对象和业务授权。源码指纹发生变化时，先重新验证目标语句和授权路径。[SQL 数据诊断](SQL_DIAGNOSTICS.md)
 

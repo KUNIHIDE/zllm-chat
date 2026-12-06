@@ -257,6 +257,41 @@ CLASS lcl_chat_vision IMPLEMENTATION.
 ENDCLASS.
 
 " 管理单个会话的模型客户端。界面通过 PROGRESS 刷新状态，通过 GET_MESSAGES 读取历史。
+CLASS lcl_chat_skill_runtime DEFINITION FINAL CREATE PRIVATE.
+  PUBLIC SECTION.
+    CLASS-METHODS canonical_ref IMPORTING iv_ref TYPE string RETURNING VALUE(rv_ref) TYPE string.
+    CLASS-METHODS restrict_tools IMPORTING it_allowed TYPE string_table
+      CHANGING ct_allowed TYPE string_table cv_restricted TYPE abap_bool.
+ENDCLASS.
+
+CLASS lcl_chat_skill_runtime IMPLEMENTATION.
+  METHOD canonical_ref.
+    DATA(ref) = to_lower( condense( iv_ref ) ).
+    FIND REGEX '^([gp]:)?[a-z0-9]+(-[a-z0-9]+)*$' IN ref.
+    CHECK sy-subrc = 0.
+    IF ref CS ':'.
+      CHECK strlen( ref ) <= 66.
+      rv_ref = to_upper( substring( val = ref len = 1 ) ) && substring( val = ref off = 1 ).
+    ELSE.
+      CHECK strlen( ref ) <= 64.
+      rv_ref = 'G:' && ref.
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD restrict_tools.
+    CHECK it_allowed IS NOT INITIAL.
+    IF cv_restricted = abap_false.
+      ct_allowed = it_allowed.
+      cv_restricted = abap_true.
+      RETURN.
+    ENDIF.
+    LOOP AT ct_allowed INTO DATA(tool).
+      DATA(idx) = sy-tabix.
+      IF NOT line_exists( it_allowed[ table_line = tool ] ). DELETE ct_allowed INDEX idx. ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+ENDCLASS.
+
 CLASS lcl_chat_session DEFINITION.
   PUBLIC SECTION.
     TYPES: BEGIN OF ty_metrics,
@@ -303,6 +338,9 @@ CLASS lcl_chat_session DEFINITION.
            ty_skill_names TYPE STANDARD TABLE OF string WITH EMPTY KEY,
            BEGIN OF ty_turn_skill,
              skill_id TYPE string,
+             route_id TYPE string,
+             selected TYPE abap_bool,
+             deploy_mode TYPE c LENGTH 1,
              name TYPE string,
              description TYPE string,
              allowed_tools TYPE string_table,
@@ -326,7 +364,7 @@ CLASS lcl_chat_session DEFINITION.
     METHODS recognize_image IMPORTING iv_image TYPE xstring iv_mime TYPE string iv_question TYPE string
       EXPORTING ev_observation TYPE string ev_error TYPE string.
     METHODS send IMPORTING iv_prompt TYPE string iv_image_context TYPE string OPTIONAL
-                           it_frozen_skills TYPE ty_turn_skills OPTIONAL
+                           it_frozen_skills TYPE ty_turn_skills OPTIONAL iv_request_id TYPE sysuuid_c32 OPTIONAL
                  RETURNING VALUE(rv_error) TYPE string.
     METHODS prepare_frozen_skills IMPORTING iv_prompt TYPE string iv_has_image TYPE abap_bool DEFAULT abap_false
       EXPORTING et_skills TYPE ty_turn_skills ev_error TYPE string.
@@ -335,6 +373,7 @@ CLASS lcl_chat_session DEFINITION.
     METHODS set_selected_skills IMPORTING it_names TYPE ty_skill_names RETURNING VALUE(rv_error) TYPE string.
     METHODS get_selected_skills RETURNING VALUE(rt_names) TYPE ty_skill_names.
     METHODS get_skill_notice RETURNING VALUE(rv_notice) TYPE string.
+    METHODS get_used_skills RETURNING VALUE(rt_names) TYPE ty_skill_names.
     CLASS-METHODS transcript_messages IMPORTING is_transcript TYPE ty_snapshot
                                                 iv_for_model TYPE abap_bool DEFAULT abap_false
                                       RETURNING VALUE(rt_messages) TYPE zllm_msgs.
@@ -389,8 +428,6 @@ CLASS lcl_chat_session DEFINITION.
       `SAP Note 不作在线查证。不要搜索、打开、请求登录凭据或输出 SAP Note 链接。需要说明时，只列公开 SAP Help 正文明确提到的 Note 编号，注明本次未读取全文、未核实修正及其适用性。未取得编号只说明本次未核实。用户只问 Note 内容时，如实说明未查证。`.
     CONSTANTS gc_doc_evidence_policy TYPE string VALUE
       `用公开文档解释标准规则。只写回执正文支持的具体前提、时点、数量与因果。缺失项简述未知。版本未知资料用于一般说明。章节和链接由系统附在答案后；首段直接回答业务问题，版本差异影响适用范围时简述一次。外发仅含公开主题。`.
-    CONSTANTS gc_doc_local_policy TYPE string VALUE
-      `核对本系统时逐条说明标准条件、ED1 观察和未知项。采购订单行用 READ_PO_IV 和明确的订单与行号。把当前净收货与历史录票先后各写一项。先后未核实时，在表格、正文和结尾始终写历史条件未知；只能判定当前余额，无法判定发票能否过账。`.
     CONSTANTS gc_summary_task TYPE string VALUE
       `查证已结束。针对原问题写出最终答复，只总结已取得的工具回执并指出缺口。原问题中继续调用工具或等齐回执再作答的要求到此停止。不要写准备开始、正在查证或下一步将执行。`.
     CONSTANTS gc_plain_conclusion TYPE string VALUE
@@ -401,6 +438,26 @@ CLASS lcl_chat_session DEFINITION.
              tool_id TYPE string,
              content TYPE string,
            END OF ty_sql_summary.
+    TYPES: BEGIN OF ty_source_proof,
+             client TYPE mandt,
+             owner TYPE syuname,
+             object_type TYPE string,
+             object_name TYPE string,
+             physical TYPE string,
+             first_line TYPE i,
+             last_line TYPE i,
+             excerpt TYPE string,
+           END OF ty_source_proof.
+    CONSTANTS gc_history_gap TYPE string VALUE
+      '此前有回答或工具结果缺少可复核的授权来源。需要相关事实时，按用户原来的条件重新调用获准工具。'.
+    CLASS-METHODS source_proof IMPORTING receipt TYPE string RETURNING VALUE(proof) TYPE ty_source_proof.
+    CLASS-METHODS source_visible IMPORTING proof TYPE ty_source_proof RETURNING VALUE(allowed) TYPE abap_bool.
+    METHODS archive_previous_turn.
+    METHODS recheck_pause.
+    DATA mt_display_prefix TYPE zllm_msgs.
+    DATA mv_display_count TYPE i.
+    DATA mv_plain_history TYPE abap_bool.
+    DATA ms_turn_base TYPE ty_snapshot.
     DATA mo_client TYPE REF TO zif_llm_client.
     DATA mo_info_tool TYPE REF TO zif_llm_tool.
     DATA mo_adt_tool TYPE REF TO zif_llm_tool.
@@ -410,6 +467,7 @@ CLASS lcl_chat_session DEFINITION.
     DATA mv_round_ceiling TYPE i.
     DATA mv_max_total_tokens TYPE i.
     DATA mv_first_message TYPE i.
+    DATA mv_audit_turn TYPE sysuuid_c32.
     DATA mv_pause_message TYPE i.
     DATA mv_token_waived TYPE abap_bool.
     DATA mv_mixed_write TYPE abap_bool.
@@ -453,6 +511,7 @@ CLASS lcl_chat_session DEFINITION.
            BEGIN OF ty_skill_first,
              task TYPE string,
              tool TYPE string,
+             required TYPE abap_bool,
            END OF ty_skill_first,
            ty_skill_firsts TYPE STANDARD TABLE OF ty_skill_first WITH EMPTY KEY.
     " 推断的入口、技能和文档需求只在本题使用。
@@ -462,8 +521,12 @@ CLASS lcl_chat_session DEFINITION.
              skill_matches TYPE ty_skill_matches,
            END OF ty_routed_intent.
     DATA mt_skill_candidates TYPE ty_turn_skills.
+    DATA mt_used_skills TYPE ty_skill_names.
+    METHODS check_used_skills RETURNING VALUE(rv_error) TYPE string.
     DATA mt_skill_first TYPE ty_skill_firsts.
     DATA mt_skill_completed TYPE ty_tool_traces.
+    DATA mt_skill_receipts TYPE string_table.
+    DATA mv_skill_receipt_withheld TYPE abap_bool.
     DATA mt_skill_allowed TYPE string_table.
     DATA mv_skill_restricted TYPE abap_bool.
     DATA mv_skill_retry TYPE i.
@@ -475,7 +538,6 @@ CLASS lcl_chat_session DEFINITION.
     METHODS docs_links IMPORTING iv_question TYPE string RETURNING VALUE(rt_links) TYPE string_table.
     METHODS docs_focus IMPORTING iv_question TYPE string RETURNING VALUE(rv_section) TYPE string.
     METHODS docs_version IMPORTING iv_question TYPE string iv_product TYPE string RETURNING VALUE(rv_version) TYPE string.
-    METHODS po_iv_restriction IMPORTING is_call TYPE zllm_tool_call RETURNING VALUE(rv_reason) TYPE string.
     METHODS may_repair_investigation IMPORTING iv_reason TYPE string RETURNING VALUE(rv_allowed) TYPE abap_bool.
     METHODS remember_group_scope IMPORTING is_message TYPE zllm_msg.
 
@@ -526,7 +588,6 @@ CLASS lcl_chat_session DEFINITION.
                                        iv_detail TYPE abap_bool DEFAULT abap_false
                                        iv_status TYPE abap_bool DEFAULT abap_false
                              RETURNING VALUE(rv_text) TYPE string.
-    METHODS po_iv_receipt IMPORTING is_message TYPE zllm_msg RETURNING VALUE(rv_text) TYPE string.
     METHODS organization_receipt IMPORTING info TYPE zcl_ai_tool_read_org_auth=>ty_result
       RETURNING VALUE(text) TYPE string.
     METHODS run_turn IMPORTING it_before_turn TYPE zllm_msgs RETURNING VALUE(rv_error) TYPE string.
@@ -562,7 +623,9 @@ CLASS lcl_chat_session DEFINITION.
     METHODS arguments IMPORTING is_call TYPE zllm_tool_call RETURNING VALUE(rv_json) TYPE string.
     METHODS repeat_count IMPORTING iv_name TYPE string iv_arguments TYPE string RETURNING VALUE(rv_count) TYPE i.
     METHODS extension_stop_reason IMPORTING it_calls TYPE zllm_tool_calls RETURNING VALUE(rv_reason) TYPE string.
-    METHODS reject_call IMPORTING is_call TYPE zllm_tool_call iv_reason TYPE string.
+    METHODS reject_call IMPORTING is_call TYPE zllm_tool_call iv_reason TYPE string iv_audit TYPE abap_bool DEFAULT abap_true.
+    METHODS audit_call IMPORTING is_call TYPE zllm_tool_call iv_decision TYPE string
+                                 iv_resource TYPE string OPTIONAL RETURNING VALUE(rv_saved) TYPE abap_bool.
     METHODS execute_call IMPORTING is_call TYPE zllm_tool_call io_direct TYPE REF TO zif_llm_tool OPTIONAL
                                    iv_user_sql TYPE string OPTIONAL
                          RETURNING VALUE(rr_data) TYPE REF TO data.
@@ -600,7 +663,7 @@ CLASS lcl_chat_session IMPLEMENTATION.
     TRY.
         lo_new = create_client( ).
         lo_new->clear_tools( ).
-        lt_tools = zcl_ai_tool_catalog=>create( ).
+        lt_tools = zcl_ai_tool_catalog=>for_current_user( ).
         DATA lo_reader TYPE REF TO zcl_ai_tool_read_source.
         DATA lo_table_data TYPE REF TO zcl_ai_tool_read_table_data.
         DATA lo_info TYPE REF TO zcl_ai_tool_get_obj_info.
@@ -730,6 +793,8 @@ CLASS lcl_chat_session IMPLEMENTATION.
           && `先核实对象身份和实际包，再查结构或位置，最后回读需要的源码或业务证据。按源码关键字查 SEARCH_SOURCE；ADT 名称索引只用于找开发对象。需要物理源码行号用 READ_SOURCE，QUERY_ADT 的 ACTIVE_SOURCE 返回 ADT 文档坐标，类的文档行不要当作物理 Include 行。`
           && `用 ADT 补定位时沿用用户限定的对象和包；授权拒绝时结束该项，不换入口尝试读取。同一事实选一个能取得足够证据的工具。作业、Dump、应用日志、传输、SQL 样例和业务授权按各专用工具返回的证据口径回答。`
           && `问当前登录账号拥有哪些组织单位时，用 READ_ORG_AUTHORIZATIONS。按工具目录选择 organization_type，包括公司代码、工厂和销售组织。未指明业务场景时留空 scope，用回执的业务口径回答。`
+          && `问账号有哪些授权对象或某个权限对象的字段、范围时，用 READ_USER_AUTH_OBJECTS 的 LIST 或 DETAIL。保留同一授权实例内的字段组合，按回执说明来源和分页；业务单据权限交给相应读取工具核实。`
+          && `PARTIAL_CONFIGURATION 表示有登记实例缺少活动字段值。可报告 objects 和已核实的明细，并将 incomplete_objects 列作待核实；说明范围不完整，不把缺失值解释为获准。`
           && `只向工具提交目录中已有的 scope。若同时问显示范围和未支持的业务活动，只查一次支持的显示场景，并直接说明该活动未核验。若只问未支持的活动，说明缺少对应核验场景。`
           && `仅问是否有权限属于查询。显示权限不能证明过账、修改或审批权限。同一场景已有回执或 scope 已返回不支持时，停止该项查证，不重查，也不改用别的授权推断。`
           && `organization_code 只传用户指定的精确组织代码，没指定留空。每种组织按需查一次；同时问多个组织时同一轮请求。只问数量时用 COUNT，问哪些时用 LIST，LIST 的回执已包含数量。`
@@ -820,7 +885,11 @@ CLASS lcl_chat_session IMPLEMENTATION.
         CLEAR: mv_pause_message, mv_source_scope.
         ms_restored = is_transcript.
         mv_restored_count = restored_count.
-        ms_pending_intent = is_transcript-clarification.
+        " 旧格式的澄清摘要可能基于已撤销的工具结果；仅恢复新格式的纯对话澄清。
+        CLEAR: ms_pending_intent, mt_display_prefix, mv_display_count, ms_turn_base, mv_plain_history.
+        IF is_transcript-messages IS NOT INITIAL AND is_transcript-messages[ lines( is_transcript-messages ) ]-role = 'P'.
+          ms_pending_intent = is_transcript-clarification.
+        ENDIF.
         CLEAR mt_sql_summaries.
         IF is_transcript IS SUPPLIED. mt_selected_skills = is_transcript-selected_skills. ENDIF.
         CLEAR: mv_turn_skill_context, mv_skill_notice.
@@ -832,7 +901,10 @@ CLASS lcl_chat_session IMPLEMENTATION.
   METHOD get_messages.
     IF mo_client IS BOUND.
       rt_messages = mo_client->get_messages( ).
-      IF ms_restored-messages IS NOT INITIAL.
+      IF mt_display_prefix IS NOT INITIAL.
+        DELETE rt_messages FROM 1 TO mv_display_count.
+        INSERT LINES OF mt_display_prefix INTO rt_messages INDEX 1.
+      ELSEIF ms_restored-messages IS NOT INITIAL.
         " 历史 SQL 摘要只恢复到界面，后续查证仍走现有授权与工具入口。
         DELETE rt_messages FROM 1 TO mv_restored_count.
         DATA(visible_history) = transcript_messages( ms_restored ).
@@ -843,19 +915,185 @@ CLASS lcl_chat_session IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD transcript_messages.
+    DATA gap_sent TYPE abap_bool.
+    DATA needs_reread TYPE abap_bool.
+    DATA proofs TYPE i.
+    " 只保留最近八份有来源的源码摘录。新问题仍能从原条件重新查证。
+    IF iv_for_model = abap_true.
+      LOOP AT is_transcript-messages TRANSPORTING NO FIELDS WHERE role = 'R'. ADD 1 TO proofs. ENDLOOP.
+    ENDIF.
     LOOP AT is_transcript-messages INTO DATA(saved).
       CASE saved-role.
         WHEN 'U'.
           APPEND VALUE #( role = zif_llm_client=>role_user content = saved-content ) TO rt_messages.
-        WHEN 'A'.
+        WHEN 'P'.
           APPEND VALUE #( role = zif_llm_client=>role_assistant content = saved-content ) TO rt_messages.
+        WHEN 'A'.
+          IF iv_for_model = abap_false.
+            APPEND VALUE #( role = zif_llm_client=>role_assistant content = saved-content ) TO rt_messages.
+          ELSEIF gap_sent = abap_false.
+            APPEND VALUE #( role = zif_llm_client=>role_assistant content = gc_history_gap ) TO rt_messages.
+            gap_sent = abap_true.
+          ENDIF.
+        WHEN 'R'.
+          CHECK iv_for_model = abap_true.
+          SUBTRACT 1 FROM proofs.
+          IF proofs >= 8. needs_reread = abap_true. CONTINUE. ENDIF.
+          DATA proof TYPE ty_source_proof.
+          CLEAR proof.
+          TRY.
+              zcl_llm_common=>from_json( EXPORTING json = saved-content CHANGING data = proof ).
+              IF source_visible( proof ) = abap_true.
+                APPEND VALUE #( role = zif_llm_client=>role_assistant name = 'ZAI_PRIOR_SOURCE'
+                  content = |历史 READ_SOURCE 摘录（已复核当前显示权限）。{ proof-object_type } { proof-object_name }，起始行 { proof-first_line }。|
+                    && cl_abap_char_utilities=>newline && proof-excerpt ) TO rt_messages.
+              ELSE.
+                needs_reread = abap_true.
+              ENDIF.
+            CATCH cx_root.
+              needs_reread = abap_true.
+          ENDTRY.
         WHEN 'Q'.
           IF iv_for_model = abap_false.
             APPEND VALUE #( role = zif_llm_client=>role_assistant name = 'ZAI_HISTORY_QUERY'
                             content = saved-content ) TO rt_messages.
+          ELSE.
+            needs_reread = abap_true.
           ENDIF.
       ENDCASE.
     ENDLOOP.
+    IF needs_reread = abap_true AND gap_sent = abap_false.
+      APPEND VALUE #( role = zif_llm_client=>role_assistant content = gc_history_gap ) TO rt_messages.
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD source_proof.
+    DATA page TYPE zcl_ai_tool_read_source=>ty_output.
+    TRY.
+        zcl_llm_common=>from_json( EXPORTING json = receipt CHANGING data = page ).
+        CHECK page-status = 'OK' AND page-source IS NOT INITIAL AND page-start_line > 0.
+        " 仅重用可定位到一个物理对象的回执。合并类源等复合结果仍走原工具。
+        CHECK page-object_type = 'PROG' OR page-object_type = 'INCL' OR page-object_type = 'FUNC' OR page-object_type = 'METH'.
+        proof = VALUE #( client = sy-mandt owner = sy-uname object_type = page-object_type object_name = page-object_name
+          physical = COND #( WHEN page-include_name IS NOT INITIAL THEN page-include_name ELSE page-object_name )
+          first_line = page-start_line last_line = page-end_line ).
+        proof-excerpt = substring( val = page-source len = nmin( val1 = 2000 val2 = strlen( page-source ) ) ).
+      CATCH cx_root.
+        CLEAR proof.
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD source_visible.
+    CHECK proof-client = sy-mandt AND proof-owner = sy-uname AND proof-excerpt IS NOT INITIAL
+      AND strlen( proof-excerpt ) <= 2000 AND proof-first_line > 0 AND proof-last_line >= proof-first_line.
+    CHECK proof-object_type = 'PROG' OR proof-object_type = 'INCL' OR proof-object_type = 'FUNC' OR proof-object_type = 'METH'.
+    CHECK zcl_ai_tool_catalog=>can_use( 'READ_SOURCE' ) = abap_true.
+    DATA(info) = NEW zcl_ai_repository( )->get_object_info( VALUE #( object_type = proof-object_type object_name = proof-object_name ) ).
+    CHECK info-status = 'OK' AND lines( info-objects ) = 1.
+    DATA(item) = info-objects[ 1 ].
+    CHECK item-object_type = proof-object_type AND item-object_name = proof-object_name AND item-source_status = 'READABLE'.
+    DATA(physical) = COND string( WHEN item-physical_include IS NOT INITIAL THEN item-physical_include ELSE item-object_name ).
+    allowed = boolc( physical = proof-physical ).
+  ENDMETHOD.
+
+  METHOD archive_previous_turn.
+    DATA(snapshot) = get_transcript( ).
+    ms_turn_base = snapshot.
+    mv_plain_history = abap_true.
+    IF snapshot-messages IS INITIAL. RETURN. ENDIF.
+    DATA(display) = get_messages( ).
+    DATA(history) = mo_client->get_messages( ).
+    DELETE history WHERE role <> zif_llm_client=>role_system.
+    DATA(safe) = transcript_messages( is_transcript = snapshot iv_for_model = abap_true ).
+    IF line_exists( safe[ name = 'ZAI_PRIOR_SOURCE' ] ). CLEAR mv_plain_history. ENDIF.
+    mo_client->clear_messages( ).
+    APPEND LINES OF safe TO history.
+    mo_client->add_messages( history ).
+    ms_restored = snapshot.
+    mv_restored_count = lines( history ).
+    mt_display_prefix = display.
+    mv_display_count = mv_restored_count.
+    IF snapshot-messages[ lines( snapshot-messages ) ]-role <> 'P'. CLEAR ms_pending_intent. ENDIF.
+    CLEAR mt_sql_summaries.
+  ENDMETHOD.
+
+  METHOD recheck_pause.
+    CLEAR mv_skill_receipt_withheld.
+    DATA(display) = get_messages( ).
+    DATA(snapshot) = get_transcript( ).
+    DATA(live) = mo_client->get_messages( ).
+    DATA(safe) = live.
+    DELETE safe WHERE role <> zif_llm_client=>role_system.
+    DATA(prior) = transcript_messages( is_transcript = ms_turn_base iv_for_model = abap_true ).
+    APPEND LINES OF prior TO safe.
+    DATA(first) = lines( safe ) + 1.
+    DATA withheld TYPE abap_bool.
+    LOOP AT live INTO DATA(msg) FROM mv_first_message.
+      CASE msg-role.
+        WHEN zif_llm_client=>role_user.
+          APPEND msg TO safe.
+        WHEN zif_llm_client=>role_assistant.
+          IF msg-tool_calls IS NOT INITIAL.
+            " 对话协议保留调用标识，旧参数可能由受限的上一步结果推导。
+            LOOP AT msg-tool_calls ASSIGNING FIELD-SYMBOL(<call>).
+              CLEAR <call>-function-arguments.
+              <call>-function-json_response = '{}'.
+            ENDLOOP.
+            CLEAR msg-content.
+            APPEND msg TO safe.
+          ELSEIF msg-name = 'ZAI_USER_IMAGE'.
+            APPEND msg TO safe.
+          ELSEIF msg-content IS NOT INITIAL.
+            withheld = abap_true.
+          ENDIF.
+        WHEN zif_llm_client=>role_tool.
+          DATA(keep) = abap_false.
+          IF zcl_ai_tool_catalog=>can_use( msg-name ) = abap_true.
+            TRY.
+                CASE msg-name.
+                  WHEN 'READ_SOURCE'.
+                    keep = source_visible( source_proof( msg-content ) ).
+                  WHEN zcl_ai_tool_search_sap_docs=>gc_name.
+                    " 工具只接收公开主题，输出已校验的公开文档回执。
+                    keep = abap_true.
+                  WHEN zcl_ai_tool_read_po_iv=>gc_name.
+                    DATA po TYPE zcl_ai_tool_read_po_iv=>ty_result.
+                    CLEAR po.
+                    zcl_llm_common=>from_json( EXPORTING json = msg-content CHANGING data = po ).
+                    IF po-status = 'OK' AND po-client = sy-mandt AND po-document_number IS NOT INITIAL AND po-item_number IS NOT INITIAL.
+                      zcl_ai_po_read_access=>authorize_item(
+                        EXPORTING document_number = CONV #( po-document_number ) item_number = CONV #( po-item_number )
+                        IMPORTING status = DATA(status) ).
+                      keep = boolc( status = 'OK' ).
+                    ENDIF.
+                ENDCASE.
+              CATCH cx_root.
+                CLEAR keep.
+            ENDTRY.
+          ENDIF.
+          IF keep = abap_false.
+            IF line_exists( mt_skill_receipts[ table_line = msg-tool_call_id ] ).
+              mv_skill_receipt_withheld = abap_true.
+            ENDIF.
+            msg-content = '{"status":"HISTORY_SCOPE_UNVERIFIED","message":"原回执未通过当前来源复核，需要时按原条件重新查询。"}'.
+            withheld = abap_true.
+          ENDIF.
+          APPEND msg TO safe.
+      ENDCASE.
+    ENDLOOP.
+    IF withheld = abap_true.
+      APPEND VALUE #( role = zif_llm_client=>role_assistant content = gc_history_gap ) TO safe.
+      CLEAR: mv_verified_sql_call, mv_lookup_ready, mv_candidate_status, mv_candidate_tcode,
+             mv_group_program, mt_group_nodes, mv_sql_sample_checked, mv_text_sample_checked.
+    ENDIF.
+    mo_client->clear_messages( ).
+    mo_client->add_messages( safe ).
+    mv_first_message = first.
+    " 显示与归档保留暂停前的原始消息；模型仅接收上面逐项核对的副本。
+    ms_restored = snapshot.
+    mv_restored_count = lines( safe ).
+    mt_display_prefix = display.
+    mv_display_count = mv_restored_count.
   ENDMETHOD.
 
   METHOD get_transcript.
@@ -876,16 +1114,39 @@ CLASS lcl_chat_session IMPLEMENTATION.
         WHEN zif_llm_client=>role_user OR zif_llm_client=>role_assistant.
           FIND REGEX '[^[:space:]]' IN message-content.
           IF sy-subrc = 0.
-            role = COND #( WHEN message-role = zif_llm_client=>role_user THEN 'U' ELSE 'A' ).
+            role = COND #( WHEN message-role = zif_llm_client=>role_user THEN 'U'
+              WHEN mv_plain_history = abap_true AND ms_metrics-calls = 0 AND mt_selected_skills IS INITIAL THEN 'P' ELSE 'A' ).
             APPEND VALUE #( role = role content = message-content ) TO rs_transcript-messages.
           ENDIF.
         WHEN zif_llm_client=>role_tool.
+          IF message-name = 'READ_SOURCE'.
+            DATA(proof) = source_proof( message-content ).
+            IF proof IS NOT INITIAL.
+              APPEND VALUE #( role = 'R'
+                content = zcl_llm_common=>to_json( data = proof compress = abap_false ) ) TO rs_transcript-messages.
+            ENDIF.
+          ENDIF.
           READ TABLE mt_sql_summaries WITH TABLE KEY tool_id = message-tool_call_id INTO DATA(summary).
           IF sy-subrc = 0.
             APPEND VALUE #( role = 'Q' content = summary-content ) TO rs_transcript-messages.
           ENDIF.
       ENDCASE.
     ENDLOOP.
+    " 附加来源不得挤占用户既有的消息数和归档容量，优先保留最近的来源。
+    DATA(proofs) = 0.
+    DATA(chars) = 0.
+    LOOP AT rs_transcript-messages ASSIGNING FIELD-SYMBOL(<saved>).
+      chars = chars + strlen( <saved>-content ).
+      IF <saved>-role = 'R'. ADD 1 TO proofs. ENDIF.
+    ENDLOOP.
+    WHILE proofs > 0 AND ( proofs > 8 OR lines( rs_transcript-messages ) > 1000 OR chars > 4000000 ).
+      READ TABLE rs_transcript-messages WITH KEY role = 'R' ASSIGNING <saved>.
+      IF sy-subrc <> 0. EXIT. ENDIF.
+      DATA(oldest) = sy-tabix.
+      chars = chars - strlen( <saved>-content ).
+      DELETE rs_transcript-messages INDEX oldest.
+      SUBTRACT 1 FROM proofs.
+    ENDWHILE.
     IF rs_transcript-messages <> ms_restored-messages OR mv_pause_message > 0.
       rs_transcript-interrupted = boolc( mv_pause_message > 0 ).
     ENDIF.
@@ -895,12 +1156,11 @@ CLASS lcl_chat_session IMPLEMENTATION.
   METHOD set_selected_skills.
     DATA names TYPE ty_skill_names.
     LOOP AT it_names INTO DATA(raw).
-      DATA(id) = to_lower( condense( raw ) ).
-      FIND REGEX '^[a-z0-9]+(-[a-z0-9]+)*$' IN id.
-      IF sy-subrc <> 0 OR strlen( id ) > 64.
+      DATA(ref) = lcl_chat_skill_runtime=>canonical_ref( raw ).
+      IF ref IS INITIAL.
         rv_error = '选中的规则标识无效，请刷新列表后重试。'. RETURN.
       ENDIF.
-      APPEND id TO names.
+      APPEND ref TO names.
     ENDLOOP.
     SORT names BY table_line.
     DELETE ADJACENT DUPLICATES FROM names COMPARING table_line.
@@ -915,12 +1175,30 @@ CLASS lcl_chat_session IMPLEMENTATION.
     rv_notice = mv_skill_notice.
   ENDMETHOD.
 
+  METHOD get_used_skills.
+    rt_names = mt_used_skills.
+  ENDMETHOD.
+
+  METHOD check_used_skills.
+    LOOP AT mt_used_skills INTO DATA(ref).
+      DATA(current) = load_skill( ref ).
+      IF current-status <> 'OK'.
+        rv_error = |技能 { ref } 已停用、移除或暂不可核实。请重新提交问题。|.
+        RETURN.
+      ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+
   METHOD load_skill.
-    rs_skill = zcl_ai_skill_manager=>load( skill_id = iv_id ).
+    DATA(ref) = lcl_chat_skill_runtime=>canonical_ref( iv_id ).
+    IF ref IS INITIAL. rs_skill-status = 'NOT_FOUND'. RETURN. ENDIF.
+    DATA scope TYPE c LENGTH 1.
+    scope = ref(1).
+    rs_skill = zcl_ai_skill_manager=>load( skill_id = substring( val = ref off = 2 )
+      scope = scope ).
   ENDMETHOD.
 
   METHOD prepare_frozen_skills.
-    " 接受聊天提交时固定有权使用的定义。纯 SQL 走确定性表查询，只需要已核实的技能标识。
     DATA(for_prompt) = abap_true.
     IF iv_has_image = abap_false AND zcl_ai_table_select=>extract_user_sql( iv_prompt ) IS NOT INITIAL.
       for_prompt = abap_false.
@@ -931,82 +1209,139 @@ CLASS lcl_chat_session IMPLEMENTATION.
 
   METHOD freeze_skills.
     CLEAR: mv_turn_skill_context, mv_skill_notice, et_skills, ev_error.
-    DATA valid TYPE ty_skill_names.
+    DATA(inherits) = zcl_ai_skill_manager=>inherits_deployed_skills( ).
+    DATA explicit TYPE ty_skill_names.
     DATA unavailable TYPE ty_skill_names.
     DATA frozen TYPE ty_turn_skill.
-    DATA(use_snapshot) = abap_false.
     IF it_frozen_skills IS SUPPLIED.
-      use_snapshot = abap_true.
-      IF lines( it_frozen_skills ) <> lines( mt_selected_skills ).
-        ev_error = '本次提交的技能快照不完整，请重新提交。'. RETURN.
-      ENDIF.
-    ENDIF.
-    LOOP AT mt_selected_skills INTO DATA(id).
-      IF use_snapshot = abap_true.
-        READ TABLE it_frozen_skills WITH KEY skill_id = id INTO frozen.
-        IF sy-subrc <> 0 OR ( iv_for_prompt = abap_true AND frozen-rules IS INITIAL ).
+      LOOP AT it_frozen_skills INTO frozen.
+        DATA(ref) = lcl_chat_skill_runtime=>canonical_ref( frozen-skill_id ).
+        IF ref IS INITIAL OR ref <> frozen-skill_id OR line_exists( et_skills[ skill_id = ref ] )
+          OR ( iv_for_prompt = abap_true AND frozen-rules IS INITIAL )
+          OR ( frozen-deploy_mode IS NOT INITIAL AND frozen-deploy_mode <> 'A' AND frozen-deploy_mode <> 'M' )
+          OR ( frozen-deploy_mode IS NOT INITIAL AND ref(1) <> 'G' )
+          OR ( frozen-selected <> abap_true AND frozen-deploy_mode IS INITIAL )
+          OR ( iv_for_prompt = abap_false AND frozen-deploy_mode IS NOT INITIAL ).
           ev_error = '本次提交的技能快照无法核实，请重新提交。'. RETURN.
         ENDIF.
-      ELSE.
-        DATA(skill) = load_skill( id ).
+        IF inherits = abap_false AND frozen-deploy_mode IS NOT INITIAL.
+          IF frozen-selected <> abap_true. CONTINUE. ENDIF.
+          CLEAR frozen-deploy_mode.
+        ENDIF.
+        IF frozen-selected = abap_true. APPEND ref TO explicit. ENDIF.
+        CLEAR frozen-route_id.
+        APPEND frozen TO et_skills.
+      ENDLOOP.
+      SORT explicit BY table_line.
+      IF explicit <> mt_selected_skills.
+        ev_error = '本次提交的手选技能快照不完整，请重新提交。'. RETURN.
+      ENDIF.
+    ELSE.
+      explicit = mt_selected_skills.
+      DATA refs TYPE ty_skill_names.
+      refs = explicit.
+      DATA deployments TYPE zcl_ai_skill_manager=>ty_result.
+      IF iv_for_prompt = abap_true AND inherits = abap_true.
+        deployments = zcl_ai_skill_manager=>list_deployed( ).
+        IF deployments-status <> 'OK'.
+          ev_error = '无法读取当前客户端已部署的技能，请稍后重试。'. RETURN.
+        ENDIF.
+        LOOP AT deployments-entries INTO DATA(deployed).
+          APPEND |G:{ deployed-skill_id }| TO refs.
+        ENDLOOP.
+      ENDIF.
+      SORT refs BY table_line.
+      DELETE ADJACENT DUPLICATES FROM refs COMPARING table_line.
+      DATA mode TYPE c LENGTH 1.
+      LOOP AT refs INTO ref.
+        DATA(is_selected) = boolc( line_exists( explicit[ table_line = ref ] ) ).
+        DATA(skill) = load_skill( ref ).
         IF skill-status = 'NOT_FOUND'.
-          APPEND id TO unavailable.
+          IF is_selected = abap_true. APPEND ref TO unavailable. ENDIF.
           CONTINUE.
         ENDIF.
-        IF skill-status <> 'OK'.
-          ev_error = |无法读取所选规则 { id }，请稍后重试。|. RETURN.
+        IF skill-status <> 'OK' OR skill-rules IS INITIAL OR skill-entry-skill_id <> substring( val = ref off = 2 ).
+          ev_error = |无法核实技能 { ref }，请稍后重试。|. RETURN.
         ENDIF.
-        IF skill-entry-skill_id <> id OR skill-rules IS INITIAL.
-          ev_error = |无法核实所选规则 { id }，请刷新规则列表后重试。|. RETURN.
-        ENDIF.
-        frozen = VALUE #( skill_id = id name = skill-entry-name description = skill-entry-description
-          allowed_tools = skill-entry-allowed_tools first_tool = skill-entry-first_tool rules = skill-rules ).
+        mode = COND #( WHEN iv_for_prompt = abap_true AND inherits = abap_true AND ref(1) = 'G' THEN skill-entry-deploy_mode ).
+        IF is_selected = abap_false AND mode IS INITIAL. CONTINUE. ENDIF.
+        frozen = VALUE #( skill_id = ref selected = is_selected deploy_mode = mode
+          name = skill-entry-name description = skill-entry-description allowed_tools = skill-entry-allowed_tools
+          first_tool = skill-entry-first_tool ).
+        IF iv_for_prompt = abap_true. frozen-rules = skill-rules. ENDIF.
+        APPEND frozen TO et_skills.
+      ENDLOOP.
+      LOOP AT unavailable INTO ref.
+        DELETE explicit WHERE table_line = ref.
+      ENDLOOP.
+      mt_selected_skills = explicit.
+      IF unavailable IS NOT INITIAL.
+        mv_skill_notice = |以下技能已停用或删除，已取消手选：{ concat_lines_of( table = unavailable sep = '、' ) }。|.
       ENDIF.
-      APPEND id TO valid.
-      IF iv_for_prompt = abap_false.
-        CLEAR frozen-rules.
-      ENDIF.
-      APPEND frozen TO et_skills.
+    ENDIF.
+    DATA(metadata_bytes) = 0.
+    DATA(rules_bytes) = 0.
+    LOOP AT et_skills ASSIGNING FIELD-SYMBOL(<skill>).
+      <skill>-route_id = |s{ sy-tabix }|.
+      metadata_bytes = metadata_bytes + utf8_size( <skill>-description ) + utf8_size( <skill>-name ) + 256.
+      rules_bytes = rules_bytes + utf8_size( <skill>-rules ).
     ENDLOOP.
-    mt_selected_skills = valid.
-    IF unavailable IS NOT INITIAL.
-      mv_skill_notice = |以下规则已停用或删除，已取消选择：{ concat_lines_of( table = unavailable sep = '、' ) }。|.
+    IF metadata_bytes > 65536 OR rules_bytes > 1000000.
+      ev_error = '本题候选技能过多。请减少手选技能，或请管理员检查全员部署。'.
     ENDIF.
   ENDMETHOD.
 
   METHOD activate_skills.
     DATA matched TYPE ty_turn_skills.
+    DATA matches TYPE ty_skill_matches.
     DATA group TYPE string.
+    DATA primary TYPE string.
     DATA(only_local) = docs_local_only( iv_prompt ).
-    LOOP AT it_matches INTO DATA(match).
-      READ TABLE mt_skill_candidates WITH KEY skill_id = match-id INTO DATA(skill).
-      CHECK sy-subrc = 0.
-      IF only_local = abap_true AND skill-first_tool = zcl_ai_tool_search_sap_docs=>gc_name. CONTINUE. ENDIF.
-      IF NOT line_exists( matched[ skill_id = skill-skill_id ] ).
-        APPEND skill TO matched.
-        IF skill-allowed_tools IS NOT INITIAL.
-          IF mv_skill_restricted = abap_false.
-            mt_skill_allowed = skill-allowed_tools.
-            mv_skill_restricted = abap_true.
-          ELSE.
-            LOOP AT mt_skill_allowed INTO DATA(allowed).
-              DATA(allowed_index) = sy-tabix.
-              IF NOT line_exists( skill-allowed_tools[ table_line = allowed ] ).
-                DELETE mt_skill_allowed INDEX allowed_index.
-              ENDIF.
-            ENDLOOP.
-          ENDIF.
-        ENDIF.
+    matches = it_matches.
+    LOOP AT matches INTO DATA(router_match).
+      IF line_exists( mt_skill_candidates[ route_id = router_match-id ] ).
+        primary = router_match-task. EXIT.
       ENDIF.
+    ENDLOOP.
+    LOOP AT mt_skill_candidates INTO DATA(always) WHERE deploy_mode = 'A'.
+      IF NOT line_exists( matches[ id = always-route_id ] ).
+        APPEND VALUE #( id = always-route_id task = primary ) TO matches.
+      ENDIF.
+    ENDLOOP.
+    LOOP AT matches INTO DATA(match).
+      READ TABLE mt_skill_candidates WITH KEY route_id = match-id INTO DATA(skill).
+      CHECK sy-subrc = 0.
+      IF only_local = abap_true AND skill-first_tool = zcl_ai_tool_search_sap_docs=>gc_name.
+        IF skill-deploy_mode = 'A'.
+          mv_skill_notice = |本题限定本地查询，全员技能 { skill-name } 的外部首查未执行。|.
+        ENDIF.
+        CONTINUE.
+      ENDIF.
+      IF line_exists( matched[ skill_id = skill-skill_id ] ). CONTINUE. ENDIF.
+      APPEND skill TO matched.
+      lcl_chat_skill_runtime=>restrict_tools( EXPORTING it_allowed = skill-allowed_tools
+        CHANGING ct_allowed = mt_skill_allowed cv_restricted = mv_skill_restricted ).
       CHECK skill-first_tool IS NOT INITIAL.
       group = to_lower( condense( match-task ) ).
       group = substring( val = group len = nmin( val1 = strlen( group ) val2 = 120 ) ).
-      " 同一业务请求只采用路由排在前面的首调，独立请求逐项取得回执。
-      IF NOT line_exists( mt_skill_first[ task = group ] ).
-        APPEND VALUE #( task = group tool = skill-first_tool ) TO mt_skill_first.
+      IF group IS INITIAL. group = to_lower( condense( primary ) ). ENDIF.
+      READ TABLE mt_skill_first WITH KEY task = group ASSIGNING FIELD-SYMBOL(<prior>).
+      IF sy-subrc = 0.
+        IF <prior>-tool <> skill-first_tool AND ( <prior>-required = abap_true OR skill-deploy_mode IS NOT INITIAL ).
+          ev_question = '命中的技能对同一任务要求不同的首查。请调整本会话选择或请管理员核对全员部署。'.
+          RETURN.
+        ENDIF.
+        IF skill-deploy_mode IS NOT INITIAL. <prior>-required = abap_true. ENDIF.
+      ELSE.
+        APPEND VALUE #( task = group tool = skill-first_tool required = boolc( skill-deploy_mode IS NOT INITIAL ) )
+          TO mt_skill_first.
       ENDIF.
     ENDLOOP.
     CLEAR mt_skill_candidates.
+    IF mv_skill_restricted = abap_true AND mt_skill_allowed IS INITIAL.
+      ev_question = '本题命中的技能没有共同可用的工具。请调整本会话选择或请管理员核对全员部署。'.
+      RETURN.
+    ENDIF.
     LOOP AT mt_skill_first INTO DATA(first).
       IF skill_tool_allowed( first-tool ) = abap_false OR read_only_tool( first-tool ) IS NOT BOUND.
         ev_question = |当前命中技能的工具范围无法执行首查 { first-tool }。请选定本题需要的技能后再试。|.
@@ -1029,6 +1364,9 @@ CLASS lcl_chat_session IMPLEMENTATION.
       ms_metrics-stop_reason = 'TOKEN_BUDGET'.
       ev_error = '本题问题和所选规则超出首轮 Token 预算，请取消一部分规则或缩短问题后重发。'. RETURN.
     ENDIF.
+    LOOP AT matched INTO skill.
+      APPEND skill-skill_id TO mt_used_skills.
+    ENDLOOP.
     mv_turn_skill_context = context.
   ENDMETHOD.
 
@@ -1180,6 +1518,7 @@ CLASS lcl_chat_session IMPLEMENTATION.
   METHOD stop_text.
     CASE ms_metrics-stop_reason.
       WHEN 'TIME_BUDGET'. rv_text = '已到达本次执行的时间预算。'.
+      WHEN 'AUDIT_UNAVAILABLE'. rv_text = '工具调用审计暂不可用，本次查证已停止。'.
       WHEN 'TOOL_TIME'. rv_text = '有一次 SAP 工具执行耗时超过 60 秒。'.
       WHEN 'TOKEN_BUDGET'. rv_text = '已到达本次执行的 Token 预算。'.
       WHEN 'CONTEXT_LIMIT'. rv_text = '压缩后仍接近模型单次请求的上下文上限。'.
@@ -1240,6 +1579,11 @@ CLASS lcl_chat_session IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD reject_call.
+    IF iv_audit = abap_true.
+      IF audit_call( is_call = is_call iv_decision = 'BLOCK_' && iv_reason ) = abap_false.
+        ms_metrics-stop_reason = 'AUDIT_UNAVAILABLE'.
+      ENDIF.
+    ENDIF.
     DATA(content) = |\{"status":"NOT_EXECUTED","reason":"{ iv_reason }"\}|.
     IF iv_reason = 'KEEP_EXPLICIT_TABLE_AND_KEY_IN_FILTERED_READ'.
       " 让模型在原范围内修复请求，避免重复提交已拦截的单表查法。
@@ -1279,24 +1623,19 @@ CLASS lcl_chat_session IMPLEMENTATION.
       content = content ) ).
   ENDMETHOD.
 
+  METHOD audit_call.
+    rv_saved = zcl_ai_tool_executor=>record( call = is_call decision = iv_decision resource = iv_resource
+      turn_id = CONV string( mv_audit_turn ) ).
+  ENDMETHOD.
+
   METHOD read_only_tool.
-    DATA(registered) = mo_client->get_tools( ).
-    LOOP AT registered INTO DATA(tool).
-      IF tool IS NOT BOUND. CONTINUE. ENDIF.
-      DATA(details) = tool->get_tool_details( ).
-      IF details-name = iv_name.
-        IF ro_tool IS BOUND OR NOT line_exists( mt_read_only_tools[ table_line = tool ] ).
-          CLEAR ro_tool.
-          RETURN.
-        ENDIF.
-        ro_tool = tool.
-      ENDIF.
-    ENDLOOP.
+    ro_tool = zcl_ai_tool_executor=>resolve( name = iv_name client = mo_client approved_tools = mt_read_only_tools ).
   ENDMETHOD.
 
   METHOD scope_table_lookup.
     " 对短问题中明确给出的表与单个长编号保留原筛选。复杂调查仍由原流程处理。
     CHECK strlen( iv_prompt ) <= 360.
+    CHECK zcl_ai_tool_catalog=>can_use( zcl_ai_tool_read_table_data=>gc_name ) = abap_true.
     FIND REGEX '查|显示|读取|列出|筛选|找出|找到|回显|获取|提取|检索|看一下|看下|看一眼' IN iv_prompt.
     CHECK sy-subrc = 0.
     FIND REGEX '为什么|为何|原因|异常|诊断|源码|程序|回放|漏行|大于|小于|不少于|不超过|区间|范围|比较|不同|包含|含有|带有|名带|名称带|开头|结尾|LIKE|[<>≠]' IN iv_prompt IGNORING CASE.
@@ -1314,6 +1653,9 @@ CLASS lcl_chat_session IMPLEMENTATION.
       ELSEIF source_table IS INITIAL AND token-length BETWEEN 3 AND 30.
         SELECT SINGLE tabname FROM dd02l INTO source_table
           WHERE tabname = term AND as4local = 'A' AND as4vers = '0000' AND tabclass = 'TRANSP'.
+        IF sy-subrc <> 0 OR zcl_ai_repository=>may_read_directory( kind = 'TABL' name = CONV #( source_table ) ) = abap_false.
+          CLEAR source_table.
+        ENDIF.
       ENDIF.
     ENDLOOP.
     IF source_table IS NOT INITIAL AND key_value IS NOT INITIAL.
@@ -1342,15 +1684,12 @@ CLASS lcl_chat_session IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD execute_call.
-    DATA(skill_block) = skill_restriction( is_call ).
+    zcl_ai_tool_executor=>check_call(
+      EXPORTING call = is_call client = mo_client approved_tools = mt_read_only_tools
+        skill_reason = skill_restriction( is_call ) direct = io_direct user_sql = iv_user_sql table_tool = mo_table_data
+      IMPORTING approved = DATA(approved) reason = DATA(skill_block) ).
     IF skill_block IS NOT INITIAL.
       reject_call( is_call = is_call iv_reason = skill_block ).
-      RETURN.
-    ENDIF.
-    DATA(approved) = read_only_tool( is_call-function-name ).
-    IF approved IS NOT BOUND OR ( io_direct IS BOUND AND io_direct <> approved )
-      OR ( iv_user_sql IS NOT INITIAL AND ( is_call-function-name <> zcl_ai_tool_read_table_data=>gc_name OR io_direct <> mo_table_data ) ).
-      reject_call( is_call = is_call iv_reason = 'TOOL_POLICY' ).
       RETURN.
     ENDIF.
     DATA(direct) = io_direct.
@@ -1405,43 +1744,39 @@ CLASS lcl_chat_session IMPLEMENTATION.
       name = is_call-function-name arguments = arguments( is_call ) ).
     ADD 1 TO ms_metrics-calls.
     RAISE EVENT progress EXPORTING iv_text = `ZAI_TOOL|` && |{ trace-round }| && `|` && trace-name.
+    DATA(before_count) = lines( mo_client->get_messages( ) ).
     DATA(started) = get_time( ).
-    TRY.
-        IF direct IS BOUND.
-          DATA result TYPE zif_llm_tool=>tool_result.
-          IF iv_user_sql IS NOT INITIAL.
-            result = mo_table_data->execute_user_select( sql = iv_user_sql tool_call_id = is_call-id ).
-          ELSE.
-            result = direct->execute( data = is_call-function-arguments tool_call_id = is_call-id ).
-          ENDIF.
-          IF result-tool_call_id <> is_call-id OR result-name <> is_call-function-name OR result-data IS NOT BOUND.
-            RAISE EXCEPTION TYPE zcx_llm_validation
-              EXPORTING textid = zcx_llm_validation=>tool_call_not_found attr1 = is_call-id.
-          ENDIF.
-          mo_client->add_tool_result( direct ).
-          rr_data = result-data.
-        ELSE.
-          mo_client->execute_tool( is_call-id ).
-        ENDIF.
-        trace-status = 'RETURNED'.
-      CATCH cx_root.
-        reject_call( is_call = is_call iv_reason = 'EXECUTION_ERROR' ).
-        trace-status = 'EXECUTION_ERROR'.
-    ENDTRY.
+    zcl_ai_tool_executor=>dispatch(
+      EXPORTING call = is_call client = mo_client approved = approved direct = direct user_sql = iv_user_sql table_tool = mo_table_data
+      IMPORTING result_data = rr_data returned = DATA(returned) ).
+    IF returned = abap_false.
+      reject_call( is_call = is_call iv_reason = 'EXECUTION_ERROR' iv_audit = abap_false ).
+    ENDIF.
     trace-elapsed_ms = elapsed_ms( started ).
 
     " 正文留在会话历史，跟踪表通过同一个调用 ID 找到完整回执。
     DATA(messages) = mo_client->get_messages( ).
-    READ TABLE messages INDEX lines( messages ) INTO DATA(message).
-    IF trace-status = 'RETURNED' AND sy-subrc = 0 AND message-role = zif_llm_client=>role_tool
-        AND message-tool_call_id = is_call-id.
-      DATA: BEGIN OF receipt, status TYPE string, END OF receipt.
-      TRY.
-          zcl_llm_common=>from_json( EXPORTING json = message-content CHANGING data = receipt ).
-          IF receipt-status IS NOT INITIAL. trace-status = receipt-status. ENDIF.
-        CATCH cx_root.
-          " 工具回执不一定采用带状态字段的结构。
-      ENDTRY.
+    DATA(receipt) = zcl_ai_tool_executor=>inspect_receipt(
+      messages = messages previous_count = before_count call = is_call returned = returned ).
+    trace-status = receipt-status.
+    DATA(sql_resources) = zcl_ai_tool_executor=>sql_audit_scope( iv_user_sql ).
+    IF audit_call( is_call = is_call iv_decision = receipt-decision iv_resource = sql_resources ) = abap_false.
+      " 客户端执行工具时会先追加回执。登记失败须撤下本次回执，保留本题此前已核实的证据。
+      DATA(first_new) = before_count + 1.
+      DELETE messages FROM first_new.
+      mo_client->clear_messages( ).
+      mo_client->add_messages( messages ).
+      mo_client->add_message( VALUE #( role = zif_llm_client=>role_tool name = is_call-function-name
+        tool_call_id = is_call-id content = '{"status":"AUDIT_UNAVAILABLE"}' ) ).
+      CLEAR rr_data.
+      trace-status = 'AUDIT_UNAVAILABLE'.
+      APPEND trace TO mt_tool_trace.
+      ms_metrics-stop_reason = 'AUDIT_UNAVAILABLE'.
+      check_budget( ).
+      RETURN.
+    ENDIF.
+    IF receipt-found = abap_true.
+      DATA(message) = receipt-message.
       IF is_call-function-name = zcl_ai_tool_read_table_data=>gc_name.
         INSERT VALUE #( tool_id = is_call-id content = sql_history_summary( message-content ) ) INTO TABLE mt_sql_summaries.
         IF mv_lookup_table IS NOT INITIAL AND ( trace-status = 'NO_ROWS' OR trace-status = 'OK' ).
@@ -1481,11 +1816,12 @@ CLASS lcl_chat_session IMPLEMENTATION.
       ENDIF.
     ENDIF.
     APPEND trace TO mt_tool_trace.
-    IF mt_skill_first IS NOT INITIAL AND trace-name = mt_skill_first[ 1 ]-tool
+    IF receipt-found = abap_true AND mt_skill_first IS NOT INITIAL AND trace-name = mt_skill_first[ 1 ]-tool
       AND trace-status <> 'INVALID_INPUT' AND trace-status <> 'PRIVATE_OR_UNSUPPORTED_TOPIC'
       AND trace-status <> 'INVALID_ARGUMENTS' AND trace-status <> 'MISSING_ARGUMENTS'
       AND trace-status <> 'MISSING_BINDING' AND trace-status <> 'INVALID_BINDING' AND trace-status <> 'NOT_EXECUTED'.
       APPEND trace TO mt_skill_completed.
+      APPEND is_call-id TO mt_skill_receipts.
       DELETE mt_skill_first INDEX 1.
       CLEAR mv_skill_retry.
     ENDIF.
@@ -1504,6 +1840,9 @@ CLASS lcl_chat_session IMPLEMENTATION.
     ADD 1 TO ms_metrics-rounds.
     RAISE EVENT progress EXPORTING iv_text = '正在查询授权的 SAP 表数据……'.
     execute_call( is_call = call io_direct = mo_table_data iv_user_sql = iv_sql ).
+    IF ms_metrics-stop_reason = 'AUDIT_UNAVAILABLE'.
+      mo_client->add_message( VALUE #( role = zif_llm_client=>role_assistant content = stop_text( ) ) ).
+    ENDIF.
   ENDMETHOD.
 
   METHOD run_batch.
@@ -1573,16 +1912,13 @@ CLASS lcl_chat_session IMPLEMENTATION.
       rv_reason = docs_restriction( is_call ).
       RETURN.
     ENDIF.
-    IF tool_name = zcl_ai_tool_read_po_iv=>gc_name.
-      IF ms_action_intent-investigation = 'PO_IV_CHECK' AND line_exists( mt_tool_trace[ name = tool_name ] ).
-        rv_reason = 'PO_IV_CHECK_SCOPE'.
-      ELSE.
-        rv_reason = po_iv_restriction( is_call ).
-      ENDIF.
-      RETURN.
-    ENDIF.
-    IF ms_action_intent-investigation = 'PO_IV_CHECK'.
-      rv_reason = 'PO_IV_CHECK_SCOPE'.
+    IF tool_name = zcl_ai_tool_read_po_iv=>gc_name OR ms_action_intent-investigation = zcl_ai_po_iv_scenario=>gc_investigation.
+      DATA question_text TYPE string.
+      DATA(history) = mo_client->get_messages( ).
+      READ TABLE history INDEX mv_first_message INTO DATA(question).
+      IF sy-subrc = 0 AND question-role = zif_llm_client=>role_user. question_text = question-content. ENDIF.
+      rv_reason = zcl_ai_po_iv_scenario=>restriction( call = is_call question = question_text
+        investigation = ms_action_intent-investigation was_called = boolc( line_exists( mt_tool_trace[ name = tool_name ] ) ) ).
       RETURN.
     ENDIF.
     IF mv_replay_scope_limited = abap_true AND tool_name = zcl_ai_tool_read_table_data=>gc_name.
@@ -1855,51 +2191,6 @@ CLASS lcl_chat_session IMPLEMENTATION.
     IF docs_count >= 2. rv_reason = 'DOCS_REQUEST_LIMIT'. ENDIF.
   ENDMETHOD.
 
-  METHOD po_iv_restriction.
-    rv_reason = 'KEEP_PO_IV_SCOPE'.
-    CHECK is_call-function-arguments IS BOUND.
-    FIELD-SYMBOLS <query> TYPE zcl_ai_tool_read_po_iv=>ty_input.
-    ASSIGN is_call-function-arguments->* TO <query>.
-    CHECK <query> IS ASSIGNED.
-    DATA(history) = mo_client->get_messages( ).
-    READ TABLE history INDEX mv_first_message INTO DATA(question).
-    CHECK sy-subrc = 0 AND question-role = zif_llm_client=>role_user.
-
-    DATA(text) = question-content.
-    REPLACE ALL OCCURRENCES OF REGEX 'https?://[^[:space:]<>"''`()，。；、！？）】]+' IN text WITH space.
-    FIND ALL OCCURRENCES OF REGEX
-      '(^|[^A-Za-z0-9])(采购订单编号|采购订单号|采购订单|采购单号|采购单|purchase[[:space:]]+order|PO)[[:space:]：:=#]*(为|是|number)?[[:space:]：:=#]*([0-9]{1,10})([^0-9]|$)'
-      IN text IGNORING CASE RESULTS DATA(orders).
-    CHECK lines( orders ) = 1.
-    DATA(order_match) = orders[ 1 ].
-    READ TABLE order_match-submatches INDEX 4 INTO DATA(order_part).
-    CHECK sy-subrc = 0 AND order_part-length > 0.
-    FIND ALL OCCURRENCES OF REGEX
-      '(行项目号|行项目|项目号|项目|行号|item|position)[[:space:]：:=#]*([0-9]{1,5})([^0-9]|$)|第[[:space:]]*([0-9]{1,5})[[:space:]]*(行|项)'
-      IN text IGNORING CASE RESULTS DATA(items).
-    CHECK lines( items ) = 1.
-    DATA(item_match) = items[ 1 ].
-    READ TABLE item_match-submatches INDEX 2 INTO DATA(item_part).
-    IF sy-subrc <> 0 OR item_part-length <= 0.
-      READ TABLE item_match-submatches INDEX 4 INTO item_part.
-    ENDIF.
-    CHECK sy-subrc = 0 AND item_part-length > 0.
-
-    DATA(document) = substring( val = text off = order_part-offset len = order_part-length ).
-    DATA(item) = substring( val = text off = item_part-offset len = item_part-length ).
-    DATA(requested_document) = <query>-document_number.
-    DATA(requested_item) = <query>-item_number.
-    CHECK requested_document IS NOT INITIAL AND requested_document CO '0123456789'
-      AND requested_item IS NOT INITIAL AND requested_item CO '0123456789'.
-    SHIFT document LEFT DELETING LEADING '0'.
-    SHIFT item LEFT DELETING LEADING '0'.
-    SHIFT requested_document LEFT DELETING LEADING '0'.
-    SHIFT requested_item LEFT DELETING LEADING '0'.
-    CHECK document IS NOT INITIAL AND item IS NOT INITIAL
-      AND requested_document = document AND requested_item = item.
-    CLEAR rv_reason.
-  ENDMETHOD.
-
   METHOD may_repair_investigation.
     CHECK mv_investigation_retried = abap_false.
     CASE iv_reason.
@@ -1930,9 +2221,7 @@ CLASS lcl_chat_session IMPLEMENTATION.
         DATA(history) = mo_client->get_messages( ).
         READ TABLE history INDEX mv_first_message INTO DATA(question).
         IF sy-subrc = 0 AND question-role = zif_llm_client=>role_user.
-          FIND REGEX '采购订单|采购单|purchase[[:space:]]+order|(^|[^A-Za-z0-9])PO[[:space:]]*[0-9]'
-            IN question-content IGNORING CASE.
-          rv_allowed = boolc( sy-subrc = 0 ).
+          rv_allowed = zcl_ai_po_iv_scenario=>discusses_order( question-content ).
         ENDIF.
     ENDCASE.
   ENDMETHOD.
@@ -1986,7 +2275,7 @@ CLASS lcl_chat_session IMPLEMENTATION.
     payload-image_observation = iv_image_context.
     payload-pending_clarification = ms_pending_intent.
     LOOP AT mt_skill_candidates INTO DATA(candidate_skill).
-      APPEND VALUE #( id = candidate_skill-skill_id name = candidate_skill-name
+      APPEND VALUE #( id = candidate_skill-route_id name = candidate_skill-name
         description = candidate_skill-description first_tool = candidate_skill-first_tool ) TO payload-skill_candidates.
     ENDLOOP.
     DATA(user_text) = to_upper( iv_prompt ).
@@ -2051,8 +2340,7 @@ CLASS lcl_chat_session IMPLEMENTATION.
       && `For business diagnosis, set docs_needed=true when standard prerequisites, process stages, or a standard rule are needed to decide what to verify. `
       && `Use false for pure local lookup, known message lookup, custom code investigation, and when the next check is clear without documentation. `
       && `When the user asks to compare standard conditions with a specific document's data, use BUSINESS_DIAGNOSIS with docs_needed=true; leave candidate_tcode empty unless they report trouble taking an action through an interface. `
-      && `For a check limited to goods-receipt-based invoice verification on one purchase order item, use PO_IV_CHECK. Set docs_needed=true if asked for standard conditions. `
-      && `PO_IV_CHECK covers the item flag, effective current receipts and whether those facts alone prove historical sequence. It does not cover an explicit invoice record investigation, transactions, or additional independent requests. `
+      && zcl_ai_po_iv_scenario=>routing( )
       && `For a direct question about what standard SAP behavior means or requires, use PROCEED and SAP_DOCS even if the user never mentions SAP Help or links. `
       && `A question about an actual value, record or error in the current system uses the local investigation. `
       && `Respect explicit requests to keep the check local or to skip documentation lookup. `
@@ -2226,11 +2514,9 @@ CLASS lcl_chat_session IMPLEMENTATION.
         && `使用最贴近的主题编号。用户未提供链接时留空 official_url。只有明确要核对某一章节时才指定 section。`
         && `文档查证结束后，继续用户明确要求而尚未完成的本地只读查证。服务不可用时简要说明，另有本地回执时仍报告已证实的本地事实。`
         && `只问单个标准场景的条件或操作顺序时，以两到六句话回答已核实的要点，避免复述来源区。未要求现场检查时省略现场回执要求和假设场景。`
-        && gc_doc_evidence_policy && gc_doc_local_policy.
+        && gc_doc_evidence_policy && zcl_ai_po_iv_scenario=>gc_doc_local_policy.
     ELSEIF ms_action_intent-investigation = 'PO_IV_CHECK'.
-      rv_context = `用 READ_PO_IV 核对用户明确指定的采购订单行，键缺失则只问缺的键。一次回执后直接说明当前观察和历史时序的证据缺口。`
-        && `用户只问当前值时直接答当前值，省略历史及过账限制。读取记录条数包含可能的冲销或退货，无法据此确认实际收货次数。`
-        && gc_doc_local_policy.
+      rv_context = zcl_ai_po_iv_scenario=>context( ).
       IF wants_sap_docs( ) = abap_true.
         rv_context = rv_context && `用户也要求标准条件，用 SEARCH_SAP_DOCS 核实 SAP ERP 的对应公开主题，按实际回执与当前观察对照。`
           && gc_doc_evidence_policy.
@@ -2242,7 +2528,7 @@ CLASS lcl_chat_session IMPLEMENTATION.
       IF wants_sap_docs( ) = abap_true.
         rv_context = rv_context && `需要标准规则时用 SEARCH_SAP_DOCS 查最贴近的公开主题；涉及 ED1 而未指定产品时用 SAP_ERP，版本未指定则留空。`
           && `用户要求按标准条件核对现场时，拿到现场回执后继续核实标准条件。公开目录主题可直接用 topic_id。`
-          && `文档查证结束或版本冲突后继续尚需的现场核验。` && gc_doc_evidence_policy && gc_doc_local_policy.
+          && `文档查证结束或版本冲突后继续尚需的现场核验。` && gc_doc_evidence_policy && zcl_ai_po_iv_scenario=>gc_doc_local_policy.
       ENDIF.
     ENDIF.
     IF ms_action_intent-investigation = 'ENHANCEMENT_PATH'.
@@ -2326,6 +2612,7 @@ CLASS lcl_chat_session IMPLEMENTATION.
       APPEND VALUE #( sign = 'I' option = 'EQ' low = code ) TO explicit_codes.
     ENDLOOP.
     IF explicit_codes IS NOT INITIAL.
+      CHECK read_only_tool( 'GET_OBJECT_INFO' ) IS BOUND.
       DATA existing_codes TYPE STANDARD TABLE OF tcode WITH EMPTY KEY.
       SELECT tcode FROM tstc INTO TABLE existing_codes WHERE tcode IN explicit_codes.
       IF existing_codes IS NOT INITIAL.
@@ -2761,36 +3048,6 @@ CLASS lcl_chat_session IMPLEMENTATION.
     rv_text = |### SAP Help 查证| && separator && concat_lines_of( table = rows sep = separator ).
   ENDMETHOD.
 
-  METHOD po_iv_receipt.
-    DATA result TYPE zcl_ai_tool_read_po_iv=>ty_result.
-    TRY.
-        zcl_llm_common=>from_json( EXPORTING json = is_message-content CHANGING data = result ).
-      CATCH cx_root.
-        RETURN.
-    ENDTRY.
-    CHECK result-status IS NOT INITIAL.
-    rv_text = |READ_PO_IV { result-status }。{ result-message }|.
-    CHECK result-status = 'OK'.
-    DATA(flag) = COND string( WHEN result-gr_based_iv = 'SATISFIED' THEN '已勾选'
-                              WHEN result-gr_based_iv = 'NOT_SATISFIED' THEN '未勾选' ELSE '未知' ).
-    DATA(receipt) = COND string( WHEN result-goods_receipt = 'SATISFIED' THEN '有'
-                                 WHEN result-goods_receipt = 'NOT_SATISFIED' THEN '无' ELSE '未知' ).
-    rv_text = |{ rv_text } 采购订单 { result-document_number } 行 { result-item_number }（客户端 { result-client }）。|
-      && | { result-observed_date DATE = ISO } { result-observed_time TIME = ISO } 观察，基于收货的发票校验标志 { flag }。|
-      && | 当前有效收货 { receipt }。订单历史 { result-history_status }。|
-      && | 读取 { result-history_count } 条收货相关记录，可能包含冲销或退货。|.
-    IF result-history_status = 'CURRENT_HISTORY_CHECKED'.
-      rv_text = |{ rv_text } 当前净收货 { result-net_receipt_quantity } { result-order_unit }。|.
-      IF result-last_receipt_posting_date IS NOT INITIAL.
-        rv_text = |{ rv_text } 最近收货记录过账日 { result-last_receipt_posting_date DATE = ISO }。|.
-      ENDIF.
-    ENDIF.
-    IF result-history_truncated = abap_true.
-      rv_text = |{ rv_text } 订单历史有截断。|.
-    ENDIF.
-    rv_text = |{ rv_text } 该次发票录入前是否已收货：未知。本次未核对该发票的历史时序。|.
-  ENDMETHOD.
-
   METHOD curated_answer.
     CHECK ms_action_intent-investigation = 'SAP_DOCS' AND ms_action_intent-docs_section_only = abap_true
       AND mv_first_message > 0 AND mv_turn_skill_context IS INITIAL.
@@ -2962,6 +3219,7 @@ CLASS lcl_chat_session IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD lookup_result.
+    CHECK ms_metrics-stop_reason <> 'AUDIT_UNAVAILABLE'.
     " 用刚执行的请求 ID 核对结果，避免拿到适配器上一轮缓存的对象。
     DATA(result) = mo_info_tool->get_result( ).
     CHECK result-tool_call_id = iv_call_id AND result-data IS BOUND.
@@ -3002,7 +3260,7 @@ CLASS lcl_chat_session IMPLEMENTATION.
             DATA(doc_text) = docs_receipt( is_message = is_message iv_limit = iv_limit ).
             IF doc_text IS NOT INITIAL. rv_text = doc_text. ENDIF.
           WHEN zcl_ai_tool_read_po_iv=>gc_name.
-            DATA(po_text) = po_iv_receipt( is_message ).
+            DATA(po_text) = zcl_ai_po_iv_scenario=>receipt( is_message ).
             IF po_text IS NOT INITIAL. rv_text = po_text. ENDIF.
           WHEN 'READ_SOURCE'.
             DATA page TYPE zcl_ai_tool_read_source=>ty_output.
@@ -3474,7 +3732,7 @@ CLASS lcl_chat_session IMPLEMENTATION.
     IF iv_first > 0.
       LOOP AT it_messages INTO DATA(po_message) FROM iv_first
           WHERE role = zif_llm_client=>role_tool AND name = zcl_ai_tool_read_po_iv=>gc_name.
-        DATA(po) = po_iv_receipt( po_message ).
+        DATA(po) = zcl_ai_po_iv_scenario=>receipt( po_message ).
         IF po IS NOT INITIAL AND NOT line_exists( lines_out[ table_line = po ] ). APPEND po TO lines_out. ENDIF.
       ENDLOOP.
       DATA best_sql TYPE zllm_msg.
@@ -3632,7 +3890,7 @@ CLASS lcl_chat_session IMPLEMENTATION.
     DATA(summary_evidence) = COND string( WHEN mv_sql_scope = abap_true THEN gc_sql_evidence ELSE gc_action_evidence ).
     summary_evidence = summary_evidence && gc_sample_evidence.
     IF wants_sap_docs( ) = abap_true.
-      summary_evidence = summary_evidence && gc_doc_note_policy && gc_doc_evidence_policy && gc_doc_local_policy.
+      summary_evidence = summary_evidence && gc_doc_note_policy && gc_doc_evidence_policy && zcl_ai_po_iv_scenario=>gc_doc_local_policy.
     ENDIF.
     IF mv_lookup_ready = abap_true.
       summary_evidence = summary_evidence && gc_table_answer.
@@ -3836,7 +4094,15 @@ CLASS lcl_chat_session IMPLEMENTATION.
           THEN '归档中的查证已结束，请重新提交问题。' ELSE '当前没有等待确认的 Token 预算。' ).
         RETURN.
       ENDIF.
+      DATA(skill_error) = check_used_skills( ).
       retire_pause( ).
+      recheck_pause( ).
+      IF skill_error IS NOT INITIAL OR mv_skill_receipt_withheld = abap_true.
+        command = gc_finish.
+        CLEAR mv_turn_skill_context.
+        mv_skill_notice = COND #( WHEN skill_error IS NOT INITIAL THEN skill_error
+          ELSE '首查回执未通过当前权限复核，已按仍可使用的证据作答。' ).
+      ENDIF.
       mv_elapsed_before = ms_metrics-elapsed_ms.
       mv_started = get_time( ).
       TRY.
@@ -3862,6 +4128,7 @@ CLASS lcl_chat_session IMPLEMENTATION.
     ENDIF.
 
     retire_pause( ).
+    archive_previous_turn( ).
     CLEAR: ms_metrics, mt_tool_trace, mv_last_prompt_tokens, mv_last_prompt_chars,
            mv_token_waived, mv_source_scope, mv_sql_scope, mv_replay_scope_limited, mv_sql_plan_round,
            mv_sql_sample_checked, mv_investigation_retried, mv_verified_sql_call,
@@ -3869,10 +4136,14 @@ CLASS lcl_chat_session IMPLEMENTATION.
            mv_compact, mv_elapsed_before, mv_mixed_write,
            ms_action_intent, mv_auto_scopes, mv_lookup_table, mv_lookup_value, mv_lookup_ready, mv_lookup_retries,
            mv_turn_skill_context, mv_candidate_tcode, mv_candidate_status, mt_skill_candidates,
-           mt_skill_first, mt_skill_completed, mt_skill_allowed, mv_skill_restricted, mv_skill_retry, mv_skill_docs.
+           mt_skill_first, mt_skill_completed, mt_skill_allowed, mt_used_skills, mt_skill_receipts, mv_skill_receipt_withheld,
+           mv_skill_restricted, mv_skill_retry, mv_skill_docs.
     mv_started = get_time( ).
     DATA(before_turn) = mo_client->get_messages( ).
     TRY.
+        " 同一题暂停与续跑共用该标识；同步入口由服务器生成，后台沿用已封存请求的标识。
+        mv_audit_turn = iv_request_id.
+        IF mv_audit_turn IS INITIAL. mv_audit_turn = cl_system_uuid=>create_uuid_c32_static( ). ENDIF.
         DATA user_sql TYPE string.
         IF iv_image_context IS INITIAL.
           user_sql = zcl_ai_table_select=>extract_user_sql( prompt ).
@@ -3886,6 +4157,9 @@ CLASS lcl_chat_session IMPLEMENTATION.
         ENDIF.
         IF rv_error IS NOT INITIAL.
           ms_metrics-elapsed_ms = active_elapsed( ). RETURN.
+        ENDIF.
+        IF mt_selected_skills IS NOT INITIAL OR mt_skill_candidates IS NOT INITIAL OR iv_image_context IS NOT INITIAL.
+          CLEAR mv_plain_history.
         ENDIF.
         IF user_sql IS NOT INITIAL.
           CLEAR ms_pending_intent.
@@ -3904,7 +4178,7 @@ CLASS lcl_chat_session IMPLEMENTATION.
         mv_first_message = lines( before_turn ) + 1.
         mo_client->add_message( VALUE #( role = zif_llm_client=>role_user content = prompt ) ).
         IF iv_image_context IS NOT INITIAL AND policy <> 'DENY_WRITE'.
-          mo_client->add_message( VALUE #( role = zif_llm_client=>role_assistant
+          mo_client->add_message( VALUE #( role = zif_llm_client=>role_assistant name = 'ZAI_USER_IMAGE'
             content = |截图观察（待核实）{ cl_abap_char_utilities=>newline }{ iv_image_context }| ) ).
         ENDIF.
         IF policy = 'DENY_WRITE'.
@@ -4024,7 +4298,7 @@ CLASS lcl_chat_session IMPLEMENTATION.
     ENDIF.
     LOOP AT rt_messages ASSIGNING FIELD-SYMBOL(<msg>) WHERE role = zif_llm_client=>role_tool.
       IF <msg>-name = zcl_ai_tool_read_po_iv=>gc_name.
-        DATA(po_fact) = po_iv_receipt( <msg> ).
+        DATA(po_fact) = zcl_ai_po_iv_scenario=>receipt( <msg> ).
         IF po_fact IS NOT INITIAL. <msg>-content = po_fact. ENDIF.
       ELSEIF iv_full = abap_true OR ( <msg>-name = zcl_ai_tool_search_sap_docs=>gc_name
           AND <msg>-content <> zcl_ai_sap_doc_evidence=>without_note_urls( <msg>-content ) ).
@@ -4058,6 +4332,10 @@ CLASS lcl_chat_session IMPLEMENTATION.
           check_budget( iv_between_rounds = abap_true ).
           IF ms_metrics-stop_reason = 'TOOL_POLICY'.
             mo_client->add_message( VALUE #( role = zif_llm_client=>role_assistant content = gc_write_blocked ) ).
+            EXIT.
+          ENDIF.
+          IF ms_metrics-stop_reason = 'AUDIT_UNAVAILABLE'.
+            mo_client->add_message( VALUE #( role = zif_llm_client=>role_assistant content = stop_text( ) ) ).
             EXIT.
           ENDIF.
           IF ms_metrics-stop_reason IS NOT INITIAL.
@@ -4160,6 +4438,11 @@ CLASS lcl_chat_session IMPLEMENTATION.
             ms_metrics-stop_reason = extension_stop_reason( response-choice-tool_calls ).
           ENDIF.
           IF ms_metrics-stop_reason IS NOT INITIAL.
+            LOOP AT response-choice-tool_calls INTO DATA(blocked_call).
+              IF audit_call( is_call = blocked_call iv_decision = 'BLOCK_' && ms_metrics-stop_reason ) = abap_false.
+                ms_metrics-stop_reason = 'AUDIT_UNAVAILABLE'.
+              ENDIF.
+            ENDLOOP.
             mo_client->clear_messages( ).
             mo_client->add_messages( before_answer ).
             CLEAR pending.
@@ -4171,6 +4454,7 @@ CLASS lcl_chat_session IMPLEMENTATION.
           RAISE EVENT progress EXPORTING iv_text = 'AI 正在读取 SAP 数据……'.
           run_batch( response-choice-tool_calls ).
           CLEAR pending.
+          IF ms_metrics-stop_reason = 'AUDIT_UNAVAILABLE'. CONTINUE. ENDIF.
           response_stage = '工具执行后的 LLM 调用失败'.
           IF mv_lookup_ready = abap_true AND mt_skill_first IS INITIAL.
             rv_error = summarize( iv_first = mv_first_message ).

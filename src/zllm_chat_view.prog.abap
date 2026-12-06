@@ -12,6 +12,9 @@ CLASS lcl_chat_view DEFINITION FINAL CREATE PRIVATE.
            ty_session_entries TYPE STANDARD TABLE OF ty_session_entry WITH EMPTY KEY,
            BEGIN OF ty_skill_entry,
              skill_id TYPE string,
+             scope TYPE c LENGTH 1,
+             owner TYPE syuname,
+             deploy_mode TYPE c LENGTH 1,
              name TYPE string,
              description TYPE string,
              allowed_tools TYPE string_table,
@@ -24,6 +27,18 @@ CLASS lcl_chat_view DEFINITION FINAL CREATE PRIVATE.
              mode TYPE string,
              can_manage TYPE abap_bool,
              entries TYPE ty_skill_entries,
+             inherited TYPE ty_skill_entries,
+             scope TYPE c LENGTH 1,
+             owner TYPE syuname,
+             keyword TYPE string,
+             state TYPE string,
+             after_id TYPE string,
+             next_id TYPE string,
+             editor TYPE string,
+             requirements TYPE string,
+             publish_source TYPE ty_skill_entry,
+             publish_target TYPE ty_skill_entry,
+             publish_token TYPE sysuuid_c32,
              selection TYPE string_table,
              list_error TYPE string,
              preview TYPE ty_skill_entry,
@@ -79,11 +94,14 @@ CLASS lcl_chat_view DEFINITION FINAL CREATE PRIVATE.
     CLASS-METHODS client_script RETURNING VALUE(rv_html) TYPE string.
     CLASS-METHODS composer_script RETURNING VALUE(rv_html) TYPE string.
     CLASS-METHODS live_script RETURNING VALUE(rv_html) TYPE string.
+    TYPES ty_font_steps TYPE STANDARD TABLE OF i WITH EMPTY KEY.
+    CLASS-METHODS font_steps RETURNING VALUE(rt_steps) TYPE ty_font_steps.
+    CLASS-METHODS font_styles IMPORTING iv_styles TYPE string RETURNING VALUE(rv_css) TYPE string.
     CLASS-METHODS font_script RETURNING VALUE(rv_html) TYPE string.
     CLASS-METHODS reply_markdown_script RETURNING VALUE(rv_html) TYPE string.
     CLASS-METHODS reply_inline_script RETURNING VALUE(rv_html) TYPE string.
     CLASS-METHODS reply_table_script RETURNING VALUE(rv_html) TYPE string.
-    CLASS-METHODS page_header RETURNING VALUE(rv_html) TYPE string.
+    CLASS-METHODS page_header IMPORTING iv_font_scale TYPE i RETURNING VALUE(rv_html) TYPE string.
 
     CLASS-METHODS navigation
       IMPORTING is_history TYPE ty_history_options
@@ -96,6 +114,9 @@ CLASS lcl_chat_view DEFINITION FINAL CREATE PRIVATE.
       RETURNING VALUE(rv_html) TYPE string.
     CLASS-METHODS skill_content IMPORTING is_panel TYPE ty_skill_panel RETURNING VALUE(rv_html) TYPE string.
     CLASS-METHODS skill_admin IMPORTING is_panel TYPE ty_skill_panel RETURNING VALUE(rv_html) TYPE string.
+    CLASS-METHODS skill_filters IMPORTING is_panel TYPE ty_skill_panel RETURNING VALUE(rv_html) TYPE string.
+    CLASS-METHODS skill_pages IMPORTING is_panel TYPE ty_skill_panel RETURNING VALUE(rv_html) TYPE string.
+    CLASS-METHODS skill_deploy_label IMPORTING iv_mode TYPE clike RETURNING VALUE(rv_label) TYPE string.
     CLASS-METHODS skill_selection IMPORTING is_panel TYPE ty_skill_panel RETURNING VALUE(rv_html) TYPE string.
     CLASS-METHODS skill_tools IMPORTING is_entry TYPE ty_skill_entry
       RETURNING VALUE(rv_html) TYPE string.
@@ -158,7 +179,8 @@ CLASS lcl_chat_view IMPLEMENTATION.
     DATA(lv_chat_body) = CONV string( '' ).
     DATA(lv_scroll_page) = ls_range-page.
     DATA(scale) = is_history-font_scale.
-    IF scale IS INITIAL. scale = 100. ENDIF.
+    DATA(steps) = font_steps( ).
+    IF NOT line_exists( steps[ table_line = scale ] ). scale = 100. ENDIF.
     IF is_history-skills-mode IS INITIAL.
       lv_pager = history_navigation( ls_range ).
       lv_chat_body = history( it_messages = it_messages is_range = ls_range ).
@@ -167,12 +189,12 @@ CLASS lcl_chat_view IMPLEMENTATION.
       lv_scroll_page = 1.
     ENDIF.
 
+    DATA(css) = styles( ).
     rv_html =
-      '<!DOCTYPE html><html><head>'
+      |<!DOCTYPE html><html class="fontScale{ scale }"><head>|
       && '<meta http-equiv="Content-Type" content="text/html; charset=utf-8">'
       && '<title>SAP AI Assistant</title>'
-      && styles( )
-      && '<style id="chatFontOverrides" type="text/css"></style>'
+      && '<style type="text/css">' && css && font_styles( css ) && '</style>'
       && client_script( )
       && '</head>'
       && |<body data-view-token="{ escape_text( iv_text = CONV string( is_history-view_token ) ) }"|
@@ -183,7 +205,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && navigation( is_history )
       && '<div class="middle" id="chatMain" role="main">'
       && '<table class="mainTable" width="100%" cellspacing="0" cellpadding="0" border="0">'
-      && page_header( )
+      && page_header( scale )
       && '<tr><td class="chatCell" valign="top">'
       && '<div id="chatPager">' && lv_pager && '</div>'
       && |<div class="chat" id="chatHistory" data-history-page="{ lv_scroll_page }"><div class="chatInner">|
@@ -249,10 +271,8 @@ CLASS lcl_chat_view IMPLEMENTATION.
       rv_html = rv_html && '<button type="button" class="menu navAction" data-session-id=""'
         && ' onclick="return requestSessionAction(&quot;CLEAR&quot;,this)">清空当前对话</button>'.
     ENDIF.
-    IF is_history-skills-can_manage = abap_true.
-      rv_html = rv_html && '<button type="button" class="menu navAction"'
-        && ' onclick="return requestSkillAction(&quot;SKILL_MANAGE&quot;)">技能管理</button>'.
-    ENDIF.
+    rv_html = rv_html && '<button type="button" class="menu navAction"'
+      && ' onclick="return requestSkillAction(&quot;SKILL_MANAGE&quot;)">技能管理</button>'.
     rv_html = rv_html && '<div class="section">Quick Actions</div>'
       && '<button type="button" class="menu quickButton" onclick="chooseQuick(&quot;Q1&quot;)">读取 SAP 源码</button>'
       && '<button type="button" class="menu quickButton" onclick="chooseQuick(&quot;Q2&quot;)">分析程序</button>'
@@ -361,55 +381,150 @@ CLASS lcl_chat_view IMPLEMENTATION.
       rv_html = rv_html && |<div class="skillNotice" role="alert">{ escape_text( is_panel-list_error ) }</div>|.
     ENDIF.
     IF is_panel-mode = 'ADMIN'.
-      IF is_panel-can_manage = abap_true. rv_html = rv_html && skill_admin( is_panel ). ENDIF.
+      rv_html = rv_html && skill_admin( is_panel ).
     ELSE.
       rv_html = rv_html && skill_selection( is_panel ).
     ENDIF.
     rv_html = rv_html && '</div>'.
   ENDMETHOD.
 
+  METHOD skill_filters.
+    DATA(personal) = COND string( WHEN is_panel-scope = 'P' THEN ' selected="selected"' ).
+    DATA(global) = COND string( WHEN is_panel-scope = 'G' THEN ' selected="selected"' ).
+    DATA(enabled) = COND string( WHEN is_panel-state = 'ENABLED' THEN ' selected="selected"' ).
+    DATA(disabled) = COND string( WHEN is_panel-state = 'DISABLED' THEN ' selected="selected"' ).
+    rv_html = '<div class="skillHelp"><label>范围 <select id="skillScope">'
+      && |<option value="P"{ personal }>我的技能</option><option value="G"{ global }>全局技能</option>|
+      && '</select></label> <label>名称或用途 '
+      && |<input id="skillKeyword" maxlength="100" value="{ escape_text( is_panel-keyword ) }"></label> |.
+    IF is_panel-mode = 'ADMIN'.
+      rv_html = rv_html && '<label>状态 <select id="skillState"><option value="">全部</option>'
+        && |<option value="ENABLED"{ enabled }>已启用</option><option value="DISABLED"{ disabled }>已停用</option>|
+        && '</select></label> '.
+      IF is_panel-can_manage = abap_true.
+        rv_html = rv_html && '<label>他人账号（仅个人库） '
+          && |<input id="skillOwner" maxlength="12" value="{ escape_text( CONV string( is_panel-owner ) ) }"></label> |.
+      ENDIF.
+    ENDIF.
+    rv_html = rv_html && '<button type="button" onclick="return requestSkillAction(&quot;SKILL_FILTER&quot;)">查询</button></div>'.
+  ENDMETHOD.
+
+  METHOD skill_pages.
+    IF is_panel-after_id IS NOT INITIAL.
+      rv_html = '<button type="button" onclick="return requestSkillAction(&quot;SKILL_FIRST&quot;)">回到首页</button> '.
+    ENDIF.
+    IF is_panel-next_id IS NOT INITIAL.
+      rv_html = rv_html && |<button type="button" data-skill-id="{ escape_text( is_panel-next_id ) }"|
+        && ' onclick="return requestSkillAction(&quot;SKILL_NEXT&quot;,this)">下一页</button>'.
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD skill_deploy_label.
+    CASE iv_mode.
+      WHEN 'A'. rv_label = '全员部署 · 每问必用'.
+      WHEN 'M'. rv_label = '全员部署 · 命中场景时必用'.
+    ENDCASE.
+  ENDMETHOD.
+
   METHOD skill_admin.
-    rv_html = '<div class="skillHelp"><p><strong>技能怎么用</strong>　技能可以指导 AI 查资料和回答，例如查 SAP 官方说明。</p>'
-      && '<p>上传 SKILL.md，确认安装后启用。回到对话点「本会话技能」，勾选后点「应用选择」。</p></div>'
-      && '<button type="button" class="smallButton" onclick="return requestSkillAction(&quot;SKILL_UPLOAD&quot;)">上传 SKILL.md</button>'.
+    rv_html = '<div class="skillHelp"><p><strong>技能怎么用</strong>　技能可以指导 AI 查资料和回答。</p>'
+      && '<p>上传或生成 SKILL.md，确认保存并启用后，在「本会话技能」中选择。</p>'.
+    IF is_panel-can_manage = abap_true AND is_panel-scope = 'G'.
+      rv_html = rv_html && '<p>全员部署覆盖当前客户端，ABAP 开头的账号除外。这些账号仍可手选已启用的技能。</p>'.
+    ENDIF.
+    rv_html = rv_html && '</div>' && skill_filters( is_panel ).
+    DATA(can_edit) = boolc( is_panel-scope = 'P' OR is_panel-can_manage = abap_true ).
+    IF can_edit = abap_true.
+      rv_html = rv_html && '<button type="button" class="smallButton"'
+        && ' onclick="return requestSkillAction(&quot;SKILL_UPLOAD&quot;)">上传 SKILL.md</button>'.
+      IF is_panel-scope = 'P' AND is_panel-owner IS INITIAL.
+        DATA(requirements) = escape_text( iv_text = is_panel-requirements iv_preserve_whitespace = abap_true ).
+        rv_html = rv_html && '<p><label for="skillRequirements">描述用途、步骤和回答方式</label></p>'
+          && |<textarea id="skillRequirements" class="skillMarkdown" rows="3" maxlength="8000">{ requirements }</textarea>|
+          && '<button type="button" onclick="return requestSkillAction(&quot;SKILL_GENERATE&quot;)">生成个人技能</button>'.
+      ENDIF.
+      IF is_panel-editor IS NOT INITIAL.
+        DATA(markdown) = escape_text( iv_text = is_panel-editor iv_preserve_whitespace = abap_true ).
+        rv_html = rv_html && '<div class="skillPreview"><label for="skillEditor">编辑 SKILL.md</label>'
+          && |<textarea id="skillEditor" class="skillMarkdown" rows="11" oninput="skillEditorDirty()">{ markdown }</textarea>|
+          && '<button type="button" onclick="return requestSkillAction(&quot;SKILL_REVIEW&quot;)">校验并预览</button>'
+          && '<button type="button" onclick="return requestSkillAction(&quot;SKILL_CANCEL&quot;)">取消</button></div>'.
+      ENDIF.
+    ENDIF.
     IF is_panel-preview_token IS NOT INITIAL.
-      DATA(lv_preview_action) = COND string( WHEN is_panel-preview-etag IS INITIAL THEN '确认安装' ELSE '确认替换' ).
-      DATA(lv_preview_note) = COND string( WHEN is_panel-preview-etag IS INITIAL THEN '首次安装后为停用状态。'
-                                           ELSE '替换后保留当前启停状态。' ).
+      DATA(lv_preview_action) = COND string( WHEN is_panel-preview-etag IS INITIAL THEN '确认保存' ELSE '确认替换' ).
+      DATA(lv_preview_note) = COND string( WHEN is_panel-preview-etag IS INITIAL THEN '首次保存后为停用状态。'
+        WHEN is_panel-preview-deploy_mode IS NOT INITIAL THEN '替换将影响当前客户端继承该技能的会话。'
+        ELSE '替换后保留当前启停状态。' ).
       DATA(lv_name) = escape_text( is_panel-preview-name ).
       DATA(lv_id) = escape_text( is_panel-preview-skill_id ).
       DATA(lv_key) = escape_text( CONV string( is_panel-preview_token ) ).
-      rv_html = rv_html && '<div class="skillPreview"><h3>安装预览</h3>'
-        && |<div><strong>{ lv_name }</strong> ({ lv_id })</div><p>{ lv_preview_note }</p>|
-        && skill_tools( is_panel-preview )
-        && '<pre class="skillMarkdown" aria-label="SKILL.md 原文">'
-        && escape_text( iv_text = is_panel-preview_markdown iv_preserve_whitespace = abap_true ) && '</pre>'
-        && |<button type="button" data-skill-etag="{ lv_key }"|
-        && | onclick="return requestSkillAction(&quot;SKILL_INSTALL&quot;,this)">{ lv_preview_action }</button>|
-        && '<button type="button" onclick="return requestSkillAction(&quot;SKILL_CANCEL&quot;)">取消预览</button></div>'.
+      DATA(scope_label) = COND string( WHEN is_panel-scope = 'G' THEN '全局技能' ELSE '个人技能' ).
+      rv_html = rv_html && '<div class="skillPreview"><h3>保存预览</h3>'
+        && |<div><strong>{ lv_name }</strong> ({ lv_id }) · { scope_label }</div><p>{ lv_preview_note }</p>|
+        && |<p>{ escape_text( is_panel-preview-description ) }</p>| && skill_tools( is_panel-preview )
+        && |<button type="button" id="skillConfirmSave" data-skill-etag="{ lv_key }"|
+        && | onclick="return requestSkillAction(&quot;SKILL_INSTALL&quot;,this)">{ lv_preview_action }</button></div>|.
+    ENDIF.
+    IF is_panel-publish_token IS NOT INITIAL.
+      DATA(publish_note) = COND string( WHEN is_panel-publish_target-deploy_mode IS NOT INITIAL
+        THEN '同名全局技能已部署，替换将影响当前客户端继承该技能的会话。'
+        WHEN is_panel-publish_target-etag IS NOT INITIAL THEN '发布将替换现有同名全局技能。'
+        ELSE '发布将建立可选的全局副本。' ).
+      rv_html = rv_html && '<div class="skillPreview"><h3>发布到全局</h3>'
+        && |<p>{ escape_text( is_panel-publish_source-name ) } · { publish_note }</p>|
+        && |<p>待发布：{ escape_text( is_panel-publish_source-description ) }</p>|
+        && skill_tools( is_panel-publish_source ).
+      IF is_panel-publish_target-etag IS NOT INITIAL.
+        rv_html = rv_html && |<p>现有全局：{ escape_text( is_panel-publish_target-description ) }</p>|
+          && skill_tools( is_panel-publish_target ).
+      ENDIF.
+      rv_html = rv_html && |<button type="button" data-skill-etag="{ is_panel-publish_token }"|
+        && ' onclick="return requestSkillAction(&quot;SKILL_PUBLISH&quot;,this)">确认发布</button>'
+        && '<button type="button" onclick="return requestSkillAction(&quot;SKILL_CANCEL&quot;)">取消</button></div>'.
     ENDIF.
 
     IF is_panel-list_error IS NOT INITIAL. RETURN. ENDIF.
-    rv_html = rv_html && '<h3>已安装技能</h3>'.
-    IF is_panel-entries IS INITIAL.
-      rv_html = rv_html && '<p>暂无已安装技能。</p>'. RETURN.
-    ENDIF.
+    rv_html = rv_html && '<h3>技能列表</h3>'.
+    IF is_panel-entries IS INITIAL. rv_html = rv_html && '<p>没有匹配的技能。</p>'. ENDIF.
     LOOP AT is_panel-entries INTO DATA(entry).
-      lv_name = escape_text( iv_text = entry-name iv_line_break = ` ` ).
-      lv_id = escape_text( iv_text = entry-skill_id iv_line_break = ` ` ).
-      lv_key = escape_text( iv_text = CONV string( entry-etag ) iv_line_break = ` ` ).
+      lv_name = escape_text( iv_text = entry-name iv_line_break = ' ' ).
+      lv_id = escape_text( iv_text = entry-skill_id iv_line_break = ' ' ).
+      lv_key = escape_text( iv_text = CONV string( entry-etag ) iv_line_break = ' ' ).
       DATA(lv_state) = COND string( WHEN entry-enabled = abap_true THEN '已启用' ELSE '已停用' ).
       DATA(lv_label) = COND string( WHEN entry-enabled = abap_true THEN '停用' ELSE '启用' ).
       DATA(lv_operation) = COND string( WHEN entry-enabled = abap_true THEN 'SKILL_DISABLE' ELSE 'SKILL_ENABLE' ).
+      DATA(deployed) = skill_deploy_label( entry-deploy_mode ).
+      DATA(attrs) = | data-skill-id="{ lv_id }" data-skill-etag="{ lv_key }" data-skill-title="{ lv_name }"|
+        && | data-skill-deployed="{ entry-deploy_mode }"|.
       rv_html = rv_html && '<div class="skillRow">'
-        && |<div><strong>{ lv_name }</strong> ({ lv_id }) <span class="skillState">{ lv_state }</span></div>|
-        && |<p>{ escape_text( entry-description ) }</p>|
-        && skill_tools( entry )
-        && |<button type="button" data-skill-id="{ lv_id }" data-skill-etag="{ lv_key }"|
-        && | onclick="return requestSkillAction(&quot;{ lv_operation }&quot;,this)">{ lv_label }</button>|
-        && |<button type="button" data-skill-id="{ lv_id }" data-skill-etag="{ lv_key }" data-skill-title="{ lv_name }"|
-        && ' onclick="return requestSkillAction(&quot;SKILL_DELETE&quot;,this)">卸载</button></div>'.
+        && |<strong>{ lv_name }</strong> ({ lv_id }) <span class="skillState">{ lv_state } { deployed }</span>|
+        && |<p>{ escape_text( entry-description ) }</p>| && skill_tools( entry ).
+      IF can_edit = abap_true.
+        rv_html = rv_html && |<button type="button"{ attrs }|
+          && ' onclick="return requestSkillAction(&quot;SKILL_EDIT&quot;,this)">编辑</button> '
+          && |<button type="button"{ attrs }|
+          && | onclick="return requestSkillAction(&quot;{ lv_operation }&quot;,this)">{ lv_label }</button> |
+          && |<button type="button"{ attrs }|
+          && ' onclick="return requestSkillAction(&quot;SKILL_DELETE&quot;,this)">卸载</button> '.
+        IF entry-scope = 'P' AND is_panel-can_manage = abap_true.
+          rv_html = rv_html && |<button type="button"{ attrs }|
+            && ' onclick="return requestSkillAction(&quot;SKILL_PUBLISH_PREVIEW&quot;,this)">发布到全局</button>'.
+        ENDIF.
+        IF entry-scope = 'G' AND entry-enabled = abap_true.
+          rv_html = rv_html && |<button type="button"{ attrs }|
+            && ' onclick="return requestSkillAction(&quot;SKILL_DEPLOY_A&quot;,this)">部署：每问必用</button> '
+            && |<button type="button"{ attrs }|
+            && ' onclick="return requestSkillAction(&quot;SKILL_DEPLOY_M&quot;,this)">部署：命中场景时必用</button> '.
+          IF entry-deploy_mode IS NOT INITIAL.
+            rv_html = rv_html && |<button type="button"{ attrs }|
+              && ' onclick="return requestSkillAction(&quot;SKILL_REVOKE&quot;,this)">撤回部署</button>'.
+          ENDIF.
+        ENDIF.
+      ENDIF.
+      rv_html = rv_html && '</div>'.
     ENDLOOP.
+    rv_html = rv_html && skill_pages( is_panel ).
   ENDMETHOD.
 
   METHOD skill_tools.
@@ -425,30 +540,35 @@ CLASS lcl_chat_view IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD skill_selection.
-    rv_html = '<p>选择要用于当前会话的已启用技能。</p>'.
+    rv_html = '<p>可按页选择当前会话使用的技能。应用选择后，其他页已选技能继续保留。</p>'
+      && skill_filters( is_panel ).
+    IF is_panel-inherited IS NOT INITIAL.
+      rv_html = rv_html && '<h3>全员部署</h3>'.
+      LOOP AT is_panel-inherited INTO DATA(inherited).
+        DATA(label) = skill_deploy_label( inherited-deploy_mode ).
+        rv_html = rv_html && |<p><strong>{ escape_text( inherited-name ) }</strong> · { label }</p>|.
+      ENDLOOP.
+    ENDIF.
     IF is_panel-selection IS NOT INITIAL.
       rv_html = rv_html && '<button type="button" class="smallButton"'
-        && ' onclick="return requestSkillAction(&quot;SKILL_CLEAR&quot;)">清空选择</button>'.
+        && ' onclick="return requestSkillAction(&quot;SKILL_CLEAR&quot;)">清空手选技能</button>'.
     ENDIF.
     IF is_panel-list_error IS NOT INITIAL. RETURN. ENDIF.
-    IF is_panel-entries IS INITIAL.
-      rv_html = rv_html && '<p>暂无已启用的技能。</p>'. RETURN.
-    ENDIF.
-    LOOP AT is_panel-selection INTO DATA(lv_selected).
-      IF NOT line_exists( is_panel-entries[ skill_id = lv_selected ] ).
-        rv_html = rv_html && '<p>原选择中有技能已停用或卸载，应用选择后会移除。</p>'. EXIT.
-      ENDIF.
-    ENDLOOP.
+    IF is_panel-entries IS INITIAL. rv_html = rv_html && '<p>没有匹配的已启用技能。</p>'. ENDIF.
     rv_html = rv_html && '<div id="skillSelection">'.
     LOOP AT is_panel-entries INTO DATA(entry) WHERE enabled = abap_true.
-      DATA(lv_id) = escape_text( iv_text = entry-skill_id iv_line_break = ` ` ).
-      DATA(lv_checked) = COND string( WHEN line_exists( is_panel-selection[ table_line = entry-skill_id ] ) THEN ` checked="checked"` ).
+      DATA(ref) = |{ entry-scope }:{ entry-skill_id }|.
+      DATA(lv_id) = escape_text( ref ).
+      DATA(lv_checked) = COND string( WHEN line_exists( is_panel-selection[ table_line = ref ] )
+        OR ( entry-scope = 'G' AND line_exists( is_panel-selection[ table_line = entry-skill_id ] ) )
+        THEN ' checked="checked"' ).
       rv_html = rv_html && '<div class="skillRow"><label>'
         && |<input type="checkbox" value="{ lv_id }"{ lv_checked }><strong>{ escape_text( entry-name ) }</strong></label>|
         && |<p>{ escape_text( entry-description ) }</p></div>|.
     ENDLOOP.
     rv_html = rv_html && '</div><button type="button" class="smallButton"'
-      && ' onclick="return requestSkillAction(&quot;SKILL_APPLY&quot;)">应用选择</button>'.
+      && ' onclick="return requestSkillAction(&quot;SKILL_APPLY&quot;)">应用选择</button>'
+      && skill_pages( is_panel ).
   ENDMETHOD.
 
   METHOD page_header.
@@ -465,7 +585,8 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '<span class="modelName">DEEPSEEK_LOCAL&nbsp;&nbsp;|&nbsp;&nbsp;GPUStack</span>'
       && '<span class="fontControls" role="group" aria-label="页面字号">'
       && '<button type="button" id="fontDecrease" aria-label="缩小字号" onmousedown="return keepDraftFocus();" onclick="return adjustFont(-1);">A−</button>'
-      && '<button type="button" id="fontScale" aria-label="恢复默认字号" onmousedown="return keepDraftFocus();" onclick="return adjustFont(0);">100%</button>'
+      && '<button type="button" id="fontScale" aria-label="恢复默认字号" onmousedown="return keepDraftFocus();"'
+      && | onclick="return adjustFont(0);">{ iv_font_scale }%</button>|
       && '<button type="button" id="fontIncrease" aria-label="放大字号" onmousedown="return keepDraftFocus();" onclick="return adjustFont(1);">A+</button></span>'
       && '<span class="panelControls">'
       && '<button type="button" id="navToggle" aria-controls="chatNav" aria-expanded="false"'
@@ -814,8 +935,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
 
   METHOD styles.
     rv_html =
-      '<style id="chatBaseStyles" type="text/css">'
-      && 'html,body{width:100%;height:100%;margin:0;padding:0;'
+      'html,body{width:100%;height:100%;margin:0;padding:0;'
       && 'overflow:hidden;background:#eef1f5;color:#202733;'
       && 'font-family:Arial,"Microsoft YaHei",sans-serif;font-size:13px;}'
       && 'table{border-collapse:collapse;}'
@@ -920,7 +1040,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '.markdownReply code{font-family:Consolas,"Courier New",monospace;background:#edf1f5;padding:1px 3px;}'
       && '.replyCode{margin:6px 0;background:#f5f7fa;border:1px solid #d8dee8;}'
       && '.replyCodeLang{padding:3px 8px;color:#556477;border-bottom:1px solid #d8dee8;font-size:11px;}'
-      && '.replyCodeBar{overflow:hidden;zoom:1;line-height:20px;}'
+      && '.replyCodeBar{overflow:hidden;zoom:1;line-height:1.55;}'
       && '.replyCopy{float:right;margin-left:8px;padding:1px 6px;cursor:pointer;background:#fff;color:#35465a;border:1px solid #b6c2d2;font-size:11px;}'
       && '.replyCopyText{display:block;width:96%;margin:4px auto;font-family:Consolas,"Courier New",monospace;}'
       && '.replyCode pre{margin:0;padding:8px 10px;overflow:auto;white-space:pre;word-wrap:normal;word-break:normal;}'
@@ -968,8 +1088,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '.cardValue{font-size:12px;color:#263241;line-height:1.5;'
       && 'word-wrap:break-word;}'
       && '.ok{color:#238636;font-weight:bold;}'
-      && '.muted{color:#7b8797;}'
-      && '</style>'.
+      && '.muted{color:#7b8797;}'.
   ENDMETHOD.
 
   METHOD reply_inline_script.
@@ -1229,14 +1348,25 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '  if(question&&!window.confirm(question)){return false;}'
       && '  return requestDraft(action,id);'
       && '}'
+      && 'function skillEditorDirty(){var save=field("skillConfirmSave");if(save){save.disabled=true;}}'
       && 'function requestSkillAction(action,button){'
       && '  var payload=button?button.getAttribute("data-skill-id")||"":"";'
       && '  var tag=button?button.getAttribute("data-skill-etag")||"":"";'
-      && '  if(action==="SKILL_DELETE"){'
-      && '    if(!button||!payload){return false;}'
-      && '    var title=button.getAttribute("data-skill-title")||payload;'
-      && '    var target=title===payload?payload:title+"（"+payload+"）";'
-      && '    if(!window.confirm("卸载技能「"+target+"」？")){return false;}'
+      && '  if(action==="SKILL_FILTER"){'
+      && '    var scope=field("skillScope"),state=field("skillState"),owner=field("skillOwner"),word=field("skillKeyword");'
+      && '    payload=[scope.value,state?state.value:"",scope.value==="P"&&owner?owner.value:"",word.value].join("\n");'
+      && '  }'
+      && '  if(action==="SKILL_GENERATE"||action==="SKILL_REVIEW"){'
+      && '    var editor=field(action==="SKILL_GENERATE"?"skillRequirements":"skillEditor");'
+      && '    if(!editor||!/\S/.test(editor.value)){return false;}payload=editor.value;'
+      && '  }'
+      && '  if(action==="SKILL_DELETE"||action==="SKILL_DISABLE"||action==="SKILL_DEPLOY_A"'
+      && '    ||action==="SKILL_DEPLOY_M"||action==="SKILL_REVOKE"){'
+      && '    if(!button||!payload){return false;}var title=button.getAttribute("data-skill-title")||payload;'
+      && '    var deployed=button.getAttribute("data-skill-deployed");'
+      && '    var label=action==="SKILL_DELETE"?"卸载":action==="SKILL_DISABLE"?"停用":action==="SKILL_REVOKE"?"撤回全员部署":'
+      && '      action==="SKILL_DEPLOY_A"?"全员部署，每问必用（ABAP 开头账号除外）":"全员部署，命中场景时必用（ABAP 开头账号除外）";'
+      && '    if((action!=="SKILL_DISABLE"||deployed)&&!window.confirm(label+"「"+title+"」？")){return false;}'
       && '  }'
       && '  if(action==="SKILL_APPLY"){'
       && '    var list=field("skillSelection"),selected=[];if(!list){return false;}'
@@ -1280,34 +1410,87 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '}'.
   ENDMETHOD.
 
+  METHOD font_steps.
+    rt_steps = VALUE #( ( 85 ) ( 100 ) ( 115 ) ( 130 ) ( 150 ) ( 175 ) ( 200 ) ).
+  ENDMETHOD.
+
+  METHOD font_styles.
+    " 从页面静态样式取得像素字号。首次绘制和后续切换都使用同一组规则。
+    DATA(rules) = VALUE string_table( ).
+    SPLIT iv_styles AT '}' INTO TABLE rules.
+    DATA separator TYPE string.
+    DATA pixel_text TYPE string.
+    DATA scaled_pixels TYPE p LENGTH 5 DECIMALS 2.
+    DATA(steps) = font_steps( ).
+    LOOP AT rules INTO DATA(rule).
+      SPLIT rule AT '{' INTO DATA(selector_list) DATA(properties).
+      FIND REGEX '(^|;)font-size:([0-9]+)px(;|$)' IN properties SUBMATCHES separator pixel_text.
+      CHECK sy-subrc = 0.
+      DATA(selectors) = VALUE string_table( ).
+      SPLIT selector_list AT ',' INTO TABLE selectors.
+      LOOP AT steps INTO DATA(scale).
+        DATA(root) = |html.fontScale{ scale }|.
+        scaled_pixels = CONV i( pixel_text ) * scale / 100.
+        LOOP AT selectors INTO DATA(selector).
+          DATA(scoped) = COND string( WHEN selector = 'html' THEN root ELSE |{ root } { selector }| ).
+          DATA(font_pixels) = |{ scaled_pixels NUMBER = RAW }px|.
+          rv_css = rv_css && |{ scoped }\{font-size:{ font_pixels };|
+            && |font-size:calc({ font_pixels } * var(--chat-host-font-factor,1));\}|.
+        ENDLOOP.
+      ENDLOOP.
+    ENDLOOP.
+  ENDMETHOD.
+
   METHOD font_script.
+    DATA(steps) = font_steps( ).
+    DATA(labels) = VALUE string_table( ).
+    LOOP AT steps INTO DATA(step).
+      APPEND |{ step }| TO labels.
+    ENDLOOP.
     rv_html =
-      'var liveFontSteps=[85,100,115,130,150],liveFont=100,baseFontRules=null;'
+      |var liveFontSteps=[{ concat_lines_of( table = labels sep = ',' ) }],liveFont=100;|
+      && 'var hostFontReference=0,hostFontMonitor="",hostFontUntil=0,hostFontFactor=1;'
+      && 'function hostPixelRatio(){var ratio=Number(window.devicePixelRatio);return isFinite(ratio)&&ratio>0?ratio:0;}'
+      && 'function hostMonitor(){var s=window.screen;return s?s.availLeft+","+s.availTop:"";}'
+      && 'function applyHostFontFactor(factor){'
+      && '  if(Math.abs(factor-hostFontFactor)<0.001){return false;}'
+      && '  document.documentElement.style.setProperty("--chat-host-font-factor",String(factor));hostFontFactor=factor;return true;'
+      && '}'
+      " 只在提交和后台回执期间补偿同一显示器上可观测到的控件缩放下降。
+      && 'function syncHostFontScale(){'
+      && '  if(!hostFontReference){return false;}var actual=hostPixelRatio();if(!actual){return false;}'
+      && '  var monitor=hostMonitor();if(monitor!==hostFontMonitor){'
+      && '    hostFontMonitor=monitor;hostFontReference=actual;hostFontUntil=0;return applyHostFontFactor(1);'
+      && '  }'
+      && '  var drop=hostFontReference/actual;'
+      && '  if(drop<1.025||drop>2){return applyHostFontFactor(1);}'
+      && '  if(hostFontFactor===1&&!liveBusy&&new Date().getTime()>hostFontUntil){return false;}'
+      && '  return applyHostFontFactor(drop);'
+      && '}'
+      && 'function watchHostFontScale(){'
+      && '  if(!window.CSS||!window.CSS.supports||!window.CSS.supports("--chat-host-font-factor","1")){return;}'
+      && '  syncHostFontScale();if(hostFontFactor===1){hostFontReference=hostPixelRatio();hostFontMonitor=hostMonitor();}'
+      && '  hostFontUntil=new Date().getTime()+3000;'
+      && '  window.setTimeout(function(){if(syncHostFontScale()){fitChat();}},0);'
+      && '}'
+      && 'function releaseHostFontScale(e){'
+      && '  if(!e.ctrlKey||!(e.type==="wheel"||/^[+=\-0]$/.test(e.key||""))){return;}'
+      && '  hostFontReference=0;hostFontUntil=0;if(hostFontFactor!==1){applyHostFontFactor(1);}'
+      && '}'
       && 'function keepDraftFocus(){var active=document.activeElement;return active!==field("prompt")&&active!==field("programName");}'
       && 'function zoomIndex(scale){for(var i=0;i<liveFontSteps.length;i++){if(liveFontSteps[i]===scale){return i;}}return -1;}'
-      && 'function readFontRules(){'
-      && '  if(baseFontRules){return baseFontRules;}baseFontRules=[];'
-      && '  var base=field("chatBaseStyles"),sheet=base&&(base.sheet||base.styleSheet);'
-      && '  var rules=sheet&&(sheet.cssRules||sheet.rules);'
-      && '  for(var i=0;rules&&i<rules.length;i++){'
-      && '    var rule=rules[i],px=rule.style&&/^(\d+(?:\.\d+)?)px$/.exec(rule.style.fontSize);'
-      && '    if(rule.selectorText&&px){baseFontRules.push([rule.selectorText,Number(px[1])]);}'
-      && '  }return baseFontRules;'
-      && '}'
       && 'function showFont(scale){'
-      && '  var index=zoomIndex(scale);if(index<0){scale=100;index=1;}liveFont=scale;'
-      && '  var target=field("chatFontOverrides"),rules=readFontRules(),css=[];'
-      && '  if(scale!==100){for(var i=0;i<rules.length;i++){'
-      && '    css.push(rules[i][0]+"{font-size:"+(rules[i][1]*scale/100)+"px;}");'
-      && '  }}'
-      && '  if(target.styleSheet){target.styleSheet.cssText=css.join("");}else{labelText(target,css.join(""));}'
+      && '  var index=zoomIndex(scale);if(index<0){scale=100;index=zoomIndex(scale);}liveFont=scale;'
+      && '  var root=document.documentElement,cssClass="fontScale"+scale;'
+      && '  if(root.className!==cssClass){root.className=cssClass;}'
       && '  labelText(field("fontScale"),scale+"%");'
       && '  field("fontDecrease").setAttribute("aria-disabled",index===0?"true":"false");'
       && '  field("fontIncrease").setAttribute("aria-disabled",index===liveFontSteps.length-1?"true":"false");fitChat();'
       && '}'
       && 'function adjustFont(step){'
-      && '  var index=step===0?1:zoomIndex(liveFont)+step;'
+      && '  var index=step===0?zoomIndex(100):zoomIndex(liveFont)+step;'
       && '  if(index<0||index>=liveFontSteps.length){return false;}'
+      && '  if(liveFontSteps[index]===liveFont){return false;}'
       && '  showFont(liveFontSteps[index]);postLive("FONT_SCALE",{font_scale:String(liveFont)});return false;'
       && '}'.
   ENDMETHOD.
@@ -1355,6 +1538,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '  for(var name in data){if(Object.prototype.hasOwnProperty.call(data,name)){'
       && '    var input=document.createElement("input");input.type="hidden";input.name=name;input.value=data[name];form.appendChild(input);'
       && '  }}document.body.appendChild(form);'
+      && '  if(action!=="FONT_SCALE"){watchHostFontScale();}'
       && '  var posted=false;try{form.submit();posted=true;}catch(e){}'
       && '  window.setTimeout(function(){if(form.parentNode){form.parentNode.removeChild(form);}},0);return posted;'
       && '}'
@@ -1451,7 +1635,8 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '  liveRetry=document.body.getAttribute("data-retry")==="X";'
       && '  watchComposer(field("prompt"));watchComposer(field("programName"));'
       && '  var incoming=function(e){e=e||window.event;receiveZaiPatch(e.data,e.source);};'
-      && '  if(window.addEventListener){window.addEventListener("message",incoming,false);}'
+      && '  if(window.addEventListener){window.addEventListener("message",incoming,false);'
+      && '    window.addEventListener("keydown",releaseHostFontScale,false);window.addEventListener("wheel",releaseHostFontScale,false);}'
       && '  else if(window.attachEvent){window.attachEvent("onmessage",incoming);}'
       && '  showFont(Number(document.body.getAttribute("data-font-scale")));updateRunControls();'
       && '}'.
@@ -1500,6 +1685,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '}'
       " 按控件实际视口测量。主区在极矮窗口允许滚动，以便仍能到达发送按钮。
       && 'function fitChat(){'
+      && '  syncHostFontScale();'
       && '  var h=document.getElementById("chatHistory"), input=document.getElementById("inputArea");'
       && '  var layout=document.getElementById("chatLayout"), main=document.getElementById("chatMain");'
       && '  var root=document.compatMode==="CSS1Compat"?document.documentElement:document.body;'

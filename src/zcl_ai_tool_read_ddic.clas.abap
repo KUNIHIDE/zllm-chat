@@ -122,6 +122,7 @@ CLASS zcl_ai_tool_read_ddic IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD package_matches.
+    CHECK zcl_ai_tool_read_table_data=>authority_enabled( auth_object = 'S_DEVELOP' transaction = 'ZAI' ) = abap_true.
     DATA(lv_name) = to_upper( condense( input-object_name ) ).
     CHECK ( object_type = 'TABL' OR object_type = 'DTEL' OR object_type = 'DOMA' )
       AND lv_name IS NOT INITIAL AND strlen( lv_name ) <= 30 AND lv_name CO 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_/'

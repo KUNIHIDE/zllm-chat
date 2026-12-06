@@ -84,7 +84,7 @@ CLASS zcl_ai_tool_read_po_iv IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD read.
-    DATA item TYPE zcl_ai_tool_read_bus_text=>ty_purchase_item.
+    DATA item TYPE zcl_ai_po_read_access=>ty_purchase_item.
     DATA movements TYPE ty_movements.
     DATA limit TYPE i.
     DATA historical_key TYPE ekpo-ebeln.
@@ -93,7 +93,7 @@ CLASS zcl_ai_tool_read_po_iv IMPLEMENTATION.
     result-goods_receipt = 'UNKNOWN'.
     result-chronology_status = 'NOT_CHECKED'.
     TRY.
-        zcl_ai_tool_read_bus_text=>authorize_purchase_item(
+        zcl_ai_po_read_access=>authorize_item(
           EXPORTING document_number = input-document_number item_number = input-item_number
           IMPORTING status = result-status message = result-message item = item ).
         CHECK result-status = 'OK'.

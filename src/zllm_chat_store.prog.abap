@@ -1,6 +1,7 @@
 " 会话存档的主键和锁范围始终来自当前 SAP 客户端与用户。
 CLASS lcl_chat_store DEFINITION FINAL CREATE PRIVATE.
   PUBLIC SECTION.
+    CONSTANTS gc_extended_font_scale TYPE i VALUE 250.
     TYPES: BEGIN OF ty_entry,
              conv_id TYPE sysuuid_c32,
              updated_at TYPE timestampl,
@@ -64,7 +65,7 @@ CLASS lcl_chat_store DEFINITION FINAL CREATE PRIVATE.
              selected_skills TYPE STANDARD TABLE OF string WITH EMPTY KEY,
            END OF ty_v3_snapshot.
 
-    CONSTANTS gc_format TYPE i VALUE 3.
+    CONSTANTS gc_format TYPE i VALUE 4.
     CONSTANTS gc_max_saved TYPE i VALUE 20.
     CONSTANTS gc_max_pinned TYPE i VALUE 10.
     CONSTANTS gc_conflict TYPE string VALUE '会话已在其他窗口更新或删除。请重新打开，或将本窗口内容另存为新会话。'.
@@ -128,7 +129,8 @@ CLASS lcl_chat_store IMPLEMENTATION.
 
   METHOD valid_font_scale.
     rv_valid = boolc( iv_scale = 85 OR iv_scale = gc_default_font_scale OR iv_scale = 115
-                      OR iv_scale = 130 OR iv_scale = 150 ).
+                      OR iv_scale = 130 OR iv_scale = 150 OR iv_scale = 175 OR iv_scale = 200
+                      OR iv_scale = gc_extended_font_scale ).
   ENDMETHOD.
 
   METHOD read_page.
@@ -174,7 +176,7 @@ CLASS lcl_chat_store IMPLEMENTATION.
           es_snapshot-interrupted = ls_saved-interrupted.
           es_snapshot-clarification = ls_saved-clarification.
         ENDIF.
-      WHEN gc_format.
+      WHEN 3 OR gc_format.
         DATA ls_latest TYPE ty_v3_snapshot.
         IMPORT snapshot = ls_latest FROM DATABASE zllm_chat_hist(ch) TO ls_cluster ID ls_key.
         IF sy-subrc = 0.
@@ -397,7 +399,8 @@ CLASS lcl_chat_store IMPLEMENTATION.
     CHECK is_snapshot-messages[ 1 ]-role = 'U'.
     DATA lv_size TYPE i.
     LOOP AT is_snapshot-messages ASSIGNING FIELD-SYMBOL(<ls_message>).
-      IF ( <ls_message>-role <> 'U' AND <ls_message>-role <> 'A' AND <ls_message>-role <> 'Q' )
+      IF ( <ls_message>-role <> 'U' AND <ls_message>-role <> 'A' AND <ls_message>-role <> 'Q'
+        AND <ls_message>-role <> 'R' AND <ls_message>-role <> 'P' )
         OR <ls_message>-content IS INITIAL.
         RETURN.
       ENDIF.

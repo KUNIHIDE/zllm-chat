@@ -12,6 +12,7 @@ CLASS lcl_chat_app DEFINITION FINAL.
                                 iv_skill_payload TYPE string OPTIONAL
                                 iv_skill_etag TYPE string OPTIONAL
                                 iv_view_token TYPE string OPTIONAL
+                                iv_entry_new TYPE abap_bool OPTIONAL
                                 iv_ticket TYPE string OPTIONAL
                                 iv_font_scale TYPE i OPTIONAL.
     " aRFC 只允许公开的回调方法。该方法只接收和暂存结果。
@@ -40,7 +41,17 @@ CLASS lcl_chat_app DEFINITION FINAL.
     DATA mv_skill_content TYPE xstring.
     DATA ms_skill_preview TYPE zcl_ai_skill_manager=>ty_result.
     DATA mv_skill_preview_token TYPE sysuuid_c32.
+    DATA mv_skill_scope TYPE c LENGTH 1 VALUE 'P'.
+    DATA mv_skill_owner TYPE syuname.
+    DATA mv_skill_keyword TYPE string.
+    DATA mv_skill_state TYPE string.
+    DATA mv_skill_after TYPE string.
+    DATA mv_skill_editor TYPE string.
+    DATA mv_skill_requirements TYPE string.
+    DATA ms_skill_publish TYPE zcl_ai_skill_manager=>ty_result.
+    DATA mv_skill_publish_token TYPE sysuuid_c32.
     DATA mv_view_token TYPE sysuuid_c32.
+    DATA mv_entry_new_pending TYPE abap_bool.
     DATA mv_send_ticket TYPE sysuuid_c32.
     DATA mv_ticket_used TYPE abap_bool.
     DATA mv_font_scale TYPE i VALUE 100.
@@ -69,9 +80,11 @@ CLASS lcl_chat_app DEFINITION FINAL.
     METHODS reset_session.
     METHODS save_transcript IMPORTING iv_copy TYPE abap_bool DEFAULT abap_false.
     METHODS session_action IMPORTING iv_action TYPE string iv_session_id TYPE string
-                                     is_draft TYPE lcl_chat_view=>ty_history_options.
+                                     is_draft TYPE lcl_chat_view=>ty_history_options
+                                     iv_entry_new TYPE abap_bool.
     METHODS refresh IMPORTING is_draft TYPE lcl_chat_view=>ty_history_options OPTIONAL
                               iv_patch TYPE string OPTIONAL
+                              iv_entry_new TYPE abap_bool OPTIONAL
                     PREFERRED PARAMETER is_draft.
     METHODS attach_image.
     METHODS upload_local_file IMPORTING iv_title TYPE string iv_filter TYPE string iv_max_bytes TYPE i
@@ -82,6 +95,8 @@ CLASS lcl_chat_app DEFINITION FINAL.
       RETURNING VALUE(rv_error) TYPE string.
     METHODS upload_skill.
     METHODS clear_skill_preview.
+    METHODS preview_skill IMPORTING iv_content TYPE xstring.
+    METHODS skill_page RETURNING VALUE(rs_page) TYPE zcl_ai_skill_manager=>ty_result.
     METHODS skill_panel RETURNING VALUE(rs_panel) TYPE lcl_chat_view=>ty_skill_panel.
     METHODS send_prompt IMPORTING iv_prompt TYPE string.
     METHODS run_action IMPORTING iv_action TYPE string.
@@ -118,7 +133,7 @@ CLASS lcl_chat_app IMPLEMENTATION.
     " 首次进入先显示新会话，历史会话从列表按需打开。
     mv_font_scale = lcl_chat_store=>get_font_scale( ).
     mv_status = update_sessions( ).
-    refresh( ).
+    refresh( iv_entry_new = CONV abap_bool( boolc( mv_status IS INITIAL ) ) ).
   ENDMETHOD.
 
   METHOD update_sessions.
@@ -148,7 +163,9 @@ CLASS lcl_chat_app IMPLEMENTATION.
 
   METHOD reset_session.
     close_worker( ).
-    CLEAR: ms_entry, ms_saved, mv_history_page, mv_save_error, mv_skill_panel.
+    CLEAR: ms_entry, ms_saved, mv_history_page, mv_save_error, mv_skill_panel,
+      mv_skill_owner, mv_skill_keyword, mv_skill_state, mv_skill_after.
+    mv_skill_scope = 'P'.
     CLEAR: mt_live_messages, ms_live_snapshot, mv_registered_tools,
       mv_paused, mv_paused_request_id, mv_retry_available,
       mv_run_prompt, mt_run_skills, mv_run_skill_snapshot_json, mv_run_skill_notice, ms_run_base, mt_run_base_messages.
@@ -228,8 +245,10 @@ CLASS lcl_chat_app IMPLEMENTATION.
         CASE iv_action.
           WHEN 'NEW'.
             reset_session( ).
-            ADD 1 TO mv_session_no.
-            mv_status = '新会话已打开。'.
+            IF iv_entry_new = abap_false.
+              ADD 1 TO mv_session_no.
+              mv_status = '新会话已打开。'.
+            ENDIF.
             switched = abap_true.
           WHEN 'SESSION_OPEN'.
             mv_status = open_saved_session( id ).
@@ -288,20 +307,31 @@ CLASS lcl_chat_app IMPLEMENTATION.
     DATA(is_send) = CONV abap_bool( boolc( iv_action = 'SEND' OR iv_action = 'Q1' OR iv_action = 'Q2' OR iv_action = 'Q3' ) ).
     DATA(is_run) = CONV abap_bool( boolc( iv_action = 'RUN_POLL' OR iv_action = 'RUN_RETRY'
       OR iv_action = 'RUN_CONTINUE' OR iv_action = 'RUN_FINISH' ) ).
-    IF is_send = abap_true OR is_run = abap_true OR iv_action = 'FONT_SCALE'.
+    IF iv_entry_new = abap_true.
+      " 只接受当前首屏的一次空新建，迟到请求不能切走用户已经开始的会话。
+      CHECK iv_action = 'NEW' AND mv_open = abap_true AND mv_entry_new_pending = abap_true
+        AND mv_view_token IS NOT INITIAL AND iv_view_token = mv_view_token
+        AND iv_error IS INITIAL AND iv_prompt IS INITIAL AND iv_program IS INITIAL
+        AND ( iv_draft_action IS INITIAL OR iv_draft_action = 'SEND' )
+        AND mv_image_bytes = 0 AND ms_entry-conv_id IS INITIAL.
+    ELSEIF is_send = abap_true OR is_run = abap_true OR iv_action = 'FONT_SCALE' OR iv_action CP 'SKILL_*'.
       CHECK mv_open = abap_true AND mv_view_token IS NOT INITIAL AND iv_view_token = mv_view_token.
     ELSEIF iv_view_token IS NOT INITIAL.
       CHECK iv_view_token = mv_view_token.
     ENDIF.
+    CLEAR mv_entry_new_pending.
 
     IF iv_action = 'FONT_SCALE'.
       DATA(font_error) = lcl_chat_store=>save_font_scale( iv_font_scale ).
       IF font_error IS INITIAL.
+        " 浏览器已切换字号，保存成功后无需让 HTML Viewer 装载回执页面。
         mv_font_scale = iv_font_scale.
       ELSEIF mv_busy = abap_false.
+        DATA(previous_status) = mv_status.
         mv_status = font_error.
+        refresh( iv_patch = 'FONT' ).
+        mv_status = previous_status.
       ENDIF.
-      refresh( iv_patch = 'FONT' ).
       RETURN.
     ENDIF.
     IF is_run = abap_true.
@@ -338,6 +368,16 @@ CLASS lcl_chat_app IMPLEMENTATION.
 
     CASE iv_action.
       WHEN 'SEND'.
+        FIND REGEX '^[[:space:]]*生成(个人)?技能([：:]|[[:space:]]|$)' IN iv_prompt MATCH LENGTH DATA(prefix_length).
+        IF sy-subrc = 0 AND mv_image_bytes = 0.
+          skill_action( iv_action = 'SKILL_MANAGE' iv_payload = `` iv_etag = `` ).
+          DATA(requirements) = substring( val = iv_prompt off = prefix_length ).
+          IF requirements IS NOT INITIAL.
+            skill_action( iv_action = 'SKILL_GENERATE' iv_payload = requirements iv_etag = `` ).
+          ENDIF.
+          refresh( ls_draft ).
+          RETURN.
+        ENDIF.
         FIND REGEX '[^[:space:]]' IN iv_prompt.
         IF sy-subrc <> 0 AND mv_image_bytes = 0.
           mv_status = '没有收到输入内容。'.
@@ -376,7 +416,9 @@ CLASS lcl_chat_app IMPLEMENTATION.
       WHEN 'SKILL_MANAGE' OR 'SKILL_PICK' OR 'SKILL_CLOSE'
         OR 'SKILL_UPLOAD' OR 'SKILL_CANCEL' OR 'SKILL_INSTALL'
         OR 'SKILL_ENABLE' OR 'SKILL_DISABLE' OR 'SKILL_DELETE'
-        OR 'SKILL_APPLY' OR 'SKILL_CLEAR'.
+        OR 'SKILL_APPLY' OR 'SKILL_CLEAR' OR 'SKILL_FILTER' OR 'SKILL_NEXT' OR 'SKILL_FIRST'
+        OR 'SKILL_GENERATE' OR 'SKILL_REVIEW' OR 'SKILL_EDIT' OR 'SKILL_PUBLISH_PREVIEW'
+        OR 'SKILL_PUBLISH' OR 'SKILL_DEPLOY_A' OR 'SKILL_DEPLOY_M' OR 'SKILL_REVOKE'.
         mv_busy = abap_true.
         TRY.
             skill_action( iv_action = iv_action iv_payload = iv_skill_payload iv_etag = iv_skill_etag ).
@@ -387,7 +429,8 @@ CLASS lcl_chat_app IMPLEMENTATION.
         refresh( ls_draft ).
       WHEN 'NEW' OR 'CLEAR' OR 'SESSION_OPEN' OR 'SESSION_DELETE' OR 'SESSION_PIN' OR 'SESSION_UNPIN'
           OR 'SESSION_RETRY' OR 'SESSION_COPY' OR 'SESSION_DISCARD'.
-        session_action( iv_action = iv_action iv_session_id = iv_session_id is_draft = ls_draft ).
+        session_action( iv_action = iv_action iv_session_id = iv_session_id is_draft = ls_draft
+                        iv_entry_new = iv_entry_new ).
       WHEN OTHERS.
         mv_status = '未知操作：' && iv_action.
         refresh( ).
@@ -477,92 +520,187 @@ CLASS lcl_chat_app IMPLEMENTATION.
 
   METHOD skill_action.
     CLEAR mv_status.
-    CASE iv_action.
-      WHEN 'SKILL_PICK'.
-        mv_skill_panel = 'SELECT'.
-        clear_skill_preview( ).
-        RETURN.
-      WHEN 'SKILL_CLOSE'.
-        CLEAR mv_skill_panel.
-        clear_skill_preview( ).
-        RETURN.
-      WHEN 'SKILL_APPLY' OR 'SKILL_CLEAR'.
-        IF mv_skill_panel <> 'SELECT'. RETURN. ENDIF.
-        DATA names TYPE lcl_chat_session=>ty_skill_names.
-        IF iv_action = 'SKILL_APPLY' AND iv_payload IS NOT INITIAL.
-          SPLIT iv_payload AT ',' INTO TABLE names.
-          DATA(available) = zcl_ai_skill_manager=>list( ).
-          IF available-status <> 'OK'. mv_status = available-message. RETURN. ENDIF.
-          LOOP AT names INTO DATA(name).
-            IF NOT line_exists( available-entries[ skill_id = name ] ).
-              mv_status = '所选技能已停用、卸载或不存在，请重新选择。'. RETURN.
-            ENDIF.
-          ENDLOOP.
-        ENDIF.
-        DATA(selector) = NEW lcl_chat_session( ).
-        mv_status = selector->set_selected_skills( names ).
-        IF mv_status IS NOT INITIAL. RETURN. ENDIF.
-        DATA(selected) = selector->get_selected_skills( ).
-        mv_status = persist_skill_selection( selected ).
-        IF mv_status IS NOT INITIAL. RETURN. ENDIF.
-        CLEAR mv_skill_panel.
-        mv_status = COND #( WHEN selected IS INITIAL THEN '已清空本会话技能。' ELSE '本会话技能已更新。' ).
-        RETURN.
-    ENDCASE.
-
-    " 管理操作不依赖页面隐藏按钮。每次处理都在后端重新检查权限。
-    IF zcl_ai_skill_manager=>can_manage( ) <> abap_true.
+    IF iv_action = 'SKILL_PICK' OR iv_action = 'SKILL_MANAGE' OR iv_action = 'SKILL_CLOSE'.
       clear_skill_preview( ).
-      CLEAR mv_skill_panel.
-      mv_status = '当前账号没有技能管理权限。'.
+      CLEAR: mv_skill_panel, mv_skill_owner, mv_skill_keyword, mv_skill_state, mv_skill_after.
+      mv_skill_scope = 'P'.
+      CASE iv_action.
+        WHEN 'SKILL_PICK'. mv_skill_panel = 'SELECT'.
+        WHEN 'SKILL_MANAGE'. mv_skill_panel = 'ADMIN'.
+      ENDCASE.
       RETURN.
     ENDIF.
-    IF iv_action = 'SKILL_MANAGE'.
-      mv_skill_panel = 'ADMIN'.
+    CHECK mv_skill_panel IS NOT INITIAL.
+    IF iv_action = 'SKILL_FILTER'.
+      SPLIT iv_payload AT cl_abap_char_utilities=>newline
+        INTO DATA(scope) DATA(state) DATA(owner) DATA(keyword).
+      IF ( scope <> 'G' AND scope <> 'P' ) OR strlen( keyword ) > 100 OR strlen( owner ) > 12
+        OR ( state IS NOT INITIAL AND state <> 'ENABLED' AND state <> 'DISABLED' ).
+        mv_status = '技能筛选条件无效。'. RETURN.
+      ENDIF.
+      IF owner IS NOT INITIAL AND ( scope <> 'P' OR mv_skill_panel <> 'ADMIN'
+        OR zcl_ai_skill_manager=>can_manage( ) = abap_false ).
+        mv_status = '当前账号不能管理其他用户的技能。'. RETURN.
+      ENDIF.
+      mv_skill_scope = scope.
+      mv_skill_keyword = keyword.
+      mv_skill_owner = to_upper( owner ).
+      mv_skill_state = state.
+      CLEAR mv_skill_after.
+      clear_skill_preview( ).
       RETURN.
     ENDIF.
-    CHECK mv_skill_panel = 'ADMIN'.
+    IF iv_action = 'SKILL_FIRST' OR iv_action = 'SKILL_NEXT'.
+      IF iv_action = 'SKILL_FIRST'.
+        CLEAR mv_skill_after.
+      ELSE.
+        DATA(next_page) = skill_page( ).
+        IF next_page-status = 'OK' AND next_page-more = abap_true AND next_page-next_id = iv_payload.
+          mv_skill_after = next_page-next_id.
+        ENDIF.
+      ENDIF.
+      RETURN.
+    ENDIF.
+    IF mv_skill_panel = 'SELECT'.
+      IF iv_action <> 'SKILL_APPLY' AND iv_action <> 'SKILL_CLEAR'. RETURN. ENDIF.
+      DATA names TYPE lcl_chat_session=>ty_skill_names.
+      IF iv_action = 'SKILL_APPLY'.
+        DATA(available) = skill_page( ).
+        IF available-status <> 'OK'. mv_status = available-message. RETURN. ENDIF.
+        names = ms_live_snapshot-selected_skills.
+        IF ms_live_snapshot IS INITIAL. names = ms_saved-selected_skills. ENDIF.
+        DATA checked TYPE string_table.
+        IF iv_payload IS NOT INITIAL. SPLIT iv_payload AT ',' INTO TABLE checked. ENDIF.
+        LOOP AT available-entries INTO DATA(entry).
+          DATA(ref) = |{ entry-scope }:{ entry-skill_id }|.
+          DELETE names WHERE table_line = ref.
+          IF entry-scope = 'G'. DELETE names WHERE table_line = entry-skill_id. ENDIF.
+          IF line_exists( checked[ table_line = ref ] ). APPEND ref TO names. ENDIF.
+        ENDLOOP.
+        LOOP AT checked INTO DATA(pick).
+          IF NOT line_exists( names[ table_line = pick ] ).
+            mv_status = '所选技能已变更，请刷新后重选。'. RETURN.
+          ENDIF.
+        ENDLOOP.
+      ENDIF.
+      DATA(selector) = NEW lcl_chat_session( ).
+      mv_status = selector->set_selected_skills( names ).
+      IF mv_status IS NOT INITIAL. RETURN. ENDIF.
+      DATA(selected) = selector->get_selected_skills( ).
+      mv_status = persist_skill_selection( selected ).
+      IF mv_status IS NOT INITIAL. RETURN. ENDIF.
+      mv_status = COND #( WHEN selected IS INITIAL THEN '已清空本会话的手选技能。' ELSE '本会话技能已更新。' ).
+      RETURN.
+    ENDIF.
+
+    IF mv_skill_scope = 'G' AND zcl_ai_skill_manager=>can_manage( ) = abap_false.
+      mv_status = '当前账号可选择已启用的全局技能。'. RETURN.
+    ENDIF.
     DATA outcome TYPE zcl_ai_skill_manager=>ty_result.
+    DATA etag TYPE sysuuid_c32.
     CASE iv_action.
       WHEN 'SKILL_UPLOAD'.
         upload_skill( ). RETURN.
       WHEN 'SKILL_CANCEL'.
         clear_skill_preview( ). RETURN.
+      WHEN 'SKILL_GENERATE'.
+        clear_skill_preview( ).
+        mv_skill_scope = 'P'.
+        CLEAR: mv_skill_owner, mv_skill_after, mv_skill_keyword, mv_skill_state.
+        mv_skill_requirements = iv_payload.
+        outcome = zcl_ai_skill_draft=>generate( iv_payload ).
+        mv_skill_editor = outcome-markdown.
+        mv_status = outcome-message.
+        IF outcome-status = 'OK'.
+          preview_skill( cl_abap_codepage=>convert_to( source = mv_skill_editor codepage = 'UTF-8' ) ).
+        ENDIF.
+        RETURN.
+      WHEN 'SKILL_REVIEW'.
+        mv_skill_editor = iv_payload.
+        preview_skill( cl_abap_codepage=>convert_to( source = iv_payload codepage = 'UTF-8' ) ).
+        RETURN.
+      WHEN 'SKILL_EDIT'.
+        clear_skill_preview( ).
+        outcome = zcl_ai_skill_manager=>load( skill_id = iv_payload scope = mv_skill_scope
+          admin = abap_true owner = mv_skill_owner ).
+        IF outcome-status = 'OK'. mv_skill_editor = outcome-markdown. ENDIF.
+        mv_status = outcome-message.
+        RETURN.
       WHEN 'SKILL_INSTALL'.
         IF mv_skill_preview_token IS INITIAL OR iv_etag <> mv_skill_preview_token OR mv_skill_content IS INITIAL.
-          mv_status = '技能预览已失效，请重新上传后确认。'. RETURN.
+          mv_status = '技能预览已失效，请重新校验后确认。'. RETURN.
         ENDIF.
         outcome = zcl_ai_skill_manager=>replace( filename = mv_skill_filename content = mv_skill_content
-          expected_etag = ms_skill_preview-entry-etag ).
+          expected_etag = ms_skill_preview-entry-etag scope = mv_skill_scope owner = mv_skill_owner
+          confirm_deployed = boolc( ms_skill_preview-entry-deploy_mode IS NOT INITIAL ) ).
         IF outcome-status = 'OK' OR outcome-status = 'CONFLICT'. clear_skill_preview( ). ENDIF.
-      WHEN 'SKILL_ENABLE' OR 'SKILL_DISABLE' OR 'SKILL_DELETE'.
+      WHEN 'SKILL_PUBLISH_PREVIEW'.
+        CHECK mv_skill_scope = 'P'.
+        clear_skill_preview( ).
+        ms_skill_publish = zcl_ai_skill_manager=>preview_publish( skill_id = iv_payload owner = mv_skill_owner ).
+        mv_status = ms_skill_publish-message.
+        IF ms_skill_publish-status = 'OK'.
+          TRY.
+              mv_skill_publish_token = cl_system_uuid=>create_uuid_c32_static( ).
+            CATCH cx_uuid_error.
+              CLEAR ms_skill_publish.
+              mv_status = '无法创建发布预览，请重试。'.
+          ENDTRY.
+        ENDIF.
+        RETURN.
+      WHEN 'SKILL_PUBLISH'.
+        CHECK mv_skill_scope = 'P' AND mv_skill_publish_token IS NOT INITIAL AND iv_etag = mv_skill_publish_token.
+        outcome = zcl_ai_skill_manager=>publish( skill_id = ms_skill_publish-entry-skill_id owner = mv_skill_owner
+          expected_source_etag = ms_skill_publish-entry-etag expected_target_etag = ms_skill_publish-target-etag
+          confirm_deployed = boolc( ms_skill_publish-target-deploy_mode IS NOT INITIAL ) ).
+        clear_skill_preview( ).
+      WHEN 'SKILL_ENABLE' OR 'SKILL_DISABLE' OR 'SKILL_DELETE'
+        OR 'SKILL_DEPLOY_A' OR 'SKILL_DEPLOY_M' OR 'SKILL_REVOKE'.
         FIND REGEX '^[0-9A-Fa-f]{32}$' IN iv_etag.
         IF sy-subrc <> 0 OR strlen( iv_etag ) <> 32.
-          mv_status = '技能版本无效，请重新打开管理页面。'. RETURN.
+          mv_status = '技能确认已失效，请刷新列表后重试。'. RETURN.
         ENDIF.
-        DATA(etag) = CONV sysuuid_c32( iv_etag ).
-        IF iv_action = 'SKILL_DELETE'.
-          outcome = zcl_ai_skill_manager=>delete( skill_id = iv_payload expected_etag = etag ).
-        ELSE.
-          outcome = zcl_ai_skill_manager=>set_enabled( skill_id = iv_payload expected_etag = etag
-            enabled = boolc( iv_action = 'SKILL_ENABLE' ) ).
-        ENDIF.
+        etag = iv_etag.
+        CASE iv_action.
+          WHEN 'SKILL_DELETE'.
+            outcome = zcl_ai_skill_manager=>delete( skill_id = iv_payload expected_etag = etag
+              scope = mv_skill_scope owner = mv_skill_owner confirm_deployed = abap_true ).
+          WHEN 'SKILL_ENABLE' OR 'SKILL_DISABLE'.
+            outcome = zcl_ai_skill_manager=>set_enabled( skill_id = iv_payload expected_etag = etag
+              enabled = boolc( iv_action = 'SKILL_ENABLE' ) scope = mv_skill_scope
+              owner = mv_skill_owner confirm_deployed = abap_true ).
+          WHEN OTHERS.
+            CHECK mv_skill_scope = 'G'.
+            DATA mode TYPE c LENGTH 1.
+            mode = COND #( WHEN iv_action = 'SKILL_DEPLOY_A' THEN 'A' WHEN iv_action = 'SKILL_DEPLOY_M' THEN 'M' ).
+            outcome = zcl_ai_skill_manager=>deploy( skill_id = iv_payload expected_etag = etag mode = mode ).
+        ENDCASE.
       WHEN OTHERS.
         RETURN.
     ENDCASE.
     mv_status = outcome-message.
-    IF outcome-status <> 'OK'.
-      IF mv_status IS INITIAL. mv_status = '技能操作未完成。'. ENDIF.
-      RETURN.
-    ENDIF.
     IF mv_status IS INITIAL.
-      CASE iv_action.
-        WHEN 'SKILL_INSTALL'. mv_status = '技能已保存。'.
-        WHEN 'SKILL_ENABLE'. mv_status = '技能已启用。'.
-        WHEN 'SKILL_DISABLE'. mv_status = '技能已停用。'.
-        WHEN 'SKILL_DELETE'. mv_status = '技能已卸载。'.
-      ENDCASE.
+      IF outcome-status = 'OK'.
+        CASE iv_action.
+          WHEN 'SKILL_INSTALL'. mv_status = '技能已保存。'.
+          WHEN 'SKILL_ENABLE'. mv_status = '技能已启用。'.
+          WHEN 'SKILL_DISABLE'. mv_status = '技能已停用。'.
+          WHEN 'SKILL_DELETE'. mv_status = '技能已卸载。'.
+          WHEN 'SKILL_PUBLISH'. mv_status = '全局技能已发布。'.
+          WHEN 'SKILL_REVOKE'. mv_status = '已撤回全员部署。'.
+          WHEN OTHERS. mv_status = '已部署到当前客户端，ABAP 开头的账号除外。'.
+        ENDCASE.
+      ELSE.
+        mv_status = '技能操作未完成。'.
+      ENDIF.
     ENDIF.
+  ENDMETHOD.
+
+  METHOD skill_page.
+    rs_page = zcl_ai_skill_manager=>search( scope = mv_skill_scope keyword = mv_skill_keyword
+      state = mv_skill_state after_id = mv_skill_after owner = mv_skill_owner
+      admin = boolc( mv_skill_panel = 'ADMIN' AND ( mv_skill_scope = 'P'
+        OR zcl_ai_skill_manager=>can_manage( ) = abap_true ) ) ).
   ENDMETHOD.
 
   METHOD persist_skill_selection.
@@ -589,20 +727,29 @@ CLASS lcl_chat_app IMPLEMENTATION.
     IF mv_status IS NOT INITIAL. clear_skill_preview( ). RETURN. ENDIF.
     CHECK content IS NOT INITIAL.
     clear_skill_preview( ).
-    DATA(preview) = zcl_ai_skill_manager=>preview( filename = filename content = content ).
+    preview_skill( content ).
+  ENDMETHOD.
+
+  METHOD preview_skill.
+    CLEAR: mv_skill_preview_token, mv_skill_content, ms_skill_preview.
+    DATA(preview) = zcl_ai_skill_manager=>preview( filename = 'SKILL.md' content = iv_content
+      scope = mv_skill_scope owner = mv_skill_owner ).
     IF preview-status <> 'OK'. mv_status = preview-message. RETURN. ENDIF.
     TRY.
         mv_skill_preview_token = cl_system_uuid=>create_uuid_c32_static( ).
       CATCH cx_uuid_error.
-        mv_status = '无法创建技能预览，请重新上传。'. RETURN.
+        mv_status = '无法创建技能预览，请重试。'. RETURN.
     ENDTRY.
-    mv_skill_filename = filename.
-    mv_skill_content = content.
+    mv_skill_filename = 'SKILL.md'.
+    mv_skill_content = iv_content.
     ms_skill_preview = preview.
+    mv_skill_editor = preview-markdown.
+    CLEAR mv_status.
   ENDMETHOD.
 
   METHOD clear_skill_preview.
-    CLEAR: mv_skill_filename, mv_skill_content, ms_skill_preview, mv_skill_preview_token.
+    CLEAR: mv_skill_filename, mv_skill_content, ms_skill_preview, mv_skill_preview_token,
+      mv_skill_editor, mv_skill_requirements, ms_skill_publish, mv_skill_publish_token.
   ENDMETHOD.
 
   METHOD skill_panel.
@@ -611,23 +758,41 @@ CLASS lcl_chat_app IMPLEMENTATION.
     rs_panel-selection = ms_live_snapshot-selected_skills.
     IF ms_live_snapshot IS INITIAL. rs_panel-selection = ms_saved-selected_skills. ENDIF.
     CHECK mv_skill_panel IS NOT INITIAL.
-    DATA(admin) = CONV abap_bool( boolc( mv_skill_panel = 'ADMIN' ) ).
-    IF admin = abap_true AND rs_panel-can_manage <> abap_true.
-      rs_panel-list_error = '当前账号没有技能管理权限。'. RETURN.
-    ENDIF.
-    DATA(catalog) = zcl_ai_skill_manager=>list( admin = admin ).
+    rs_panel-scope = mv_skill_scope.
+    rs_panel-owner = mv_skill_owner.
+    rs_panel-keyword = mv_skill_keyword.
+    rs_panel-state = mv_skill_state.
+    rs_panel-after_id = mv_skill_after.
+    rs_panel-editor = mv_skill_editor.
+    rs_panel-requirements = mv_skill_requirements.
+    DATA(catalog) = skill_page( ).
     IF catalog-status = 'OK'.
       LOOP AT catalog-entries INTO DATA(entry).
         APPEND INITIAL LINE TO rs_panel-entries ASSIGNING FIELD-SYMBOL(<skill>).
         MOVE-CORRESPONDING entry TO <skill>.
       ENDLOOP.
+      rs_panel-next_id = catalog-next_id.
+      IF catalog-more = abap_false. CLEAR rs_panel-next_id. ENDIF.
     ELSE.
       rs_panel-list_error = catalog-message.
     ENDIF.
-    IF admin = abap_true AND mv_skill_preview_token IS NOT INITIAL.
+    IF mv_skill_panel = 'SELECT'.
+      DATA(deployed) = zcl_ai_skill_manager=>list_deployed( ).
+      LOOP AT deployed-entries INTO entry.
+        APPEND INITIAL LINE TO rs_panel-inherited ASSIGNING <skill>.
+        MOVE-CORRESPONDING entry TO <skill>.
+      ENDLOOP.
+      RETURN.
+    ENDIF.
+    IF mv_skill_preview_token IS NOT INITIAL.
       MOVE-CORRESPONDING ms_skill_preview-entry TO rs_panel-preview.
       rs_panel-preview_markdown = ms_skill_preview-markdown.
       rs_panel-preview_token = mv_skill_preview_token.
+    ENDIF.
+    IF mv_skill_publish_token IS NOT INITIAL.
+      MOVE-CORRESPONDING ms_skill_publish-entry TO rs_panel-publish_source.
+      MOVE-CORRESPONDING ms_skill_publish-target TO rs_panel-publish_target.
+      rs_panel-publish_token = mv_skill_publish_token.
     ENDIF.
   ENDMETHOD.
 
@@ -751,8 +916,8 @@ CLASS lcl_chat_app IMPLEMENTATION.
         request_id = cl_system_uuid=>create_uuid_c32_static( ).
         payload = zcl_ai_chat_async_pipe=>encode_request( request ).
         IF iv_new_turn = abap_true AND zcl_ai_chat_async_pipe=>seal_skill_snapshot(
-              request_id = request_id skill_snapshot_json = request-skill_snapshot_json ) <> abap_true.
-          rv_error = '无法校验本次提交的技能快照，请重试。'. RETURN.
+              request_id = request_id skill_snapshot_json = request-skill_snapshot_json snapshot_json = request-snapshot_json ) <> abap_true.
+          rv_error = '无法校验本次提交的技能及历史快照，请重试。'. RETURN.
         ENDIF.
       CATCH cx_root.
         rv_error = '无法准备后台请求，请重试。'.
@@ -966,6 +1131,7 @@ CLASS lcl_chat_app IMPLEMENTATION.
           mv_view_token = view_token.
           mv_send_ticket = send_ticket.
           CLEAR mv_ticket_used.
+          mv_entry_new_pending = iv_entry_new.
         ENDIF.
         ls_history = is_draft.
         ls_history-view_token = mv_view_token.
@@ -1008,11 +1174,13 @@ CLASS lcl_chat_app IMPLEMENTATION.
         ELSEIF lv_status IS INITIAL AND mt_live_messages IS INITIAL AND ms_saved-interrupted = abap_true.
           lv_status = '上次查证在暂停时归档。如需继续，请重新提交问题。'.
         ENDIF.
-        PERFORM display_view USING lt_messages mv_session_no lv_status lv_tools ls_history iv_patch CHANGING lv_error.
+        PERFORM display_view USING lt_messages mv_session_no lv_status lv_tools ls_history iv_patch iv_entry_new
+                             CHANGING lv_error.
       CATCH cx_root INTO lx_error.
         lv_error = lx_error->get_text( ).
     ENDTRY.
     IF lv_error IS NOT INITIAL.
+      IF iv_entry_new = abap_true. CLEAR mv_entry_new_pending. ENDIF.
       " HTML 控件显示失败时，使用 SAP GUI 本身的状态栏。
       MESSAGE lv_error TYPE 'S' DISPLAY LIKE 'E'.
     ENDIF.
@@ -1075,5 +1243,6 @@ CLASS lcl_chat_app IMPLEMENTATION.
     PERFORM close_view.
     clear_attachment( ).
     CLEAR: mv_open, mv_busy, mt_sessions, mv_session_list_ok, mv_view_token, mv_send_ticket, mv_ticket_used.
+    CLEAR mv_entry_new_pending.
   ENDMETHOD.
 ENDCLASS.

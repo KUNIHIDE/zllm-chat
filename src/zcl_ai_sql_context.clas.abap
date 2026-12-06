@@ -56,6 +56,7 @@ CLASS zcl_ai_sql_context DEFINITION PUBLIC FINAL CREATE PUBLIC.
     METHODS covers IMPORTING span TYPE zcl_ai_call_hierarchy=>ty_scope row TYPE i col TYPE i RETURNING VALUE(yes) TYPE abap_bool.
     METHODS extract IMPORTING first_row TYPE i first_col TYPE i last_row TYPE i last_col TYPE i RETURNING VALUE(value) TYPE string.
     METHODS tokenize IMPORTING st TYPE sstmnt.
+    METHODS sources_visible IMPORTING st TYPE sstmnt RETURNING VALUE(visible) TYPE abap_bool.
     METHODS classify.
     METHODS collect_sources.
     METHODS collect_fields.
@@ -131,6 +132,8 @@ CLASS zcl_ai_sql_context IMPLEMENTATION.
       ELSE.
         CHECK first-row > input-line OR ( first-row = input-line AND first-col + 1 >= input-column ).
       ENDIF.
+      " 分页及坐标只能基于两端都可显示的语句，嵌套 SELECT 也核对其数据源。
+      CHECK sources_visible( st ) = abap_true.
       DATA(item) = describe( st ).
       CHECK item IS NOT INITIAL.
       " LIST 通过下一条真实语句的坐标续页，同一行有多个句子也能逐个访问。
@@ -144,12 +147,12 @@ CLASS zcl_ai_sql_context IMPLEMENTATION.
     ENDLOOP.
     IF mode = 'LIST'.
       IF result-statements IS INITIAL.
-        result-message = 'No Open SQL SELECT in the remaining visible active source.'.
+        result-message = 'No statically verified SELECT is available in the remaining visible source.'.
       ENDIF.
       RETURN.
     ENDIF.
     CASE lines( result-statements ).
-      WHEN 0. result-status = 'NOT_FOUND'. result-message = 'No Open SQL SELECT at this physical location.'.
+      WHEN 0. result-status = 'NOT_FOUND'. result-message = 'No visible, statically verified SELECT at this location.'.
       WHEN 1. parse( st = selected item = result-statements[ 1 ] ). result-detail = detail.
       WHEN OTHERS. result-status = 'AMBIGUOUS'. result-message = 'Pass the physical column of one listed SELECT.'.
     ENDCASE.
@@ -198,6 +201,7 @@ CLASS zcl_ai_sql_context IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD parse.
+    CLEAR: words, detail.
     detail-statement = item.
     IF item-end_line < item-start_line OR item-end_line > lines( doc-source ).
       issue( 'SOURCE_RANGE_UNAVAILABLE' ). RETURN.
@@ -213,6 +217,25 @@ CLASS zcl_ai_sql_context IMPLEMENTATION.
     ENDIF.
     tokenize( st ). classify( ). collect_sources( ). collect_fields( ).
     detail-complete = boolc( detail-issues IS INITIAL ).
+  ENDMETHOD.
+
+  METHOD sources_visible.
+    CLEAR words.
+    CHECK st-to >= st-from AND st-to - st-from <= 999.
+    tokenize( st ).
+    DATA(seen) = abap_false.
+    LOOP AT words INTO DATA(word).
+      DATA(position) = sy-tabix + 1.
+      CHECK word-literal = abap_false AND ( word-str = 'JOIN' OR word-str = 'FROM' ).
+      IF position > lines( words ). RETURN. ENDIF.
+      DATA(source) = words[ position ].
+      IF source-literal = abap_true OR identifier( source-str ) = abap_false.
+        RETURN.
+      ENDIF.
+      IF table_status( source-str ) <> 'VERIFIED'. RETURN. ENDIF.
+      seen = abap_true.
+    ENDLOOP.
+    visible = seen.
   ENDMETHOD.
 
   METHOD issue.
@@ -325,19 +348,18 @@ CLASS zcl_ai_sql_context IMPLEMENTATION.
     READ TABLE tables INTO DATA(cached) WITH TABLE KEY name = name.
     IF sy-subrc = 0. state = cached-status. RETURN. ENDIF.
     state = 'UNVERIFIED'.
-    IF lines( tables ) >= 32. issue( 'TABLE_LOOKUP_LIMIT' ). RETURN. ENDIF.
     IF identifier( name ) = abap_true.
       " 与 READ_DDIC 相同，核对实际包的显示权限；这里只取活动表头，绝不展开整张宽表。
-      DATA: tab TYPE tabname, pkg TYPE tadir-devclass, tabclass TYPE dd02l-tabclass.
+      DATA: tab TYPE tabname, pkg TYPE tadir-devclass, tabclass TYPE dd02l-tabclass, kind TYPE tadir-object.
       tab = name.
-      SELECT SINGLE devclass INTO pkg FROM tadir WHERE pgmid = 'R3TR' AND object = 'TABL'
+      SELECT SINGLE devclass object INTO (pkg, kind) FROM tadir WHERE pgmid = 'R3TR' AND ( object = 'TABL' OR object = 'VIEW' )
         AND obj_name = tab AND delflag = space.
-      IF sy-subrc = 0.
+      IF sy-subrc = 0 AND zcl_ai_tool_read_table_data=>authority_enabled( 'S_DEVELOP' ) = abap_true.
         AUTHORITY-CHECK OBJECT 'S_DEVELOP' ID 'ACTVT' FIELD '03' ID 'DEVCLASS' FIELD pkg
-          ID 'OBJTYPE' FIELD 'TABL' ID 'OBJNAME' FIELD tab ID 'P_GROUP' DUMMY.
+          ID 'OBJTYPE' FIELD kind ID 'OBJNAME' FIELD tab ID 'P_GROUP' DUMMY.
         IF sy-subrc = 0.
           SELECT SINGLE tabclass INTO tabclass FROM dd02l WHERE tabname = tab AND as4local = 'A' AND as4vers = '0000'.
-          IF sy-subrc = 0 AND ( tabclass = 'TRANSP' OR tabclass = 'POOL' OR tabclass = 'CLUSTER' ).
+          IF sy-subrc = 0 AND ( tabclass = 'TRANSP' OR tabclass = 'POOL' OR tabclass = 'CLUSTER' OR tabclass = 'VIEW' ).
             state = 'VERIFIED'.
           ENDIF.
         ENDIF.

@@ -51,9 +51,9 @@ CLASS zcl_ai_chat_async_pipe DEFINITION PUBLIC FINAL CREATE PRIVATE.
                                              round_number TYPE i DEFAULT 0 tool_name TYPE string OPTIONAL.
     CLASS-METHODS read_progress IMPORTING request_id TYPE sysuuid_c32 RETURNING VALUE(progress) TYPE ty_progress.
     CLASS-METHODS clear_progress IMPORTING request_id TYPE sysuuid_c32.
-    CLASS-METHODS seal_skill_snapshot IMPORTING request_id TYPE sysuuid_c32 skill_snapshot_json TYPE string
+    CLASS-METHODS seal_skill_snapshot IMPORTING request_id TYPE sysuuid_c32 skill_snapshot_json TYPE string snapshot_json TYPE string OPTIONAL
                                      RETURNING VALUE(valid) TYPE abap_bool.
-    CLASS-METHODS consume_skill_snapshot IMPORTING request_id TYPE sysuuid_c32 skill_snapshot_json TYPE string
+    CLASS-METHODS consume_skill_snapshot IMPORTING request_id TYPE sysuuid_c32 skill_snapshot_json TYPE string snapshot_json TYPE string OPTIONAL
                                         RETURNING VALUE(valid) TYPE abap_bool.
     CLASS-METHODS clear_skill_snapshot IMPORTING request_id TYPE sysuuid_c32.
     CLASS-METHODS set_worker_context.
@@ -176,7 +176,8 @@ CLASS zcl_ai_chat_async_pipe IMPLEMENTATION.
     DATA seal TYPE ty_skill_seal.
     DATA row TYPE zllm_chat_hist.
     TRY.
-        cl_abap_message_digest=>calculate_hash_for_char( EXPORTING if_algorithm = 'SHA256' if_data = skill_snapshot_json
+        DATA(sealed_text) = |{ strlen( skill_snapshot_json ) }:{ skill_snapshot_json }{ snapshot_json }|.
+        cl_abap_message_digest=>calculate_hash_for_char( EXPORTING if_algorithm = 'SHA256' if_data = sealed_text
           IMPORTING ef_hashstring = seal-digest ).
         CHECK seal-digest IS NOT INITIAL.
         GET TIME STAMP FIELD seal-created_at.
@@ -201,7 +202,8 @@ CLASS zcl_ai_chat_async_pipe IMPLEMENTATION.
         GET TIME STAMP FIELD now.
         DATA(age) = cl_abap_tstmp=>subtract( tstmp1 = now tstmp2 = seal-created_at ).
         CHECK age BETWEEN 0 AND 600.
-        cl_abap_message_digest=>calculate_hash_for_char( EXPORTING if_algorithm = 'SHA256' if_data = skill_snapshot_json
+        DATA(sealed_text) = |{ strlen( skill_snapshot_json ) }:{ skill_snapshot_json }{ snapshot_json }|.
+        cl_abap_message_digest=>calculate_hash_for_char( EXPORTING if_algorithm = 'SHA256' if_data = sealed_text
           IMPORTING ef_hashstring = digest ).
         CHECK digest = seal-digest.
         DELETE FROM SHARED BUFFER zllm_chat_hist(sk) ID key.

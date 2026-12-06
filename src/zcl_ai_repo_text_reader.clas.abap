@@ -297,20 +297,34 @@ CLASS zcl_ai_repo_text_reader IMPLEMENTATION.
     host = owner_name.
     IF host IS INITIAL.
       DATA owners TYPE STANDARD TABLE OF progname WITH EMPTY KEY.
-      SELECT DISTINCT master FROM d010inc INTO TABLE owners UP TO 2 ROWS
-        WHERE include = include_name AND master <> include_name.
-      IF lines( owners ) <> 1.
+      " 先按包和实际读取权限筛选，再判断是否有多个可选宿主。
+      SELECT DISTINCT master FROM d010inc INTO TABLE owners UP TO 101 ROWS
+        WHERE include = include_name AND master <> include_name ORDER BY master.
+      LOOP AT owners INTO DATA(candidate) TO 100.
+        DATA(visible) = repo->get_object_info( VALUE #( object_name = candidate object_type = 'PROG' package_name = package_filter ) ).
+        CHECK visible-status = 'OK' AND lines( visible-objects ) = 1 AND visible-objects[ 1 ]-source_status = 'READABLE'.
+        IF host IS NOT INITIAL.
+          result-status = 'OWNER_REQUIRED'.
+          result-message = 'Multiple visible programs host this Include. Supply an exact host program.'.
+          RETURN.
+        ENDIF.
+        host = candidate.
+      ENDLOOP.
+      IF lines( owners ) > 100.
         result-status = 'OWNER_REQUIRED'.
-        result-message = 'The Include has no unique indexed host. Use INCLUDE_CONTEXT and supply the exact host program.'.
+        result-message = 'The bounded directory scan could not verify a unique visible host. Supply an exact host program.'.
+        RETURN.
+      ELSEIF host IS INITIAL.
+        result-status = 'NOT_FOUND'.
+        result-message = 'No readable active host for this Include in the requested package scope.'.
         RETURN.
       ENDIF.
-      host = owners[ 1 ].
     ELSE.
       DATA matched_host TYPE d010inc-master.
       SELECT SINGLE master INTO matched_host FROM d010inc WHERE master = host AND include = include_name.
       IF sy-subrc <> 0 OR host = include_name.
         result-status = 'NOT_FOUND'.
-        result-message = 'The requested host program is not indexed for this Include.'.
+        result-message = 'No readable active host for this Include in the requested package scope.'.
         RETURN.
       ENDIF.
     ENDIF.
@@ -347,16 +361,17 @@ CLASS zcl_ai_repo_text_reader IMPLEMENTATION.
     directory_key = name.
     SELECT SINGLE devclass INTO actual_package FROM tadir
       WHERE pgmid = 'R3TR' AND object = 'MSAG' AND obj_name = directory_key AND delflag = space.
-    IF sy-subrc <> 0 OR actual_package IS INITIAL OR ( package_filter IS NOT INITIAL AND package_filter <> actual_package ).
+    IF sy-subrc <> 0 OR actual_package IS INITIAL OR ( package_filter IS NOT INITIAL AND package_filter <> actual_package )
+       OR zcl_ai_tool_read_table_data=>authority_enabled( auth_object = 'S_DEVELOP' transaction = 'ZAI' ) = abap_false.
       result-status = 'NOT_FOUND'.
-      result-message = 'No message class in the requested package scope.'.
+      result-message = 'No visible message class in the requested scope.'.
       RETURN.
     ENDIF.
     AUTHORITY-CHECK OBJECT 'S_DEVELOP' ID 'ACTVT' FIELD '03' ID 'DEVCLASS' FIELD actual_package
       ID 'OBJTYPE' FIELD 'MSAG' ID 'OBJNAME' FIELD directory_key ID 'P_GROUP' FIELD space.
     IF sy-subrc <> 0.
-      result-status = 'NO_AUTHORITY'.
-      result-message = 'Display access to this message class was denied.'.
+      result-status = 'NOT_FOUND'.
+      result-message = 'No visible message class in the requested scope.'.
       RETURN.
     ENDIF.
     result-package_name = actual_package.

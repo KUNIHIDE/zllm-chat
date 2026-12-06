@@ -59,16 +59,7 @@ CLASS zcl_ai_tool_read_bus_text DEFINITION PUBLIC FINAL CREATE PUBLIC.
              truncated TYPE abap_bool,
            END OF ty_result.
 
-    TYPES: BEGIN OF ty_purchase_item,
-             document_number TYPE ekpo-ebeln,
-             item_number TYPE ekpo-ebelp,
-             werks TYPE ekpo-werks,
-             webre TYPE ekpo-webre,
-             loekz TYPE ekpo-loekz,
-             pstyp TYPE ekpo-pstyp,
-             retpo TYPE ekpo-retpo,
-             meins TYPE ekpo-meins,
-           END OF ty_purchase_item.
+    TYPES ty_purchase_item TYPE zcl_ai_po_read_access=>ty_purchase_item.
     CLASS-METHODS authorize_purchase_item
       IMPORTING document_number TYPE string item_number TYPE string
       EXPORTING status TYPE string message TYPE string item TYPE ty_purchase_item.
@@ -89,9 +80,7 @@ CLASS zcl_ai_tool_read_bus_text DEFINITION PUBLIC FINAL CREATE PUBLIC.
     CLASS-METHODS resolve_technical IMPORTING request TYPE ty_input CHANGING key TYPE ty_sapscript_key result TYPE ty_result.
     CLASS-METHODS resolve_sales IMPORTING request TYPE ty_input CHANGING key TYPE ty_sapscript_key result TYPE ty_result.
     CLASS-METHODS resolve_purchase IMPORTING request TYPE ty_input
-      CHANGING key TYPE ty_sapscript_key result TYPE ty_result details TYPE ty_purchase_item OPTIONAL.
-    CLASS-METHODS authority_available IMPORTING auth_object TYPE xuobject transaction TYPE tstc-tcode
-                                      RETURNING VALUE(result) TYPE abap_bool.
+      CHANGING key TYPE ty_sapscript_key result TYPE ty_result.
     CLASS-METHODS resolve_production IMPORTING request TYPE ty_input
                                                routing_key TYPE afko-aufpl OPTIONAL
                                                operation_counter TYPE afvc-aplzl OPTIONAL
@@ -300,12 +289,12 @@ CLASS zcl_ai_tool_read_bus_text IMPLEMENTATION.
     result-status = 'NO_AUTHORITY'.
     result-message = '当前账号没有 VA03 显示权限，或系统显示授权检查无法核实。'.
     " 明确检查事务启动权限，同时保留 SAP 的事务可执行性和启动检查。
-    CHECK authority_available( auth_object = 'S_TCODE' transaction = 'VA03' ) = abap_true.
+    CHECK zcl_ai_po_read_access=>authority_available( auth_object = 'S_TCODE' transaction = 'VA03' ) = abap_true.
     AUTHORITY-CHECK OBJECT 'S_TCODE' ID 'TCD' FIELD 'VA03'.
     CHECK sy-subrc = 0.
     CALL FUNCTION 'AUTHORITY_CHECK_TCODE' EXPORTING tcode = 'VA03' EXCEPTIONS ok = 0 not_ok = 1 OTHERS = 2.
-    CHECK sy-subrc = 0 AND authority_available( auth_object = 'V_VBAK_AAT' transaction = 'VA03' ) = abap_true
-      AND authority_available( auth_object = 'V_VBAK_VKO' transaction = 'VA03' ) = abap_true.
+    CHECK sy-subrc = 0 AND zcl_ai_po_read_access=>authority_available( auth_object = 'V_VBAK_AAT' transaction = 'VA03' ) = abap_true
+      AND zcl_ai_po_read_access=>authority_available( auth_object = 'V_VBAK_VKO' transaction = 'VA03' ) = abap_true.
 
     " VA03 标准订单显示核对该凭证的订单类型及完整销售范围，后续文本读取沿用相同边界。
     result-status = 'NOT_FOUND'.
@@ -337,143 +326,27 @@ CLASS zcl_ai_tool_read_bus_text IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD authorize_purchase_item.
-    CLEAR: item, status, message.
-    status = 'INVALID_INPUT'.
-    message = '请提供准确的采购订单及行项目号。'.
-    CHECK item_number IS NOT INITIAL.
-
-    DATA key TYPE ty_sapscript_key.
-    DATA(resolved) = VALUE ty_result( status = status ).
-    resolve_purchase( EXPORTING request = VALUE #( document_number = document_number item_number = item_number )
-      CHANGING key = key result = resolved details = item ).
-    status = resolved-status.
-    message = resolved-message.
-    IF key-object = 'EKPO' AND item-werks IS NOT INITIAL.
-      status = 'OK'.
-      CLEAR message.
-    ELSE.
-      CLEAR item.
-    ENDIF.
+    zcl_ai_po_read_access=>authorize_item( EXPORTING document_number = document_number item_number = item_number
+      IMPORTING status = status message = message item = item ).
   ENDMETHOD.
 
   METHOD resolve_purchase.
-    DATA(order_input) = to_upper( request-document_number ).
-    FIND REGEX '^[A-Z0-9]{1,10}$' IN order_input.
-    IF sy-subrc <> 0.
-      result-message = '请提供 1 到 10 位字母或数字的准确采购订单号。'.
-      RETURN.
-    ENDIF.
-    DATA item TYPE ekpo-ebelp.
-    IF request-item_number IS NOT INITIAL.
-      FIND REGEX '^[0-9]{1,5}$' IN request-item_number.
-      IF sy-subrc <> 0.
-        result-message = '采购订单行项目号须为 1 到 5 位数字。'.
-        RETURN.
-      ENDIF.
-      item = request-item_number.
-      IF item IS INITIAL.
-        result-message = '采购订单行项目号必须大于零。'.
-        RETURN.
-      ENDIF.
-    ENDIF.
-    DATA order_number TYPE ekko-ebeln.
-    CALL FUNCTION 'CONVERSION_EXIT_ALPHA_INPUT'
-      EXPORTING input = order_input IMPORTING output = order_number EXCEPTIONS OTHERS = 1.
-    IF sy-subrc <> 0 OR order_number IS INITIAL.
-      result-message = '无法转换采购订单号，请提供准确的订单号。'.
-      RETURN.
-    ENDIF.
+    DATA purchase TYPE zcl_ai_po_read_access=>ty_purchase_item.
+    zcl_ai_po_read_access=>authorize(
+      EXPORTING document_number = request-document_number item_number = request-item_number
+      IMPORTING status = result-status message = result-message item = purchase ).
+    CHECK result-status = 'OK'.
 
-    result-status = 'NO_AUTHORITY'.
-    result-message = '当前账号没有 ME23N 显示权限，或系统显示授权检查无法核实。'.
-    CHECK authority_available( auth_object = 'S_TCODE' transaction = 'ME23N' ) = abap_true
-      AND authority_available( auth_object = 'M_BEST_BSA' transaction = 'ME23N' ) = abap_true
-      AND authority_available( auth_object = 'M_BEST_EKO' transaction = 'ME23N' ) = abap_true
-      AND authority_available( auth_object = 'M_BEST_EKG' transaction = 'ME23N' ) = abap_true
-      AND authority_available( auth_object = 'M_BEST_WRK' transaction = 'ME23N' ) = abap_true.
-    AUTHORITY-CHECK OBJECT 'S_TCODE' ID 'TCD' FIELD 'ME23N'.
-    CHECK sy-subrc = 0.
-    CALL FUNCTION 'AUTHORITY_CHECK_TCODE' EXPORTING tcode = 'ME23N' EXCEPTIONS ok = 0 not_ok = 1 OTHERS = 2.
-    CHECK sy-subrc = 0.
-
-    result-status = 'NOT_FOUND'.
-    result-message = '在当前账号可显示的采购订单中未找到此业务键。'.
-    DATA: doc_type TYPE ekko-bsart, purchasing_org TYPE ekko-ekorg, purchasing_group TYPE ekko-ekgrp.
-    SELECT SINGLE bsart ekorg ekgrp FROM ekko INTO (doc_type, purchasing_org, purchasing_group)
-      WHERE ebeln = order_number AND bstyp = 'F'.
-    CHECK sy-subrc = 0 AND doc_type IS NOT INITIAL AND purchasing_org IS NOT INITIAL
-      AND purchasing_group IS NOT INITIAL.
-    AUTHORITY-CHECK OBJECT 'M_BEST_BSA' ID 'BSART' FIELD doc_type ID 'ACTVT' FIELD '03'.
-    CHECK sy-subrc = 0.
-    AUTHORITY-CHECK OBJECT 'M_BEST_EKO' ID 'EKORG' FIELD purchasing_org ID 'ACTVT' FIELD '03'.
-    CHECK sy-subrc = 0.
-    AUTHORITY-CHECK OBJECT 'M_BEST_EKG' ID 'EKGRP' FIELD purchasing_group ID 'ACTVT' FIELD '03'.
-    CHECK sy-subrc = 0.
-
-    " 工具按当前订单的实际业务范围检查工厂，抬头要求所有非空行工厂获准。
-    DATA plants TYPE SORTED TABLE OF ekpo-werks WITH UNIQUE KEY table_line.
-    DATA plant TYPE ekpo-werks.
-    DATA selected TYPE ty_purchase_item.
-    IF item IS INITIAL.
-      SELECT DISTINCT werks FROM ekpo INTO TABLE plants WHERE ebeln = order_number AND werks <> space.
-    ELSE.
-      IF details IS SUPPLIED.
-        SELECT SINGLE werks webre loekz pstyp retpo meins FROM ekpo INTO CORRESPONDING FIELDS OF selected
-          WHERE ebeln = order_number AND ebelp = item.
-        CHECK sy-subrc = 0.
-        plant = selected-werks.
-      ELSE.
-        SELECT SINGLE werks FROM ekpo INTO plant WHERE ebeln = order_number AND ebelp = item.
-        CHECK sy-subrc = 0.
-      ENDIF.
-      IF plant IS NOT INITIAL. INSERT plant INTO TABLE plants. ENDIF.
-    ENDIF.
-    LOOP AT plants INTO plant.
-      AUTHORITY-CHECK OBJECT 'M_BEST_WRK' ID 'WERKS' FIELD plant ID 'ACTVT' FIELD '03'.
-      IF sy-subrc <> 0. RETURN. ENDIF.
-    ENDLOOP.
-
-    IF item IS NOT INITIAL.
+    IF purchase-item_number IS NOT INITIAL.
       key-object = 'EKPO'.
-      key-name = |{ order_number }{ item }|.
-      result-item_number = item.
-      IF details IS SUPPLIED.
-        selected-document_number = order_number.
-        selected-item_number = item.
-        details = selected.
-      ENDIF.
+      key-name = |{ purchase-document_number }{ purchase-item_number }|.
+      result-item_number = purchase-item_number.
     ELSE.
       key-object = 'EKKO'.
-      key-name = order_number.
+      key-name = purchase-document_number.
     ENDIF.
     key-id = request-text_id.
-    result-document_number = order_number.
-  ENDMETHOD.
-
-  METHOD authority_available.
-    DATA known_object TYPE xuobject.
-    SELECT SINGLE objct FROM tobj INTO known_object WHERE objct = auth_object.
-    CHECK sy-subrc = 0.
-    SELECT SINGLE objct FROM tobj_off INTO known_object WHERE objct = auth_object.
-    CHECK sy-subrc <> 0.
-
-    " 拒绝使用已被关闭的授权检查。核对业务事务及助手当前入口的检查标记。
-    DATA transactions TYPE SORTED TABLE OF tstc-tcode WITH UNIQUE KEY table_line.
-    INSERT transaction INTO TABLE transactions.
-    DATA(app_tcode) = zcl_ai_chat_async_pipe=>effective_tcode( ).
-    IF app_tcode IS NOT INITIAL. INSERT app_tcode INTO TABLE transactions. ENDIF.
-    LOOP AT transactions INTO DATA(transaction_code).
-      DATA check_flag TYPE usobx_c-okflag.
-      CLEAR check_flag.
-      SELECT SINGLE okflag FROM usobx_c INTO check_flag
-        WHERE name = transaction_code AND type = 'TR' AND object = auth_object.
-      IF sy-subrc <> 0 OR check_flag IS INITIAL OR check_flag = 'U'.
-        SELECT SINGLE okflag FROM usobx INTO check_flag
-          WHERE name = transaction_code AND type = 'TR' AND object = auth_object.
-      ENDIF.
-      IF check_flag = 'N'. RETURN. ENDIF.
-    ENDLOOP.
-    result = abap_true.
+    result-document_number = purchase-document_number.
   ENDMETHOD.
 
   METHOD resolve_production.
@@ -513,10 +386,10 @@ CLASS zcl_ai_tool_read_bus_text IMPLEMENTATION.
 
     result-status = 'NO_AUTHORITY'.
     result-message = '当前账号没有 CO03 显示权限，或标准显示授权检查无法核实。'.
-    CHECK authority_available( auth_object = 'S_TCODE' transaction = 'CO03' ) = abap_true
-      AND authority_available( auth_object = 'C_AFKO_ATY' transaction = 'CO03' ) = abap_true
-      AND authority_available( auth_object = 'C_AFKO_AWK' transaction = 'CO03' ) = abap_true
-      AND authority_available( auth_object = 'C_AFKO_AWA' transaction = 'CO03' ) = abap_true.
+    CHECK zcl_ai_po_read_access=>authority_available( auth_object = 'S_TCODE' transaction = 'CO03' ) = abap_true
+      AND zcl_ai_po_read_access=>authority_available( auth_object = 'C_AFKO_ATY' transaction = 'CO03' ) = abap_true
+      AND zcl_ai_po_read_access=>authority_available( auth_object = 'C_AFKO_AWK' transaction = 'CO03' ) = abap_true
+      AND zcl_ai_po_read_access=>authority_available( auth_object = 'C_AFKO_AWA' transaction = 'CO03' ) = abap_true.
     AUTHORITY-CHECK OBJECT 'S_TCODE' ID 'TCD' FIELD 'CO03'.
     CHECK sy-subrc = 0.
     CALL FUNCTION 'AUTHORITY_CHECK_TCODE' EXPORTING tcode = 'CO03' EXCEPTIONS ok = 0 not_ok = 1 OTHERS = 2.
@@ -637,10 +510,10 @@ CLASS zcl_ai_tool_read_bus_text IMPLEMENTATION.
 
     result-status = 'AUTH_CHECK_UNAVAILABLE'.
     result-message = '无法确认日志事务及表显示权限检查处于有效状态。'.
-    CHECK authority_available( auth_object = 'S_TCODE' transaction = transaction ) = abap_true
-      AND authority_available( auth_object = 'S_TABU_DIS' transaction = transaction ) = abap_true
-      AND authority_available( auth_object = 'S_TABU_NAM' transaction = transaction ) = abap_true
-      AND authority_available( auth_object = 'S_TABU_LIN' transaction = transaction ) = abap_true.
+    CHECK zcl_ai_po_read_access=>authority_available( auth_object = 'S_TCODE' transaction = transaction ) = abap_true
+      AND zcl_ai_po_read_access=>authority_available( auth_object = 'S_TABU_DIS' transaction = transaction ) = abap_true
+      AND zcl_ai_po_read_access=>authority_available( auth_object = 'S_TABU_NAM' transaction = transaction ) = abap_true
+      AND zcl_ai_po_read_access=>authority_available( auth_object = 'S_TABU_LIN' transaction = transaction ) = abap_true.
     AUTHORITY-CHECK OBJECT 'S_TCODE' ID 'TCD' FIELD transaction.
     IF sy-subrc <> 0.
       result-status = 'NO_AUTHORITY'.

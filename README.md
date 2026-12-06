@@ -2,7 +2,7 @@
 
 `ZLLM_CHAT` 是运行在 SAP GUI 中的 ABAP 开发助手。开发者通过事务 `ZAI` 提问，模型可以调用 SAP 工具读取活动源码、核实对象关系、查询运行诊断，再根据结果回答。已知运行基线为 SAP ECC 6.0、SAP_BASIS 7.40 SP03 和支持工具调用的 DeepSeek 模型。
 
-**迁移包已按 abapGit 原生格式整理，可在目标沙箱试装。** `src/` 包含 53 个应用对象的 105 个运行文件。首次部署时，先安装 JSON 库和 LLM 客户端，再导入应用并配置模型连接。新系统的导入、激活和 GUI 运行仍待验收。[安装与验收](docs/INSTALL.md) · [外部依赖与版本记录](docs/DEPENDENCIES.md)
+迁移包使用 abapGit 原生格式，交付对象列在对象清单中。首次部署时，先安装 JSON 库和 LLM 客户端，再导入应用并配置模型连接。[对象清单](docs/OBJECTS.csv) · [安装与验收](docs/INSTALL.md) · [外部依赖与版本记录](docs/DEPENDENCIES.md)
 
 ## 工具
 
@@ -18,6 +18,7 @@
 | 定位增强及其实现 | `FIND_ENHANCEMENT`、`GET_ENHANCEMENT_INFO` |
 | 查询 Dump、应用日志、后台作业和传输请求 | `READ_DUMP`、`READ_APPLICATION_LOG`、`READ_JOB`、`READ_TRANSPORT` |
 | 核验当前账号在指定业务场景下的公司代码、工厂和销售组织权限 | `READ_ORG_AUTHORIZATIONS` |
+| 列出本人已分配的权限对象，按授权实例查看活动、组织范围和字段值 | `READ_USER_AUTH_OBJECTS` |
 | 分析直接依赖、Open SQL 上下文和活动源码语法 | `ANALYZE_DEPENDENCY`、`READ_SQL_CONTEXT`、`CHECK_SYNTAX` |
 | 复演活动 SELECT 样例，追踪过滤并对照观测 | `REPLAY_SQL` |
 
@@ -41,9 +42,9 @@
 | `ZCL_AI_REPOSITORY` 等服务类 | SAP 仓库查询、索引、诊断和分析 |
 | `ZCL_AI_ADT_READER` | 固定 ADT 请求、状态和 XML 解析 |
 
-应用迁移清单包括 45 个类、1 个函数组、1 个报表、4 个 Include、1 个事务、3 张表和 2 个锁对象。屏幕、GUI 状态和文本池随主报表迁移。[逐对象文件及校验值](docs/OBJECTS.csv) · [可直接粘贴的导出名单](docs/EXPORT.md) · [技能管理](docs/SKILLS.md)
+屏幕、GUI 状态和文本池随主报表迁移。[逐对象文件及校验值](docs/OBJECTS.csv) · [可直接粘贴的导出名单](docs/EXPORT.md) · [技能管理](docs/SKILLS.md)
 
-发送后可以继续编辑下一条草稿。执行状态显示在「新会话」按钮后，暂停、继续和失败重试使用独立按钮。当前请求结束后，草稿仍由用户手动发送。页首字号支持 85%、100%、115%、130% 和 150%，点击百分比恢复默认值。
+发送后可以继续编辑下一条草稿。执行状态显示在「新会话」按钮后，暂停、继续和失败重试使用独立按钮。当前请求结束后，草稿仍由用户手动发送。页首字号支持 85%、100%、115%、130%、150%、175%、200% 和 250%，点击百分比恢复 100%。
 
 ## 每问的工具预算
 
@@ -62,7 +63,9 @@
 
 `REPLAY_SQL` 根据活动 SELECT 的物理坐标验证绑定，再按授权业务键重查当前样例。它可以列出下游 ABAP 候选、比较调用者提供的运行观测，或对给出的样例做内存推演。ED1 开放了 ZMM020 当前库存的三个已验证语句。[覆盖、输入与证据口径](docs/SQL_DIAGNOSTICS.md)
 
-`READ_TABLE_DATA` 可直接预览当前客户端内获准查看的活动透明表，支持用户直接输入或引用活动源码中的受支持 SELECT。表名和字段按活动 DDIC 识别，应用从授权查询回执生成完整表格。[授权及 GUI 验收](docs/SQL_DIAGNOSTICS.md#直接查表与只读-select)
+`READ_TABLE_DATA` 可以预览当前客户端已配置数据策略的字段，也支持用户直接输入或引用活动源码中的受支持 SELECT。每个参与查询的表都按登录账号检查，界面从授权回执生成表格。[表和字段的授权范围](docs/SQL_DIAGNOSTICS.md#直接查表与只读-select)
+
+`READ_USER_AUTH_OBJECTS` 的清单依据当前用户主记录中分配的权限配置。查看明细时，同一授权实例内的字段和值一起返回。某个实例缺少活动值时，回执标明覆盖不完整。助手管理员查询指定账号还需要 SAP 对目标用户组的显示权限。每笔单据由业务工具另行核验。
 
 ## 后台作业组合查询
 

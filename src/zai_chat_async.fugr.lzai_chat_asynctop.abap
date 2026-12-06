@@ -97,8 +97,8 @@ CLASS lcl_chat_worker IMPLEMENTATION.
     DATA frozen TYPE lcl_chat_session=>ty_turn_skills.
     IF continuation = abap_false.
       IF zcl_ai_chat_async_pipe=>consume_skill_snapshot( request_id = gv_request
-        skill_snapshot_json = request-skill_snapshot_json ) = abap_false.
-        result-error = '技能快照已失效，请重新发起问题。'. RETURN.
+        skill_snapshot_json = request-skill_snapshot_json snapshot_json = request-snapshot_json ) = abap_false.
+        result-error = '本题技能或历史快照已失效，请重新发起问题。'. RETURN.
       ENDIF.
       zcl_llm_common=>from_json( EXPORTING json = request-skill_snapshot_json CHANGING data = frozen ).
     ENDIF.
@@ -139,9 +139,10 @@ CLASS lcl_chat_worker IMPLEMENTATION.
     IF result-error IS INITIAL.
       zcl_ai_chat_async_pipe=>publish_progress( request_id = gv_request phase = 'MODEL' ).
       IF continuation = abap_true.
-        result-error = go_session->send( iv_prompt = prompt ).
+        result-error = go_session->send( iv_prompt = prompt iv_request_id = gv_request ).
       ELSE.
-        result-error = go_session->send( iv_prompt = prompt iv_image_context = result-image_context it_frozen_skills = frozen ).
+        result-error = go_session->send( iv_prompt = prompt iv_request_id = gv_request
+          iv_image_context = result-image_context it_frozen_skills = frozen ).
       ENDIF.
       result-skill_notice = go_session->get_skill_notice( ).
     ENDIF.

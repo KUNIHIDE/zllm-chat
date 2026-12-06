@@ -45,6 +45,7 @@ CLASS lcl_event_receiver IMPLEMENTATION.
     DATA lv_skill_etag TYPE string.
     DATA lv_encoded TYPE string.
     DATA lv_view_token TYPE string.
+    DATA lv_entry_new TYPE string.
     DATA lv_ticket TYPE string.
     DATA lv_font_value TYPE string.
     DATA lv_font_scale TYPE i.
@@ -64,7 +65,11 @@ CLASS lcl_event_receiver IMPLEMENTATION.
     ELSEIF lv_action = 'SKILL_MANAGE' OR lv_action = 'SKILL_PICK' OR lv_action = 'SKILL_CLOSE'
       OR lv_action = 'SKILL_UPLOAD' OR lv_action = 'SKILL_CANCEL' OR lv_action = 'SKILL_INSTALL'
       OR lv_action = 'SKILL_ENABLE' OR lv_action = 'SKILL_DISABLE' OR lv_action = 'SKILL_DELETE'
-      OR lv_action = 'SKILL_APPLY' OR lv_action = 'SKILL_CLEAR'.
+      OR lv_action = 'SKILL_APPLY' OR lv_action = 'SKILL_CLEAR' OR lv_action = 'SKILL_FILTER'
+      OR lv_action = 'SKILL_NEXT' OR lv_action = 'SKILL_FIRST' OR lv_action = 'SKILL_GENERATE'
+      OR lv_action = 'SKILL_REVIEW' OR lv_action = 'SKILL_EDIT' OR lv_action = 'SKILL_PUBLISH_PREVIEW'
+      OR lv_action = 'SKILL_PUBLISH' OR lv_action = 'SKILL_DEPLOY_A' OR lv_action = 'SKILL_DEPLOY_M'
+      OR lv_action = 'SKILL_REVOKE'.
       PERFORM read_submission USING postdata CHANGING lv_draft_action lv_program lv_prompt lv_error.
       IF lv_error IS INITIAL.
         PERFORM get_post_value USING postdata `skill_value_b64` CHANGING lv_encoded.
@@ -72,13 +77,20 @@ CLASS lcl_event_receiver IMPLEMENTATION.
         IF strlen( lv_skill_etag ) > 32.
           lv_error = '技能确认参数无效，请刷新后重试。'.
         ELSEIF lv_encoded IS NOT INITIAL.
-          PERFORM decode_b64url USING lv_encoded CHANGING lv_skill_payload.
-          IF lv_skill_payload IS INITIAL. lv_error = '技能操作参数解码失败。'. ENDIF.
+          IF strlen( lv_encoded ) > 90000.
+            lv_error = '技能输入超过 64 KiB。'.
+          ELSE.
+            PERFORM decode_b64url USING lv_encoded CHANGING lv_skill_payload.
+            IF lv_skill_payload IS INITIAL. lv_error = '技能操作参数解码失败。'. ENDIF.
+          ENDIF.
         ENDIF.
       ENDIF.
     ENDIF.
     IF postdata IS NOT INITIAL.
       PERFORM get_post_value USING postdata `view_token` CHANGING lv_view_token.
+    ENDIF.
+    IF lv_action = 'NEW'.
+      PERFORM get_post_value USING postdata `zai_entry_new` CHANGING lv_entry_new.
     ENDIF.
     IF lv_action = 'SEND' OR lv_action = 'Q1' OR lv_action = 'Q2' OR lv_action = 'Q3'
        OR lv_action = 'RUN_POLL' OR lv_action = 'RUN_RETRY' OR lv_action = 'RUN_CONTINUE'
@@ -93,7 +105,8 @@ CLASS lcl_event_receiver IMPLEMENTATION.
     ENDIF.
     go_app->on_action( iv_action = lv_action iv_program = lv_program iv_prompt = lv_prompt iv_error = lv_error
       iv_draft_action = lv_draft_action iv_session_id = lv_session_id iv_skill_payload = lv_skill_payload iv_skill_etag = lv_skill_etag
-      iv_view_token = lv_view_token iv_ticket = lv_ticket iv_font_scale = lv_font_scale ).
+      iv_view_token = lv_view_token iv_entry_new = CONV abap_bool( boolc( lv_entry_new = '1' ) )
+      iv_ticket = lv_ticket iv_font_scale = lv_font_scale ).
   ENDMETHOD.
 ENDCLASS.
 
@@ -178,6 +191,7 @@ ENDFORM.
 
 FORM display_view USING it_messages TYPE zllm_msgs iv_session_no TYPE i iv_status TYPE string
                         iv_registered_tools TYPE string is_history TYPE lcl_chat_view=>ty_history_options iv_patch TYPE string
+                        iv_entry_new TYPE abap_bool
                   CHANGING cv_error TYPE string.
   DATA lv_html TYPE string.
   DATA lt_html TYPE w3htmltab.
@@ -186,6 +200,10 @@ FORM display_view USING it_messages TYPE zllm_msgs iv_session_no TYPE i iv_statu
     CLEAR gv_view_revision.
     lv_html = lcl_chat_view=>build_page( it_messages = it_messages iv_session_no = iv_session_no iv_status = iv_status
       iv_registered_tools = iv_registered_tools is_history = is_history ).
+    PERFORM append_extended_font_scale USING is_history-font_scale CHANGING lv_html.
+    IF iv_entry_new = abap_true.
+      PERFORM append_entry_new_script CHANGING lv_html.
+    ENDIF.
   ELSE.
     ADD 1 TO gv_view_revision.
     lv_html = lcl_chat_view=>build_update( it_messages = it_messages iv_session_no = iv_session_no iv_status = iv_status
@@ -242,6 +260,109 @@ FORM display_view USING it_messages TYPE zllm_msgs iv_session_no TYPE i iv_statu
   IF sy-subrc <> 0.
     cv_error = 'HTML Viewer 显示页面失败。'.
   ENDIF.
+ENDFORM.
+
+FORM append_extended_font_scale USING iv_font_scale TYPE i CHANGING cv_html TYPE string.
+  DATA lv_css TYPE string.
+  DATA lv_pixels TYPE p LENGTH 5 DECIMALS 2.
+  DATA lv_head_end TYPE i.
+  DATA lv_style_end TYPE i.
+  DATA(lv_scale) = lcl_chat_store=>gc_extended_font_scale.
+  DATA(lv_scope) = |html.fontScale{ lv_scale }|.
+  FIND FIRST OCCURRENCE OF '</head>' IN cv_html MATCH OFFSET lv_head_end.
+  CHECK sy-subrc = 0.
+  DATA(lv_stock_head) = cv_html(lv_head_end).
+  CHECK lv_stock_head NS lv_scope AND lv_stock_head CS 'var liveFontSteps=['.
+  FIND FIRST OCCURRENCE OF '</style>' IN lv_stock_head MATCH OFFSET lv_style_end.
+  CHECK sy-subrc = 0.
+  DATA(lv_styles) = lv_stock_head(lv_style_end).
+  IF iv_font_scale = lv_scale.
+    CHECK cv_html CS '<html class="fontScale100">' AND cv_html CS 'data-font-scale="100"'
+      AND cv_html CS 'onclick="return adjustFont(0);">100%</button>'.
+  ENDIF.
+
+  " 从共享视图已生成的 100% 规则派生原始字号与控件缩放补偿。
+  FIND ALL OCCURRENCES OF REGEX 'html\.fontScale100([^{}]*)\{font-size:([0-9]+)\.00px;[^{}]*\}'
+    IN lv_styles RESULTS DATA(lt_rules).
+  LOOP AT lt_rules INTO DATA(ls_rule).
+    DATA(ls_selector) = ls_rule-submatches[ 1 ].
+    DATA(ls_pixels) = ls_rule-submatches[ 2 ].
+    DATA(lv_selector) = COND string( WHEN ls_selector-length > 0
+      THEN substring( val = lv_styles off = ls_selector-offset len = ls_selector-length ) ).
+    DATA(lv_base_pixels) = substring( val = lv_styles off = ls_pixels-offset len = ls_pixels-length ).
+    lv_pixels = CONV i( lv_base_pixels ) * lv_scale / 100.
+    DATA(lv_size) = |{ lv_pixels NUMBER = RAW }px|.
+    lv_css = lv_css && |{ lv_scope }{ lv_selector }\{font-size:{ lv_size };|
+      && |font-size:calc({ lv_size } * var(--chat-host-font-factor,1));\}|.
+  ENDLOOP.
+  CHECK lv_css IS NOT INITIAL.
+
+  DATA(lv_head) = |<style type="text/css">{ lv_css }</style>|
+    && |<script type="text/javascript">liveFontSteps.push({ lv_scale });</script></head>|.
+  REPLACE FIRST OCCURRENCE OF '</head>' IN cv_html WITH lv_head.
+  IF iv_font_scale = lv_scale.
+    DATA(lv_root) = |<html class="fontScale{ lv_scale }">|.
+    DATA(lv_value) = |data-font-scale="{ lv_scale }"|.
+    DATA(lv_label) = |onclick="return adjustFont(0);">{ lv_scale }%</button>|.
+    REPLACE FIRST OCCURRENCE OF '<html class="fontScale100">' IN cv_html WITH lv_root.
+    REPLACE FIRST OCCURRENCE OF 'data-font-scale="100"' IN cv_html WITH lv_value.
+    REPLACE FIRST OCCURRENCE OF 'onclick="return adjustFont(0);">100%</button>' IN cv_html WITH lv_label.
+  ENDIF.
+ENDFORM.
+
+FORM append_entry_new_script CHANGING cv_html TYPE string.
+  DATA lv_form_field TYPE string.
+  DATA lv_script TYPE string.
+  " 只在正式报表的首个完整页面附加启动逻辑，共享视图仍可用于其他报表。
+  CHECK cv_html CS '</body></html>'.
+  lv_form_field = '<input type="hidden" id="entryNewFlag" name="zai_entry_new" value="">'
+    && '<input type="hidden" name="view_token"'.
+  REPLACE FIRST OCCURRENCE OF '<input type="hidden" name="view_token"' IN cv_html WITH lv_form_field.
+  CHECK sy-subrc = 0.
+  lv_script = '<script type="text/javascript">(function(){'
+    && 'var initialize=window.initChat;if(typeof initialize!=="function"){return;}'
+    && 'window.initChat=function(){window.initChat=initialize;try{initialize.apply(this,arguments);}finally{scheduleEntryNew();}};'
+    && 'function scheduleEntryNew(){'
+    && '  var flag=field("entryNewFlag"),prompt=field("prompt"),program=field("programName"),mode=field("quick_mode");'
+    && '  if(!flag||!prompt||!program||!mode){return;}'
+    && '  var timer=null,pending=false,submitting=false,promptReadOnly,programReadOnly,original={};'
+    && '  var actions=["requestSessionAction","requestDraft","prepareSubmit","postLive"];'
+    && '  var events=["mousedown","keydown","click","paste","cut"];'
+    && '  if(document.addEventListener){events=events.concat(["pointerdown","touchstart","beforeinput","input","compositionstart"]);}'
+    && '  function listen(node,event,handler,enabled){'
+    && '    if(node.addEventListener){if(enabled){node.addEventListener(event,handler,true);}else{node.removeEventListener(event,handler,true);}}'
+    && '    else if(node.attachEvent){if(enabled){node.attachEvent("on"+event,handler);}else{node.detachEvent("on"+event,handler);}}'
+    && '  }'
+    && '  function listenForEntry(enabled){'
+    && '    for(var i=0;i<events.length;i++){listen(document,events[i],userAction,enabled);}listen(window,"beforeunload",beforeLeave,enabled);'
+    && '    if(window.addEventListener){listen(window,"pagehide",releaseEntry,enabled);}'
+    && '  }'
+    && '  function guard(action){return function(){return pending&&!submitting?false:action.apply(this,arguments);};}'
+    && '  function releaseEntry(){'
+    && '    if(timer!==null){window.clearTimeout(timer);timer=null;}listenForEntry(false);'
+    && '    if(pending){pending=false;prompt.readOnly=promptReadOnly;program.readOnly=programReadOnly;'
+    && '      for(var i=0;i<actions.length;i++){window[actions[i]]=original[actions[i]];}}'
+    && '  }'
+    && '  function beforeLeave(){if(!pending){releaseEntry();}}'
+    && '  function userAction(event){'
+    && '    event=event||window.event;if(event&&event.isTrusted===false){return;}'
+    && '    if(!pending){releaseEntry();return;}if(!event){return;}'
+    && '    if(event.preventDefault){event.preventDefault();}'
+    && '    if(event.stopImmediatePropagation){event.stopImmediatePropagation();}else if(event.stopPropagation){event.stopPropagation();}'
+    && '    event.returnValue=false;event.cancelBubble=true;'
+    && '  }'
+    && '  listenForEntry(true);'
+    && '  timer=window.setTimeout(function(){'
+    && '    if(!liveViewToken||liveBusy||livePaused||liveRetry||composerInIme||prompt.value||program.value||mode.value'
+    && '      ||field("imageAttachment")||field("skillHeading")){releaseEntry();return;}'
+    && '    promptReadOnly=prompt.readOnly;programReadOnly=program.readOnly;pending=true;prompt.readOnly=true;program.readOnly=true;'
+    && '    for(var i=0;i<actions.length;i++){var name=actions[i];original[name]=window[name];window[name]=guard(original[name]);}'
+    && '    timer=window.setTimeout(releaseEntry,2000);submitting=true;flag.value="1";'
+    && '    try{window.requestSessionAction("NEW");}catch(e){releaseEntry();}finally{flag.value="";submitting=false;}'
+    && '  },150);'
+    && '}'
+    && '})();</script></body></html>'.
+  REPLACE FIRST OCCURRENCE OF '</body></html>' IN cv_html WITH lv_script.
 ENDFORM.
 
 FORM read_submission USING it_post TYPE cnht_post_data_tab
