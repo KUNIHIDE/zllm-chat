@@ -31,6 +31,7 @@ SQL 样例重查还需要目标系统具备 ZMM020 对应的活动报表、DDIC 
 1. 用英语登录目标开发系统，运行已安装的 abapGit。在 **New Offline** 中指定项目名称和目标包，选择 **Import ZIP**，检查对象列表，再执行 **Pull ZIP**。[abapGit 离线导入](https://docs.abapgit.org/user-guide/projects/offline/import-zip.html)
 2. 依次安装并激活 JSON 库、LLM 客户端，再导入聊天应用。对于已安装的依赖，先核实版本与活动状态。每次 Pull 后处理激活错误，再继续下一个仓库。
 3. 在 SE24 核实 `Z_UI2_JSON`、`ZCL_LLM_FACTORY`、`ZCL_LLM_CLIENT_DEEPSEEK` 和 `ZCL_LLM_SO_JS_OA` 均活动。先激活 `ZLLM_CHAT_HIST` 透明表，再激活 `EZLLM_CHAT_OWNER` 锁对象，由 SAP 生成锁函数。在 SE80 检查 `ZLLM_CHAT`、四个 Include、屏幕 `0100` 和 GUI 状态 `STATUS_0100`，在 SE93 检查事务 `ZAI` 指向程序 `ZLLM_CHAT` 的屏幕 `0100`。传输包含表定义，目标客户端留存本地会话数据。
+4. 安装或更新后确认 abapGit 差异中没有遗漏的类，并检查所有改动对象已激活。若 ZAI 只提示「未能接收后台查证结果」，先查同一时刻的 ST22。若 `ZCL_AI_TRANSPORT_READER` 的转储指出 `MAY_READ_DIRECTORY` 不存在，比较 `ZCL_AI_TRANSPORT_READER` 与 `ZCL_AI_REPOSITORY`，将旧版对象同步到同一提交后重新激活。
 
 ## 3. 配置目标客户端
 

@@ -716,6 +716,9 @@ CLASS lcl_chat_view IMPLEMENTATION.
     DATA fragments TYPE string_table.
     APPEND '<div class="msg msgAi"><div class="role">SAP 表查询结果</div><div class="bubble bubbleAi tableDataResult">' TO fragments.
     APPEND |<div>{ escape_text( iv_text = summary ) }</div>| TO fragments.
+    IF result-message IS NOT INITIAL.
+      APPEND |<div>{ escape_text( iv_text = result-message ) }</div>| TO fragments.
+    ENDIF.
     IF result-mode = 'SOURCE_SELECT' AND result-physical_include IS NOT INITIAL AND result-line > 0.
       DATA(source_note) = |活动源码 { result-physical_include }:{ result-line }|.
       IF result-projection_limited = abap_true.

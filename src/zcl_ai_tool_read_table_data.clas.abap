@@ -70,7 +70,6 @@ CLASS zcl_ai_tool_read_table_data DEFINITION PUBLIC FINAL CREATE PUBLIC.
     CONSTANTS gc_star_columns_per_table TYPE i VALUE 48.
     CONSTANTS gc_structured_filters TYPE i VALUE 12.
     CONSTANTS gc_structured_in_values TYPE i VALUE 50.
-    CONSTANTS gc_require_registration TYPE abap_bool VALUE abap_false.
     CONSTANTS gc_identifier_chars TYPE string VALUE 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_'.
     TYPES ty_definitions TYPE STANDARD TABLE OF dfies WITH EMPTY KEY.
     TYPES: BEGIN OF ty_policy,
@@ -82,6 +81,7 @@ CLASS zcl_ai_tool_read_table_data DEFINITION PUBLIC FINAL CREATE PUBLIC.
              name TYPE tabname,
              alias TYPE string,
              sql_alias TYPE string,
+             table_class TYPE dd02l-tabclass,
              client_column TYPE fieldname,
              fields TYPE ty_definitions,
              aggregate_fields TYPE ty_definitions,
@@ -121,21 +121,27 @@ CLASS zcl_ai_tool_read_table_data DEFINITION PUBLIC FINAL CREATE PUBLIC.
       EXPORTING field TYPE ty_field label TYPE string error TYPE string.
     CLASS-METHODS bind_c IMPORTING value TYPE string length TYPE i CHANGING bindings TYPE ty_bindings.
     CLASS-METHODS bind_text_literal IMPORTING value TYPE string max_length TYPE i
+      open_sql TYPE abap_bool DEFAULT abap_false
       EXPORTING expression TYPE string CHANGING bindings TYPE ty_bindings.
     CLASS-METHODS bind_literal IMPORTING literal TYPE zcl_ai_table_select=>ty_literal field TYPE ty_field
+      open_sql TYPE abap_bool DEFAULT abap_false
       EXPORTING expression TYPE string CHANGING bindings TYPE ty_bindings.
     CLASS-METHODS build_predicates IMPORTING predicates TYPE zcl_ai_table_select=>ty_predicates sources TYPE ty_sources
       join_source TYPE i DEFAULT 0 subqueries TYPE zcl_ai_table_select=>ty_subqueries OPTIONAL
-      allow_numeric TYPE abap_bool DEFAULT abap_false
+      allow_numeric TYPE abap_bool DEFAULT abap_false open_sql TYPE abap_bool DEFAULT abap_false
       EXPORTING expression TYPE string status TYPE string error TYPE string CHANGING bindings TYPE ty_bindings.
     CLASS-METHODS subquery_sql IMPORTING query TYPE zcl_ai_table_select=>ty_subquery query_no TYPE i
       EXPORTING expression TYPE string status TYPE string error TYPE string CHANGING bindings TYPE ty_bindings.
     CLASS-METHODS predicate_sql IMPORTING predicate TYPE zcl_ai_table_select=>ty_predicate
       sources TYPE ty_sources subqueries TYPE zcl_ai_table_select=>ty_subqueries OPTIONAL
-      allow_numeric TYPE abap_bool DEFAULT abap_false
+      allow_numeric TYPE abap_bool DEFAULT abap_false open_sql TYPE abap_bool DEFAULT abap_false
       EXPORTING expression TYPE string status TYPE string error TYPE string CHANGING bindings TYPE ty_bindings.
     CLASS-METHODS execute_plan IMPORTING plan TYPE zcl_ai_table_select=>ty_plan mode TYPE string max_rows TYPE i
       RETURNING VALUE(result) TYPE ty_result.
+    CLASS-METHODS read_open_sql IMPORTING plan TYPE zcl_ai_table_select=>ty_plan source TYPE ty_source
+      selections TYPE zcl_ai_table_select=>ty_columns ordering TYPE zcl_ai_table_select=>ty_ordering
+      CHANGING result TYPE ty_result.
+    CLASS-METHODS read_bseg_preview IMPORTING fetch TYPE i CHANGING rows TYPE STANDARD TABLE.
     CLASS-METHODS read_rows IMPORTING statement TYPE string fields TYPE ty_fields bindings TYPE ty_bindings max_rows TYPE i
       CHANGING result TYPE ty_result RAISING cx_sql_exception cx_sy_struct_creation cx_sy_table_creation.
     CLASS-METHODS preview IMPORTING input TYPE ty_input RETURNING VALUE(result) TYPE ty_result.
@@ -159,7 +165,7 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
     result-name = gc_name.
     result-type = zif_llm_tool=>type_function.
     result-description = `Read authorized data only. FILTERED_READ selects fields and applies bound conditions, resolving DDIC labels. ` &&
-      `PREVIEW shows rows of an active transparent table in the current client. ` &&
+      `PREVIEW shows rows of an active transparent, pooled or cluster table in the current client. ` &&
       `SOURCE_SELECT reads rows for one previously located active single-table SELECT with literal conditions. ` &&
       `Use READ_DDIC for DDIC definitions and REPLAY_SQL for bound sample diagnostics. The application renders the returned rows.`.
     result-parameters-data_desc ?= cl_abap_typedescr=>describe_by_data( input ).
@@ -253,7 +259,7 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD policy_for.
-    " 保留既有表的展示字段与排序，恢复登记模式时也使用这份目录。
+    " 保留既有表的展示字段与排序。这些设置不控制表是否开放。
     CASE name.
       WHEN 'ZTINTERFACE'.
         result-preview_fields = VALUE #( ( `LOGSYS` ) ( `MESTYP` ) ( `DIRECTION` ) ( `MESTYP_TEXT` ) ).
@@ -596,7 +602,7 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
   METHOD describe_source.
     result-name = name.
     result-status = 'UNSUPPORTED_TABLE'.
-    result-message = |只支持能限定当前客户端的活动透明表，表 { name } 不符合要求。|.
+    result-message = |表 { name } 不符合当前客户端活动数据表的查询要求。|.
     DATA(identifier) = CONV string( name ).
     CHECK identifier IS NOT INITIAL AND identifier CO gc_identifier_chars.
     IF name = 'ZLLM_CHAT_HIST'.
@@ -626,11 +632,10 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
     IF sy-subrc <> 0.
       result-status = 'TABLE_NOT_FOUND'. result-message = |找不到活动 DDIC 表 { name }。|. RETURN.
     ENDIF.
-    CHECK class = 'TRANSP' AND ( client_dependent = abap_true OR name = 'T000' ).
+    CHECK ( class = 'TRANSP' OR class = 'CLUSTER' OR class = 'POOL' )
+      AND ( client_dependent = abap_true OR name = 'T000' ).
+    result-table_class = class.
     DATA(policy) = policy_for( name ).
-    IF gc_require_registration = abap_true AND policy-fields IS INITIAL.
-      result-status = 'TABLE_NOT_ENABLED'. result-message = |当前数据查询目录未开放表 { name }。|. RETURN.
-    ENDIF.
     DATA definitions TYPE ty_definitions.
     CALL FUNCTION 'DDIF_FIELDINFO_GET' EXPORTING tabname = name
       TABLES dfies_tab = definitions EXCEPTIONS OTHERS = 1.
@@ -651,7 +656,7 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
         AND field-decimals <= 14 AND ( field-datatype = 'INT1' OR field-datatype = 'INT2'
           OR field-datatype = 'INT4' OR field-datatype = 'INT8' OR field-datatype = 'DEC'
           OR field-datatype = 'CURR' OR field-datatype = 'QUAN' )
-        AND ( ( gc_require_registration = abap_false AND name <> 'T000' )
+         AND ( name <> 'T000'
           OR line_exists( policy-fields[ table_line = field_name ] ) ).
         APPEND field TO result-aggregate_fields.
       ENDIF.
@@ -662,7 +667,7 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
         IF field-keyflag = abap_true. all_keys_supported = abap_false. ENDIF.
         CONTINUE.
       ENDIF.
-      CHECK ( gc_require_registration = abap_false AND name <> 'T000' )
+      CHECK name <> 'T000'
         OR line_exists( policy-fields[ table_line = field_name ] ).
       APPEND field TO result-fields.
       IF field_name = result-client_column. CONTINUE. ENDIF.
@@ -740,7 +745,8 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
       ENDIF.
       CHECK sy-subrc = 0.
       IF field-source_index > 0. CLEAR field. RETURN. ENDIF.
-      field = VALUE #( expression = |{ source-sql_alias }."{ definition-fieldname }"| source_index = index
+      field = VALUE #( expression = COND #( WHEN source-sql_alias IS INITIAL THEN definition-fieldname
+                                            ELSE |{ source-sql_alias }."{ definition-fieldname }"| ) source_index = index
         table_name = source-name field_name = definition-fieldname length = definition-leng
         data_type = definition-datatype decimals = definition-decimals ).
     ENDLOOP.
@@ -807,6 +813,10 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
     CLEAR expression.
     DATA(literal_length) = strlen( value ).
     CHECK literal_length <= max_length.
+    IF open_sql = abap_true.
+      expression = cl_abap_dyn_prg=>quote( value ).
+      RETURN.
+    ENDIF.
     IF literal_length = 0.
       expression = COND string(
         WHEN sy-dbsys = 'HDB' THEN `CAST('' AS NVARCHAR(1))`
@@ -832,6 +842,10 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
       CHECK literal-kind = 'NUMBER'.
       FIND REGEX '^[+-]?[0-9]{1,20}(\.[0-9]{1,8})?$' IN literal-value.
       CHECK sy-subrc = 0.
+      IF open_sql = abap_true.
+        expression = literal-value.
+        RETURN.
+      ENDIF.
       DATA parameter TYPE REF TO data.
       CREATE DATA parameter TYPE p LENGTH 16 DECIMALS 8.
       ASSIGN parameter->* TO FIELD-SYMBOL(<number>).
@@ -839,7 +853,7 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
       APPEND parameter TO bindings.
       expression = '?'.
     ELSEIF literal-kind = 'STRING'.
-      bind_text_literal( EXPORTING value = literal-value max_length = field-length
+      bind_text_literal( EXPORTING value = literal-value max_length = field-length open_sql = open_sql
         IMPORTING expression = expression CHANGING bindings = bindings ).
     ENDIF.
   ENDMETHOD.
@@ -860,18 +874,19 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
             AND ( lhs-source_index = join_source OR rhs-source_index = join_source ). connected = abap_true. ENDIF.
         ENDIF.
       ENDIF.
-      predicate_sql( EXPORTING predicate = predicate sources = sources subqueries = subqueries allow_numeric = allow_numeric
+      predicate_sql( EXPORTING predicate = predicate sources = sources subqueries = subqueries
+        allow_numeric = allow_numeric open_sql = open_sql
         IMPORTING expression = DATA(atom) status = status error = error CHANGING bindings = bindings ).
       IF atom IS INITIAL. RETURN. ENDIF.
       IF sql IS NOT INITIAL.
         sql = |{ sql } { COND string( WHEN predicate-connector = 'OR' THEN 'OR' ELSE 'AND' ) } |.
       ENDIF.
       LOOP AT predicate-open_groups INTO DATA(negated_group).
-        sql = sql && COND string( WHEN negated_group = abap_true THEN `NOT (` ELSE `(` ).
+        sql = sql && COND string( WHEN negated_group = abap_true THEN `NOT ( ` ELSE `( ` ).
       ENDLOOP.
-      sql = sql && COND string( WHEN predicate-negated = abap_true THEN |NOT ({ atom })| ELSE atom ).
+      sql = sql && COND string( WHEN predicate-negated = abap_true THEN |NOT ( { atom } )| ELSE atom ).
       IF predicate-close_groups > 0.
-        sql = sql && repeat( val = ')' occ = predicate-close_groups ).
+        sql = sql && repeat( val = ` )` occ = predicate-close_groups ).
       ENDIF.
     ENDLOOP.
     IF join_source > 0 AND connected = abap_false. RETURN. ENDIF.
@@ -915,7 +930,7 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
           ENDIF.
           CHECK literals IS NOT INITIAL.
           LOOP AT literals INTO DATA(literal).
-            bind_literal( EXPORTING literal = literal field = lhs
+            bind_literal( EXPORTING literal = literal field = lhs open_sql = open_sql
               IMPORTING expression = DATA(item_sql) CHANGING bindings = bindings ).
             IF item_sql IS INITIAL. RETURN. ENDIF.
             APPEND item_sql TO values_sql.
@@ -923,27 +938,31 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
           rhs_sql = concat_lines_of( table = values_sql sep = `, ` ).
         ENDIF.
         operation = COND #( WHEN operation = 'IN' THEN 'IN' ELSE 'NOT IN' ).
-        expression = |{ lhs-expression } { operation } ({ rhs_sql })|.
+        expression = |{ lhs-expression } { operation } ( { rhs_sql } )|.
         RETURN.
       WHEN 'LIKE' OR 'NOT_LIKE'.
         CHECK predicate-rhs_kind = 'LITERAL' AND predicate-literal-kind = 'STRING'.
-        bind_text_literal( EXPORTING value = predicate-literal-value max_length = 512
+        bind_text_literal( EXPORTING value = predicate-literal-value max_length = 512 open_sql = open_sql
           IMPORTING expression = rhs_sql CHANGING bindings = bindings ).
         CHECK rhs_sql IS NOT INITIAL.
         DATA escape_sql TYPE string.
         IF predicate-escape IS NOT INITIAL.
           CHECK strlen( predicate-escape ) = 1.
-          bind_c( EXPORTING value = predicate-escape length = 1 CHANGING bindings = bindings ).
-          escape_sql = ` ESCAPE ?`.
+          IF open_sql = abap_true.
+            escape_sql = | ESCAPE { cl_abap_dyn_prg=>quote( predicate-escape ) }|.
+          ELSE.
+            bind_c( EXPORTING value = predicate-escape length = 1 CHANGING bindings = bindings ).
+            escape_sql = ` ESCAPE ?`.
+          ENDIF.
         ENDIF.
         operation = COND #( WHEN operation = 'LIKE' THEN 'LIKE' ELSE 'NOT LIKE' ).
         expression = |{ lhs-expression } { operation } { rhs_sql }{ escape_sql }|.
         RETURN.
       WHEN 'BETWEEN' OR 'NOT_BETWEEN'.
         CHECK predicate-rhs_kind = 'LITERAL'.
-        bind_literal( EXPORTING literal = predicate-literal field = lhs
+        bind_literal( EXPORTING literal = predicate-literal field = lhs open_sql = open_sql
           IMPORTING expression = rhs_sql CHANGING bindings = bindings ).
-        bind_literal( EXPORTING literal = predicate-literal2 field = lhs
+        bind_literal( EXPORTING literal = predicate-literal2 field = lhs open_sql = open_sql
           IMPORTING expression = DATA(high_sql) CHANGING bindings = bindings ).
         CHECK rhs_sql IS NOT INITIAL AND high_sql IS NOT INITIAL.
         operation = COND #( WHEN operation = 'BETWEEN' THEN 'BETWEEN' ELSE 'NOT BETWEEN' ).
@@ -956,7 +975,7 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
             CHECK rhs-source_index > 0.
             rhs_sql = rhs-expression.
           WHEN 'LITERAL'.
-            bind_literal( EXPORTING literal = predicate-literal field = lhs
+            bind_literal( EXPORTING literal = predicate-literal field = lhs open_sql = open_sql
               IMPORTING expression = rhs_sql CHANGING bindings = bindings ).
             CHECK rhs_sql IS NOT INITIAL.
           WHEN OTHERS. RETURN.
@@ -971,6 +990,9 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
     DATA(source) = checked_source( query-table_name ).
     IF source-status <> 'OK'.
       status = source-status. error = source-message. RETURN.
+    ENDIF.
+    IF source-table_class <> 'TRANSP'.
+      status = 'UNSUPPORTED_SQL'. error = '子查询只支持透明表。请将池表或簇表作为单表查询。'. RETURN.
     ENDIF.
     source-alias = COND #( WHEN query-alias IS INITIAL THEN query-table_name ELSE query-alias ).
     source-sql_alias = |ZS{ query_no }|.
@@ -1013,6 +1035,9 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
           DATA(source) = checked_source( requested-table_name ).
           IF source-status <> 'OK'.
             result-status = source-status. result-message = source-message. RETURN.
+          ENDIF.
+          IF source-table_class <> 'TRANSP' AND lines( plan-sources ) > 1.
+            result-message = '池表或簇表只支持单表查询。'. RETURN.
           ENDIF.
           source-alias = COND #( WHEN requested-alias IS INITIAL THEN requested-table_name ELSE requested-alias ).
           source-sql_alias = |ZA{ source_index }|.
@@ -1059,6 +1084,25 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
           IF projection_error IS NOT INITIAL. result-message = projection_error. RETURN. ENDIF.
         ENDIF.
         IF selections IS INITIAL. RETURN. ENDIF.
+        IF base-table_class <> 'TRANSP'.
+          CLEAR base-sql_alias.
+          IF mode = 'PREVIEW' OR mode = 'FILTERED_READ'.
+            " 旧数据库上的隐式排序可能让少量预览先解簇大量数据。
+            CLEAR ordering.
+          ENDIF.
+          read_open_sql( EXPORTING plan = plan source = base selections = selections ordering = ordering
+                         CHANGING result = result ).
+          IF result-status = 'OK' OR result-status = 'NO_ROWS'.
+            result-projection_limited = projection_limited.
+            IF mode = 'SOURCE_SELECT' AND plan-star_projection = abap_true.
+              result-projection_limited = abap_true.
+            ENDIF.
+            IF expanded = abap_true AND projection_limited = abap_true.
+              result-projection_note = |星号按活动 DDIC 展开，部分字段已省略，共返回 { lines( result-columns ) } 列。|.
+            ENDIF.
+          ENDIF.
+          RETURN.
+        ENDIF.
         APPEND |{ base-sql_alias }."{ base-client_column }" = ?| TO where_sql.
         bind_c( EXPORTING value = CONV #( sy-mandt ) length = 3 CHANGING bindings = bindings ).
         IF plan-filters IS NOT INITIAL.
@@ -1180,6 +1224,117 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
         CLEAR: result-columns, result-rows, result-more_rows.
         result-status = 'EXECUTION_ERROR'. result-message = '数据查询未能完成，请检查目标系统的表定义与查询环境。'.
     ENDTRY.
+  ENDMETHOD.
+
+  METHOD read_open_sql.
+    result-message = '池表或簇表支持单表字段读取和筛选，暂不支持聚合、子查询或 DISTINCT。'.
+    CHECK plan-grouping IS INITIAL AND plan-having IS INITIAL AND plan-subqueries IS INITIAL
+      AND plan-distinct = abap_false.
+    LOOP AT selections TRANSPORTING NO FIELDS WHERE aggregate IS NOT INITIAL.
+      RETURN.
+    ENDLOOP.
+
+    DATA(sources) = VALUE ty_sources( ( source ) ).
+    DATA(allow_numeric) = CONV abap_bool( boolc( result-mode = 'SELECT' ) ).
+    DATA columns TYPE ty_result_columns.
+    LOOP AT selections INTO DATA(selection).
+      resolve_projection( EXPORTING selection = selection sources = sources allow_numeric = allow_numeric
+        IMPORTING field = DATA(field) label = DATA(label) error = DATA(issue) ).
+      IF issue IS NOT INITIAL. result-message = issue. RETURN. ENDIF.
+      APPEND VALUE #( label = label source_table = source-name source_field = field-field_name
+        source_alias = source-alias ) TO columns.
+    ENDLOOP.
+
+    DATA sort_fields TYPE string_table.
+    LOOP AT ordering INTO DATA(sort).
+      DATA(ref) = sort-ref.
+      IF ref-qualifier IS INITIAL.
+        LOOP AT selections INTO selection WHERE alias = sort-ref-field_name.
+          IF ref <> sort-ref. result-message = 'ORDER BY 别名重复。'. RETURN. ENDIF.
+          ref = selection-ref.
+          ref-qualifier = source-alias.
+        ENDLOOP.
+      ENDIF.
+      field = resolve_field( reference = ref sources = sources allow_numeric = allow_numeric ).
+      IF field-source_index = 0. result-message = 'ORDER BY 列不存在或超出当前可查询的字段范围。'. RETURN. ENDIF.
+      APPEND |{ field-field_name } { COND string( WHEN sort-descending = abap_true THEN 'DESCENDING' ELSE 'ASCENDING' ) }|
+        TO sort_fields.
+    ENDLOOP.
+
+    DATA where_fields TYPE string.
+    IF plan-filters IS NOT INITIAL.
+      DATA bindings TYPE ty_bindings.
+      build_predicates( EXPORTING predicates = plan-filters sources = sources allow_numeric = allow_numeric
+        open_sql = abap_true IMPORTING expression = where_fields CHANGING bindings = bindings ).
+      IF where_fields IS INITIAL.
+        result-message = '筛选条件或比较值超出池表和簇表支持范围。'. RETURN.
+      ENDIF.
+    ENDIF.
+    DATA(sort_sql) = concat_lines_of( table = sort_fields sep = ` ` ).
+    DATA table_rows TYPE REF TO data.
+    CREATE DATA table_rows TYPE STANDARD TABLE OF (source-name).
+    FIELD-SYMBOLS <rows> TYPE STANDARD TABLE.
+    ASSIGN table_rows->* TO <rows>.
+    DATA(fetch) = COND i( WHEN plan-single = abap_true OR plan-row_limit > 0 THEN result-max_rows
+                          ELSE result-max_rows + 1 ).
+    DATA(bseg_preview) = boolc( source-name = 'BSEG' AND where_fields IS INITIAL AND sort_sql IS INITIAL ).
+    IF bseg_preview = abap_true.
+      IF table_access( 'BKPF' ) <> 'OK'.
+        result-status = 'FILTER_REQUIRED'.
+        result-message = 'BSEG 无条件预览需要通过 BKPF 的显示检查。请按公司代码、会计年度和凭证号查询。'.
+        RETURN.
+      ENDIF.
+      read_bseg_preview( EXPORTING fetch = fetch CHANGING rows = <rows> ).
+    ELSE.
+      " 字段和条件来自 DDIC 及已解析的表达式。Open SQL 自动限定客户端并由数据库接口解簇。
+      SELECT * FROM (source-name) INTO TABLE <rows> UP TO fetch ROWS
+        WHERE (where_fields) ORDER BY (sort_sql).
+    ENDIF.
+    result-columns = columns.
+    result-more_rows = boolc( lines( <rows> ) > result-max_rows ).
+    LOOP AT <rows> ASSIGNING FIELD-SYMBOL(<record>) TO result-max_rows.
+      DATA row TYPE ty_row.
+      CLEAR row.
+      LOOP AT columns INTO DATA(column).
+        ASSIGN COMPONENT column-source_field OF STRUCTURE <record> TO FIELD-SYMBOL(<value>).
+        APPEND VALUE #( value = CONV string( <value> ) ) TO row-cells.
+      ENDLOOP.
+      APPEND row TO result-rows.
+    ENDLOOP.
+    result-ordered = boolc( sort_sql IS NOT INITIAL ).
+    result-evidence_basis = 'AUTHORIZED_DATABASE_SELECT'.
+    IF bseg_preview = abap_true.
+      result-evidence_basis = 'AUTHORIZED_DOCUMENT_SAMPLE'.
+      IF result-rows IS INITIAL.
+        result-status = 'SAMPLE_NO_ROWS'.
+        result-message = '本次抽取的凭证没有返回 BSEG 行项目。可以带凭证键进一步查询。'.
+      ELSE.
+        result-status = 'OK'.
+        result-message = '按当前客户端的部分会计凭证取样预览。可按公司代码、会计年度和凭证号精确查询。'.
+      ENDIF.
+    ELSEIF result-rows IS INITIAL.
+      result-status = 'NO_ROWS'. result-message = '当前授权数据范围内没有命中记录。'.
+    ELSE.
+      result-status = 'OK'. CLEAR result-message.
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD read_bseg_preview.
+    TYPES: BEGIN OF ty_document,
+             bukrs TYPE bkpf-bukrs,
+             belnr TYPE bkpf-belnr,
+             gjahr TYPE bkpf-gjahr,
+           END OF ty_document.
+    DATA documents TYPE STANDARD TABLE OF ty_document WITH EMPTY KEY.
+    DATA(document_limit) = gc_max_rows + 1.
+    " 先取少量会计凭证键，再按 RFBLG 可定位的完整凭证键读取逻辑 BSEG。
+    SELECT bukrs belnr gjahr FROM bkpf INTO TABLE documents UP TO document_limit ROWS.
+    LOOP AT documents INTO DATA(document).
+      DATA(remaining) = fetch - lines( rows ).
+      IF remaining <= 0. EXIT. ENDIF.
+      SELECT * FROM bseg APPENDING TABLE rows UP TO remaining ROWS
+        WHERE bukrs = document-bukrs AND belnr = document-belnr AND gjahr = document-gjahr.
+    ENDLOOP.
   ENDMETHOD.
 
   METHOD read_rows.
