@@ -590,8 +590,7 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
     CHECK lines( masters ) = 1.
     READ TABLE masters INDEX 1 INTO DATA(candidate).
     DATA(owner) = source_owner( candidate ).
-    IF owner-package IS NOT INITIAL AND can_display( kind = owner-kind name = owner-name ) = abap_true
-        AND may_scan_program( candidate ) = abap_true.
+    IF owner-package IS NOT INITIAL AND can_display( kind = owner-kind name = owner-name ) = abap_true.
       master = candidate.
     ENDIF.
   ENDMETHOD.
@@ -618,13 +617,6 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
     SELECT SINGLE area FROM enlfdir INTO area WHERE funcname = func.
     IF sy-subrc <> 0 OR can_display( kind = 'FUGR' name = area ) = abap_false
                      OR can_display( kind = 'SMOD' name = smod ) = abap_false.
-      CLEAR: smod, func.
-      hidden = abap_true.
-      RETURN.
-    ENDIF.
-    DATA inc TYPE rs38l-include.
-    CALL FUNCTION 'FUNCTION_EXISTS' EXPORTING funcname = func IMPORTING include = inc EXCEPTIONS OTHERS = 1.
-    IF sy-subrc <> 0 OR inc IS INITIAL OR may_scan_program( inc ) = abap_false.
       CLEAR: smod, func.
       hidden = abap_true.
     ENDIF.
@@ -1015,26 +1007,23 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
     LOOP AT options ASSIGNING FIELD-SYMBOL(<opt>).
       CLEAR partial.
       LOOP AT <opt>-spots INTO DATA(s).
-        IF can_display( kind = 'ENHS' name = s ) = abap_false.
-          DELETE <opt>-spots.
-          partial = abap_true.
-          CONTINUE.
-        ENDIF.
         READ TABLE spots WITH TABLE KEY name = s ASSIGNING FIELD-SYMBOL(<spot>).
         IF sy-subrc <> 0.
           INSERT VALUE #( name = s ) INTO TABLE spots ASSIGNING <spot>.
-          TRY.
-              tool ?= cl_enh_factory=>get_enhancement_spot( spot_name = <spot>-name run_dark = 'X' ).
-              <spot>-defs = tool->get_hook_defs( version = 'A' ).
-            CATCH cx_root. CLEAR <spot>-defs.
-          ENDTRY.
-          " 实现索引的 PROGRAMNAME 可以是生成程序，通过活动 ENHO 与 ENHS 的关系查候选。
-          IF <spot>-defs IS NOT INITIAL.
-            SELECT i~full_name i~enhname i~id i~programname FROM enhobj AS o INNER JOIN d010enh AS i
-              ON i~enhname = o~enhname AND i~version = o~version INTO TABLE <spot>-rows UP TO 501 ROWS
-              WHERE o~obj_type = 'ENHS' AND o~obj_name = <spot>-name AND o~version = 'A' AND i~enhinclude <> space
-              ORDER BY i~programname i~enhname i~id i~is_enh.
-            IF lines( <spot>-rows ) > 500. DELETE <spot>-rows INDEX 501. <spot>-capped = abap_true. ENDIF.
+          IF can_display( kind = 'ENHS' name = s ) = abap_true.
+            TRY.
+                tool ?= cl_enh_factory=>get_enhancement_spot( spot_name = <spot>-name run_dark = 'X' ).
+                <spot>-defs = tool->get_hook_defs( version = 'A' ).
+              CATCH cx_root. CLEAR <spot>-defs.
+            ENDTRY.
+            " 实现索引的 PROGRAMNAME 可以是生成程序，通过活动 ENHO 与 ENHS 的关系查候选。
+            IF <spot>-defs IS NOT INITIAL.
+              SELECT i~full_name i~enhname i~id i~programname FROM enhobj AS o INNER JOIN d010enh AS i
+                ON i~enhname = o~enhname AND i~version = o~version INTO TABLE <spot>-rows UP TO 501 ROWS
+                WHERE o~obj_type = 'ENHS' AND o~obj_name = <spot>-name AND o~version = 'A' AND i~enhinclude <> space
+                ORDER BY i~programname i~enhname i~id i~is_enh.
+              IF lines( <spot>-rows ) > 500. DELETE <spot>-rows INDEX 501. <spot>-capped = abap_true. ENDIF.
+            ENDIF.
           ENDIF.
         ENDIF.
         CLEAR matched.
@@ -1110,24 +1099,21 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
         WHERE programname IN host_filter AND enhname IN name_filter AND version = 'A' AND enhname <> space AND enhinclude <> space
         ORDER BY programname enhname.
     ENDDO.
+    result-index_candidates = lines( links ).
     DATA(capped) = boolc( lines( links ) > 500 ).
     IF capped = abap_true. DELETE links INDEX 501. ENDIF.
     READ TABLE hosts INDEX 1 INTO DATA(entry).
     LOOP AT links ASSIGNING FIELD-SYMBOL(<link>).
-      IF can_display( kind = 'ENHO' name = <link>-enhname ) = abap_false.
-        DELETE links.
-        CONTINUE.
-      ENDIF.
       <link>-at_entry = boolc( <link>-programname = entry ).
       <link>-customer_name = boolc( <link>-enhname CP 'Z*' OR <link>-enhname CP 'Y*' ).
     ENDLOOP.
-    result-index_candidates = lines( links ).
     " 在本次实际取到的索引中优先入口宿主、同宿主优先常规客户命名；命名仅影响排序。
     SORT links BY at_entry DESCENDING customer_name DESCENDING programname enhname.
     LOOP AT links INTO DATA(link).
       READ TABLE result-matches ASSIGNING <found> WITH KEY info_args-object_type = 'SOURCE_ENHANCEMENT'
                                                           info_args-object_name = link-enhname.
       IF sy-subrc <> 0.
+        IF can_display( kind = 'ENHO' name = link-enhname ) = abap_false. CONTINUE. ENDIF.
         IF lines( result-matches ) >= limit. result-stop_reason = 'MAX_RESULTS'. RETURN. ENDIF.
         IF evidence_count >= 500. result-stop_reason = 'MAX_EVIDENCE'. RETURN. ENDIF.
         CLEAR found.
@@ -1265,15 +1251,13 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
       READ TABLE queue INDEX cursor INTO current.
       ADD 1 TO cursor.
       IF current <> root.
-        " 与直接读取采用相同的所有者和授权组；不可见的 Include 不进入统计。
-        CHECK may_scan_program( current ) = abap_true.
         owner = source_owner( current ).
         IF owner-package IS INITIAL.
           ADD 1 TO result-unavailable_sources.
           CONTINUE.
         ENDIF.
-        CHECK can_display( kind = owner-kind name = owner-name ) = abap_true.
-        IF owner-subc <> 'I' OR owner-package <> result-effective_package.
+        IF owner-subc <> 'I' OR owner-package <> result-effective_package
+           OR can_display( kind = owner-kind name = owner-name ) = abap_false OR may_scan_program( current ) = abap_false.
           ADD 1 TO result-excluded_sources.
           CONTINUE.
         ENDIF.
@@ -1653,16 +1637,15 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD can_display.
-    CHECK zcl_ai_tool_read_table_data=>authority_enabled( auth_object = 'S_DEVELOP' transaction = 'ZAI' ) = abap_true.
     DATA package TYPE devclass.
     DATA object_name TYPE tadir-obj_name.
     object_name = name.
     SELECT SINGLE devclass FROM tadir INTO package
-      WHERE pgmid = 'R3TR' AND object = kind AND obj_name = object_name AND delflag = space.
+      WHERE pgmid = 'R3TR' AND object = kind AND obj_name = object_name.
     IF sy-subrc <> 0 AND kind = 'FUGR'.
       " 出口函数组也可能以 FUGS / FUGX 登记；显示权限按函数组判断。
       SELECT SINGLE devclass FROM tadir INTO package WHERE pgmid = 'R3TR'
-        AND ( object = 'FUGS' OR object = 'FUGX' ) AND obj_name = object_name AND delflag = space.
+        AND ( object = 'FUGS' OR object = 'FUGX' ) AND obj_name = object_name.
     ENDIF.
     CHECK sy-subrc = 0 AND package IS NOT INITIAL.
     AUTHORITY-CHECK OBJECT 'S_DEVELOP' ID 'ACTVT' FIELD '03' ID 'OBJTYPE' FIELD kind

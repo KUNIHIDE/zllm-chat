@@ -663,7 +663,7 @@ CLASS lcl_chat_session IMPLEMENTATION.
     TRY.
         lo_new = create_client( ).
         lo_new->clear_tools( ).
-        lt_tools = zcl_ai_tool_catalog=>for_current_user( ).
+        lt_tools = zcl_ai_tool_catalog=>create( ).
         DATA lo_reader TYPE REF TO zcl_ai_tool_read_source.
         DATA lo_table_data TYPE REF TO zcl_ai_tool_read_table_data.
         DATA lo_info TYPE REF TO zcl_ai_tool_get_obj_info.
@@ -987,7 +987,6 @@ CLASS lcl_chat_session IMPLEMENTATION.
     CHECK proof-client = sy-mandt AND proof-owner = sy-uname AND proof-excerpt IS NOT INITIAL
       AND strlen( proof-excerpt ) <= 2000 AND proof-first_line > 0 AND proof-last_line >= proof-first_line.
     CHECK proof-object_type = 'PROG' OR proof-object_type = 'INCL' OR proof-object_type = 'FUNC' OR proof-object_type = 'METH'.
-    CHECK zcl_ai_tool_catalog=>can_use( 'READ_SOURCE' ) = abap_true.
     DATA(info) = NEW zcl_ai_repository( )->get_object_info( VALUE #( object_type = proof-object_type object_name = proof-object_name ) ).
     CHECK info-status = 'OK' AND lines( info-objects ) = 1.
     DATA(item) = info-objects[ 1 ].
@@ -1019,9 +1018,11 @@ CLASS lcl_chat_session IMPLEMENTATION.
 
   METHOD recheck_pause.
     CLEAR mv_skill_receipt_withheld.
+    DATA(live) = mo_client->get_messages( ).
+    IF NOT line_exists( live[ role = zif_llm_client=>role_tool name = 'READ_USER_AUTH_OBJECTS' ] ). RETURN. ENDIF.
+    " 只在权限对象回执出现时清理该类敏感数据。普通工具续跑沿用同题回执。
     DATA(display) = get_messages( ).
     DATA(snapshot) = get_transcript( ).
-    DATA(live) = mo_client->get_messages( ).
     DATA(safe) = live.
     DELETE safe WHERE role <> zif_llm_client=>role_system.
     DATA(prior) = transcript_messages( is_transcript = ms_turn_base iv_for_model = abap_true ).
@@ -1047,35 +1048,11 @@ CLASS lcl_chat_session IMPLEMENTATION.
             withheld = abap_true.
           ENDIF.
         WHEN zif_llm_client=>role_tool.
-          DATA(keep) = abap_false.
-          IF zcl_ai_tool_catalog=>can_use( msg-name ) = abap_true.
-            TRY.
-                CASE msg-name.
-                  WHEN 'READ_SOURCE'.
-                    keep = source_visible( source_proof( msg-content ) ).
-                  WHEN zcl_ai_tool_search_sap_docs=>gc_name.
-                    " 工具只接收公开主题，输出已校验的公开文档回执。
-                    keep = abap_true.
-                  WHEN zcl_ai_tool_read_po_iv=>gc_name.
-                    DATA po TYPE zcl_ai_tool_read_po_iv=>ty_result.
-                    CLEAR po.
-                    zcl_llm_common=>from_json( EXPORTING json = msg-content CHANGING data = po ).
-                    IF po-status = 'OK' AND po-client = sy-mandt AND po-document_number IS NOT INITIAL AND po-item_number IS NOT INITIAL.
-                      zcl_ai_po_read_access=>authorize_item(
-                        EXPORTING document_number = CONV #( po-document_number ) item_number = CONV #( po-item_number )
-                        IMPORTING status = DATA(status) ).
-                      keep = boolc( status = 'OK' ).
-                    ENDIF.
-                ENDCASE.
-              CATCH cx_root.
-                CLEAR keep.
-            ENDTRY.
-          ENDIF.
-          IF keep = abap_false.
+          IF msg-name = 'READ_USER_AUTH_OBJECTS'.
             IF line_exists( mt_skill_receipts[ table_line = msg-tool_call_id ] ).
               mv_skill_receipt_withheld = abap_true.
             ENDIF.
-            msg-content = '{"status":"HISTORY_SCOPE_UNVERIFIED","message":"原回执未通过当前来源复核，需要时按原条件重新查询。"}'.
+            msg-content = '{"status":"HISTORY_SCOPE_UNVERIFIED","message":"权限对象明细需要按原条件重新查询。"}'.
             withheld = abap_true.
           ENDIF.
           APPEND msg TO safe.
@@ -1635,7 +1612,6 @@ CLASS lcl_chat_session IMPLEMENTATION.
   METHOD scope_table_lookup.
     " 对短问题中明确给出的表与单个长编号保留原筛选。复杂调查仍由原流程处理。
     CHECK strlen( iv_prompt ) <= 360.
-    CHECK zcl_ai_tool_catalog=>can_use( zcl_ai_tool_read_table_data=>gc_name ) = abap_true.
     FIND REGEX '查|显示|读取|列出|筛选|找出|找到|回显|获取|提取|检索|看一下|看下|看一眼' IN iv_prompt.
     CHECK sy-subrc = 0.
     FIND REGEX '为什么|为何|原因|异常|诊断|源码|程序|回放|漏行|大于|小于|不少于|不超过|区间|范围|比较|不同|包含|含有|带有|名带|名称带|开头|结尾|LIKE|[<>≠]' IN iv_prompt IGNORING CASE.
@@ -1653,7 +1629,7 @@ CLASS lcl_chat_session IMPLEMENTATION.
       ELSEIF source_table IS INITIAL AND token-length BETWEEN 3 AND 30.
         SELECT SINGLE tabname FROM dd02l INTO source_table
           WHERE tabname = term AND as4local = 'A' AND as4vers = '0000' AND tabclass = 'TRANSP'.
-        IF sy-subrc <> 0 OR zcl_ai_repository=>may_read_directory( kind = 'TABL' name = CONV #( source_table ) ) = abap_false.
+        IF sy-subrc <> 0.
           CLEAR source_table.
         ENDIF.
       ENDIF.

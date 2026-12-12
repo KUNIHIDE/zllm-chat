@@ -50,21 +50,14 @@ ENDCLASS.
 
 CLASS zcl_ai_job_reader IMPLEMENTATION.
   METHOD can_display.
-    CHECK zcl_ai_tool_read_table_data=>authority_enabled( auth_object = 'S_TCODE' transaction = 'SM37' ) = abap_true.
-    AUTHORITY-CHECK OBJECT 'S_TCODE' ID 'TCD' FIELD 'SM37'.
-    CHECK sy-subrc = 0.
     CALL FUNCTION 'AUTHORITY_CHECK_TCODE' EXPORTING tcode = 'SM37' EXCEPTIONS ok = 0 not_ok = 1 OTHERS = 2.
     ok = boolc( sy-subrc = 0 ).
   ENDMETHOD.
 
   METHOD other_visibility.
-    visibility = 'OWN'.
-    IF zcl_ai_tool_read_table_data=>authority_enabled( auth_object = 'S_BTCH_ADM' transaction = 'SM37' ) = abap_true.
-      AUTHORITY-CHECK OBJECT 'S_BTCH_ADM' ID 'BTCADMIN' FIELD 'Y'.
-      IF sy-subrc = 0. visibility = 'ADMIN'. RETURN. ENDIF.
-    ENDIF.
+    AUTHORITY-CHECK OBJECT 'S_BTCH_ADM' ID 'BTCADMIN' FIELD 'Y'.
+    IF sy-subrc = 0. visibility = 'ADMIN'. RETURN. ENDIF.
     " DUMMY 只判断是否可能看其他用户的作业。具体作业始终逐条核验其作业组。
-    CHECK zcl_ai_tool_read_table_data=>authority_enabled( auth_object = 'S_BTCH_JOB' transaction = 'SM37' ) = abap_true.
     AUTHORITY-CHECK OBJECT 'S_BTCH_JOB' ID 'JOBACTION' FIELD 'SHOW' ID 'JOBGROUP' DUMMY.
     visibility = COND #( WHEN sy-subrc = 0 THEN 'SHOW' ELSE 'OWN' ).
   ENDMETHOD.

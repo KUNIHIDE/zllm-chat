@@ -388,14 +388,13 @@ CLASS zcl_ai_tool_query_adt IMPLEMENTATION.
         SELECT SINGLE devclass FROM tadir INTO actual_package
           WHERE pgmid = 'R3TR' AND object = 'MSAG' AND obj_name = message_class_key AND delflag = space.
         IF sy-subrc <> 0 OR actual_package IS INITIAL
-           OR zcl_ai_tool_read_table_data=>authority_enabled( auth_object = 'S_DEVELOP' transaction = 'ZAI' ) = abap_false
            OR ( result-package_name IS NOT INITIAL AND result-package_name <> actual_package ).
-          result-status = 'NOT_FOUND'. result-message = 'No visible message class in the requested scope.'. RETURN.
+          result-status = 'NOT_FOUND'. result-message = 'No message class in the requested package scope.'. RETURN.
         ENDIF.
         AUTHORITY-CHECK OBJECT 'S_DEVELOP' ID 'ACTVT' FIELD '03' ID 'DEVCLASS' FIELD actual_package
           ID 'OBJTYPE' FIELD 'MSAG' ID 'OBJNAME' FIELD message_class_key ID 'P_GROUP' FIELD space.
         IF sy-subrc <> 0.
-          result-status = 'NOT_FOUND'. result-message = 'No visible message class in the requested scope.'. RETURN.
+          result-status = 'NO_AUTHORITY'. result-message = 'Display access to this message class was denied.'. RETURN.
         ENDIF.
         result-package_name = actual_package.
         DATA(message_text) = zcl_ai_adt_reader=>read_message_text(

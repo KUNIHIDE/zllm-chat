@@ -140,7 +140,6 @@ CLASS zcl_ai_sql_replay DEFINITION PUBLIC FINAL CREATE PUBLIC.
       RETURNING VALUE(ref) TYPE REF TO data.
     METHODS key_profile IMPORTING tab TYPE tabname RETURNING VALUE(keys) TYPE string_table.
     METHODS source_permitted RETURNING VALUE(ok) TYPE abap_bool.
-    METHODS batch_view_permitted RETURNING VALUE(ok) TYPE abap_bool.
     METHODS add_row IMPORTING left TYPE REF TO data right TYPE REF TO data.
     METHODS trace_flow IMPORTING root TYPE zcl_ai_repository=>ty_object_info end_line TYPE i.
     METHODS compare_observed.
@@ -248,11 +247,6 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
         answer-status = 'DIAGNOSTIC_ERROR'.
         answer-message = '复演未完成，无法确认数据结果。'.
     ENDTRY.
-    IF answer-status = 'AUTHORIZATION_DENIED'.
-      " 后一个驱动键或关联侧被拒时，也不能交回前一次探查的数量、行或差值。
-      answer = VALUE #( status = 'AUTHORIZATION_DENIED'
-        message = '当前账号未取得该来源或业务范围的读取授权。' ).
-    ENDIF.
     result = answer.
   ENDMETHOD.
 
@@ -385,18 +379,6 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
     IF valid_name( item-alias ) = abap_false OR line_exists( sources[ alias = item-alias ] ).
       issue = 'Unresolved or ambiguous alias.'. RETURN.
     ENDIF.
-    DATA table_package TYPE devclass.
-    DATA repository_type TYPE tadir-object.
-    issue = 'Active DDIC definition is unavailable for this account.'.
-    SELECT SINGLE devclass object INTO (table_package, repository_type) FROM tadir
-      WHERE pgmid = 'R3TR' AND ( object = 'TABL' OR object = 'VIEW' )
-        AND obj_name = item-name AND delflag = space.
-    CHECK sy-subrc = 0 AND zcl_ai_tool_read_table_data=>authority_enabled( 'S_DEVELOP' ) = abap_true.
-    AUTHORITY-CHECK OBJECT 'S_DEVELOP'
-      ID 'ACTVT' FIELD '03' ID 'DEVCLASS' FIELD table_package
-      ID 'OBJTYPE' FIELD repository_type ID 'OBJNAME' FIELD item-name ID 'P_GROUP' DUMMY.
-    CHECK sy-subrc = 0.
-    CLEAR issue.
     DATA table_kind TYPE dd02l-tabclass.
     SELECT SINGLE tabclass INTO table_kind FROM dd02l WHERE tabname = item-name AND as4local = 'A' AND as4vers = '0000'.
     IF table_kind = 'VIEW' AND item-name = 'ZMCHA'.
@@ -407,6 +389,16 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
     ELSEIF table_kind <> 'TRANSP'.
       issue = 'A transparent table or the verified ZMCHA database view is required.'. RETURN.
     ENDIF.
+    DATA table_package TYPE devclass.
+    DATA repository_type TYPE tadir-object.
+    SELECT SINGLE devclass object INTO (table_package, repository_type) FROM tadir
+      WHERE pgmid = 'R3TR' AND ( object = 'TABL' OR object = 'VIEW' )
+        AND obj_name = item-name AND delflag = space.
+    IF sy-subrc <> 0. issue = 'Active table package is unavailable.'. RETURN. ENDIF.
+    AUTHORITY-CHECK OBJECT 'S_DEVELOP'
+      ID 'ACTVT' FIELD '03' ID 'DEVCLASS' FIELD table_package
+      ID 'OBJTYPE' FIELD repository_type ID 'OBJNAME' FIELD item-name ID 'P_GROUP' DUMMY.
+    IF sy-subrc <> 0. issue = 'Active DDIC definition is outside the current display entitlement.'. RETURN. ENDIF.
     CALL FUNCTION 'DDIF_FIELDINFO_GET'
       EXPORTING tabname = item-name
       TABLES dfies_tab = item-fields EXCEPTIONS OTHERS = 1.
@@ -803,41 +795,25 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
     " 当前已验证的数据策略适用于 ZMM020 的当前库存范围。新增报表需提供自己的业务数据授权。
     CHECK answer-program = 'ZMMR020N' AND answer-physical_include = 'ZMMR020N'.
     CHECK answer-line = 752 OR answer-line = 903 OR answer-line = 1017.
-    CHECK zcl_ai_tool_read_table_data=>authority_enabled( auth_object = 'S_TCODE' transaction = 'ZMM020' ) = abap_true
-      AND zcl_ai_tool_read_table_data=>authority_enabled( auth_object = 'ZMM0' transaction = 'ZMM020' ) = abap_true.
     AUTHORITY-CHECK OBJECT 'S_TCODE' ID 'TCD' FIELD 'ZMM020'.
-    CHECK sy-subrc = 0.
-    CALL FUNCTION 'AUTHORITY_CHECK_TCODE' EXPORTING tcode = 'ZMM020' EXCEPTIONS ok = 0 not_ok = 1 OTHERS = 2.
     CHECK sy-subrc = 0.
     DATA active_source TYPE string_table.
     READ REPORT 'ZMMR020N' INTO active_source STATE 'A'.
     CHECK sy-subrc = 0.
     CHECK hash( concat_lines_of( table = active_source sep = cl_abap_char_utilities=>newline ) ) = zmm020_source_hash.
+    DATA line_auth TYPE vimty_oc_type.
     LOOP AT sources INTO DATA(source).
       DATA(keys) = key_profile( source-name ).
       IF keys IS INITIAL. RETURN. ENDIF.
-      IF zcl_ai_tool_read_table_data=>table_display( source-name ) <> 'OK'. RETURN. ENDIF.
-      IF source-name = 'ZMCHA' AND batch_view_permitted( ) = abap_false. RETURN. ENDIF.
+      " 已有行级组织限制无法下推到固定样例读取时，不能仅凭表级权限放行。
+      CLEAR line_auth.
+      CALL FUNCTION 'VIEW_AUTHORITY_CHECK'
+        EXPORTING view_action = 'S' view_name = source-name
+        CHANGING org_crit_inst = line_auth
+        EXCEPTIONS OTHERS = 1.
+      IF sy-subrc <> 0 OR line_auth IS BOUND. RETURN. ENDIF.
     ENDLOOP.
     ok = abap_true.
-  ENDMETHOD.
-
-  METHOD batch_view_permitted.
-    " 视图的客户端和工厂必须仍来自获准批次记录；底层各表也要能通过标准显示检查。
-    DATA members TYPE STANDARD TABLE OF tabname WITH EMPTY KEY.
-    SELECT tabname FROM dd26s INTO TABLE members UP TO 5 ROWS
-      WHERE viewname = 'ZMCHA' AND as4local = 'A' AND as4vers = '0000'.
-    CHECK lines( members ) = 4 AND line_exists( members[ table_line = 'AUSP' ] )
-      AND line_exists( members[ table_line = 'CABN' ] ) AND line_exists( members[ table_line = 'CABNT' ] )
-      AND line_exists( members[ table_line = 'MCHA' ] ).
-    LOOP AT members INTO DATA(member).
-      IF zcl_ai_tool_read_table_data=>table_display( member ) <> 'OK'. RETURN. ENDIF.
-    ENDLOOP.
-    DATA mappings TYPE i.
-    SELECT COUNT( * ) FROM dd27s INTO mappings WHERE viewname = 'ZMCHA' AND as4local = 'A'
-      AND as4vers = '0000' AND tabname = 'MCHA'
-      AND ( ( viewfield = 'WERKS' AND fieldname = 'WERKS' ) OR ( viewfield = 'MANDT' AND fieldname = 'MANDT' ) ).
-    ok = boolc( mappings = 2 ).
   ENDMETHOD.
 
   METHOD exact_read.

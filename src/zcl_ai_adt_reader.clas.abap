@@ -198,16 +198,10 @@ CLASS zcl_ai_adt_reader IMPLEMENTATION.
     result-status = 'INVALID_INPUT'.
     CHECK start_line >= 1 AND max_lines >= 1 AND max_lines <= 200 AND name IS NOT INITIAL
       AND strlen( name ) <= 40 AND name CO 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_/$'.
-    IF kind <> 'FUNC' AND kind <> 'CLAS' AND kind <> 'INTF' AND kind <> 'PROG' AND kind <> 'INCL'. RETURN. ENDIF.
-    " 低层接口也从目录解析真实所有者。调用方传入的包或宿主不能代替对象授权。
-    DATA(identity) = NEW zcl_ai_repository( )->get_object_info( VALUE #(
-      object_name = name object_type = kind package_name = package_name ) ).
-    IF identity-status <> 'OK' OR lines( identity-objects ) <> 1.
+    IF zcl_ai_tool_search_sap_docs=>is_private_source( name ) = abap_true
+        OR name = 'ZCL_LLM_CLIENT_DEEPSEEK' OR name CP 'ZCL_LLM_CLIENT_DEEPSEEK=*'.
       result-status = 'SOURCE_UNAVAILABLE'.
       RETURN.
-    ENDIF.
-    IF identity-objects[ 1 ]-source_status <> 'READABLE'.
-      result-status = 'SOURCE_UNAVAILABLE'. RETURN.
     ENDIF.
     DATA(segment) = cl_http_utility=>escape_url( to_lower( name ) ).
     DATA target TYPE string.

@@ -32,7 +32,6 @@ ENDCLASS.
 CLASS zcl_ai_tool_executor IMPLEMENTATION.
   METHOD resolve.
     CHECK client IS BOUND.
-    CHECK zcl_ai_tool_catalog=>can_use( name ) = abap_true.
     DATA(registered) = client->get_tools( ).
     LOOP AT registered INTO DATA(candidate).
       IF candidate IS NOT BOUND. CONTINUE. ENDIF.
@@ -141,8 +140,6 @@ CLASS zcl_ai_tool_executor IMPLEMENTATION.
         DATA(outcome) = decision.
         IF NOT line_exists( gt_audit_names[ table_line = name ] ).
           name = 'UNREGISTERED_TOOL'.
-        ELSEIF outcome = 'BLOCK_TOOL_POLICY' AND zcl_ai_tool_catalog=>can_use( name ) = abap_false.
-          outcome = 'BLOCK_ACCOUNT_PERMISSION'.
         ENDIF.
         IF strlen( outcome ) > 40. outcome = outcome(40). ENDIF.
         DATA(scope) = resource.

@@ -72,19 +72,14 @@ CLASS zcl_ai_repo_structure IMPLEMENTATION.
       result-message = 'Use a supported member category and the continuation name returned by the prior page.'.
       RETURN.
     ENDIF.
-    " 调用方传入的宿主和包可能来自旧缓存。按当前身份重新核对活动根对象。
+    result-root = root.
+    result-main_program = root-source_target-object_name.
+    IF root-source_status <> 'READABLE' OR result-main_program IS INITIAL.
+      result-status = 'NOT_FOUND'. result-message = 'No readable active host program was verified.'. RETURN.
+    ENDIF.
+    result-search_scope = VALUE #( main_program = result-main_program package_name = root-package_name ).
+
     DATA(repo) = NEW zcl_ai_repository( ).
-    DATA(identity) = repo->get_object_info( VALUE #( object_type = root-object_type object_name = root-object_name package_name = package_name ) ).
-    IF identity-status <> 'OK' OR lines( identity-objects ) <> 1.
-      result-status = 'NOT_FOUND'. result-message = 'No readable active host program was verified.'. RETURN.
-    ENDIF.
-    DATA(verified) = identity-objects[ 1 ].
-    IF verified-object_type <> root-object_type OR verified-source_status <> 'READABLE' OR verified-source_target-object_name IS INITIAL.
-      result-status = 'NOT_FOUND'. result-message = 'No readable active host program was verified.'. RETURN.
-    ENDIF.
-    result-root = verified.
-    result-main_program = verified-source_target-object_name.
-    result-search_scope = VALUE #( main_program = result-main_program package_name = verified-package_name ).
     DATA program TYPE progname.
     DATA candidates TYPE ty_names.
     DATA includes TYPE ty_include_sites.
@@ -98,7 +93,7 @@ CLASS zcl_ai_repo_structure IMPLEMENTATION.
         DATA group_area TYPE enlfdir-area.
         DATA function_cursor TYPE enlfdir-funcname.
         DATA functions TYPE STANDARD TABLE OF enlfdir-funcname WITH EMPTY KEY.
-        group_area = verified-object_name.
+        group_area = root-object_name.
         function_cursor = after_name.
         IF after_name <> function_cursor.
           result-message = 'The function continuation name exceeds the maximum length.'. RETURN.
@@ -135,61 +130,53 @@ CLASS zcl_ai_repo_structure IMPLEMENTATION.
     ENDCASE.
 
     DATA scanned TYPE i.
-    DATA node TYPE ty_node.
+    DATA last_name TYPE progname.
     LOOP AT candidates INTO DATA(candidate).
-      IF scanned = gc_candidate_limit.
-        result-coverage_incomplete = abap_true.
-        IF result-nodes IS NOT INITIAL.
-          result-next_after_name = result-nodes[ lines( result-nodes ) ]-name.
-          result-limited = abap_true.
-        ENDIF.
+      IF scanned = gc_candidate_limit OR lines( result-nodes ) = page_size.
+        result-limited = abap_true.
+        result-next_after_name = last_name.
         EXIT.
       ENDIF.
       ADD 1 TO scanned.
+      last_name = candidate.
       IF result-node_kind = 'SCREEN'.
-        node = VALUE #( kind = 'SCREEN' name = candidate owner_type = verified-object_type owner_name = verified-object_name
-                        package_name = verified-package_name owned = abap_true relationship = 'OWNED' ).
-      ELSE.
-        " 编译器生成的类池成员不能通过普通 Include 入口回读。
-        CHECK CONV string( candidate ) CO 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_/$'.
-        DATA(kind) = COND string( WHEN result-node_kind = 'FUNCTION' THEN 'FUNC' ELSE 'INCL' ).
-        DATA(info) = repo->get_object_info( VALUE #( object_type = kind object_name = candidate package_name = package_name ) ).
-        CHECK info-status = 'OK' AND lines( info-objects ) = 1.
-        DATA(member) = info-objects[ 1 ].
-        CHECK member-source_status = 'READABLE'.
-        DATA(owned) = CONV abap_bool( boolc( member-owner_type = verified-owner_type AND member-owner_name = verified-owner_name ) ).
-        CHECK result-node_kind <> 'FUNCTION' OR owned = abap_true.
-        node = VALUE #( kind = result-node_kind name = member-object_name owner_type = member-owner_type
-          owner_name = member-owner_name package_name = member-package_name physical_include = member-physical_include
-          read_source_args = member-source_target owned = owned
-          external_package = boolc( member-package_name <> verified-package_name ) ).
-        IF result-node_kind = 'FUNCTION'.
-          node-relationship = 'OWNED'.
-          node-search_scope = VALUE #( main_program = result-main_program physical_include = member-physical_include
-                                       package_name = member-package_name ).
-        ELSE.
-          node-relationship = 'INDEX_REFERENCE'.
-          READ TABLE includes INTO site WITH TABLE KEY name = candidate.
-          IF sy-subrc = 0.
-            node-relationship = 'DIRECT_INCLUDE'.
-            node-reference_line = site-row.
-          ENDIF.
-        ENDIF.
+        APPEND VALUE #( kind = 'SCREEN' name = candidate owner_type = root-object_type owner_name = root-object_name
+                        package_name = root-package_name owned = abap_true relationship = 'OWNED' ) TO result-nodes.
+        CONTINUE.
       ENDIF.
-      " 仅使用用户可见的成员作游标，是否有下一页也由已授权的额外成员判断。
-      IF lines( result-nodes ) = page_size.
-        result-next_after_name = result-nodes[ page_size ]-name.
-        result-limited = abap_true.
-        EXIT.
+      " 编译器生成的类池成员不能通过普通 Include 入口回读。
+      CHECK CONV string( candidate ) CO 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_/$'.
+      DATA(kind) = COND string( WHEN result-node_kind = 'FUNCTION' THEN 'FUNC' ELSE 'INCL' ).
+      DATA(info) = repo->get_object_info( VALUE #( object_type = kind object_name = candidate package_name = package_name ) ).
+      CHECK info-status = 'OK' AND lines( info-objects ) = 1.
+      DATA(member) = info-objects[ 1 ].
+      CHECK member-source_status = 'READABLE'.
+      DATA(owned) = CONV abap_bool( boolc( member-owner_type = root-owner_type AND member-owner_name = root-owner_name ) ).
+      CHECK result-node_kind <> 'FUNCTION' OR owned = abap_true.
+      DATA(node) = VALUE ty_node( kind = result-node_kind name = member-object_name owner_type = member-owner_type
+        owner_name = member-owner_name package_name = member-package_name physical_include = member-physical_include
+        read_source_args = member-source_target owned = owned
+        external_package = boolc( member-package_name <> root-package_name ) ).
+      IF result-node_kind = 'FUNCTION'.
+        node-relationship = 'OWNED'.
+        node-search_scope = VALUE #( main_program = result-main_program physical_include = member-physical_include
+                                     package_name = member-package_name ).
+      ELSE.
+        node-relationship = 'INDEX_REFERENCE'.
+        READ TABLE includes INTO site WITH TABLE KEY name = candidate.
+        IF sy-subrc = 0.
+          node-relationship = 'DIRECT_INCLUDE'.
+          node-reference_line = site-row.
+        ENDIF.
       ENDIF.
       APPEND node TO result-nodes.
     ENDLOOP.
 
     result-returned_count = lines( result-nodes ).
-    IF result-coverage_incomplete = abap_true.
-      result-message = 'The bounded source or directory scan did not verify the entire scope.'.
-    ELSEIF result-limited = abap_true.
-      result-message = 'More visible members remain. Use the returned continuation name.'.
+    IF result-limited = abap_true.
+      result-message = 'More indexed or direct candidates remain. The next page still checks each member for visibility.'.
+    ELSEIF result-coverage_incomplete = abap_true.
+      result-message = 'Only part of the active host source could be inspected for direct INCLUDE statements.'.
     ELSEIF result-nodes IS INITIAL.
       result-message = 'No further visible members in this category and package scope.'.
     ENDIF.

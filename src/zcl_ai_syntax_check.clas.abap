@@ -328,15 +328,10 @@ CLASS zcl_ai_syntax_check IMPLEMENTATION.
     IF to_upper( cl_http_utility=>unescape_url( trigger ) ) <> to_upper( cl_http_utility=>unescape_url( expected_uri ) ). RETURN. ENDIF.
     DATA(messages) = report->get_elements_by_tag_name_ns( name = 'checkMessage' uri = check_ns ).
     DATA unknown TYPE abap_bool.
-    DATA partial TYPE abap_bool.
     DO messages->get_length( ) TIMES.
       DATA message_node TYPE REF TO if_ixml_element.
       message_node ?= messages->get_item( sy-index - 1 ).
       DATA(severity) = to_upper( message_node->get_attribute_ns( name = 'type' uri = check_ns ) ).
-      DATA(diag) = VALUE ty_diagnostic( severity = severity text = message_node->get_attribute_ns( name = 'shortText' uri = check_ns ) ).
-      bind_diagnostic( EXPORTING uri = message_node->get_attribute_ns( name = 'uri' uri = check_ns ) CHANGING diagnostic = diag ).
-      " 无法核准出处的诊断既不输出严重级别，也不计入可见消息总数。
-      IF diag-location_status = 'UNAVAILABLE'. partial = abap_true. CONTINUE. ENDIF.
       CASE severity.
         WHEN 'E' OR 'A' OR 'X'. ADD 1 TO result-error_count.
         WHEN 'W'. ADD 1 TO result-warning_count.
@@ -345,6 +340,8 @@ CLASS zcl_ai_syntax_check IMPLEMENTATION.
       ENDCASE.
       ADD 1 TO result-total_messages.
       IF lines( result-diagnostics ) >= limit. result-truncated = abap_true. CONTINUE. ENDIF.
+      DATA(diag) = VALUE ty_diagnostic( severity = severity text = message_node->get_attribute_ns( name = 'shortText' uri = check_ns ) ).
+      bind_diagnostic( EXPORTING uri = message_node->get_attribute_ns( name = 'uri' uri = check_ns ) CHANGING diagnostic = diag ).
       IF in_memory = abap_true.
         CLEAR diag-read_source_args.
         IF diag-line > 0. diag-location_status = 'IN_MEMORY'. ENDIF.
@@ -353,10 +350,6 @@ CLASS zcl_ai_syntax_check IMPLEMENTATION.
     ENDDO.
     IF unknown = abap_true.
       result-message = 'SAP returned a diagnostic severity that the tool could not classify.'. RETURN.
-    ENDIF.
-    IF partial = abap_true.
-      result-message = 'Only diagnostics in visible verified source locations are included. A full syntax verdict is unavailable.'.
-      RETURN.
     ENDIF.
     result-processed = abap_true.
     IF result-error_count > 0. result-status = 'SYNTAX_ERROR'.

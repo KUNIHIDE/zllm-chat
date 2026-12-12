@@ -234,19 +234,6 @@ CLASS zcl_ai_enh_framework IMPLEMENTATION.
     SELECT DISTINCT id programname enhinclude FROM enhincinx INTO TABLE mappings
       WHERE enhname = name AND version = 'A' AND enhinclude <> space.
     LOOP AT hooks INTO DATA(hook).
-      " 宿主与物理实现均按 READ_SOURCE 的所有者核权。路径可能还包含独立 Include。
-      CHECK hook-programname IS NOT INITIAL AND zcl_ai_repository=>may_read_program( hook-programname ) = abap_true.
-      DATA segments TYPE string_table.
-      DATA hidden TYPE abap_bool.
-      CLEAR hidden.
-      SPLIT hook-full_name AT '\' INTO TABLE segments.
-      LOOP AT segments INTO DATA(segment) WHERE table_line CP 'PR:*' OR table_line CP 'IC:*'.
-        DATA(unit) = CONV progname( segment+3 ).
-        IF unit IS INITIAL OR unit <> segment+3 OR zcl_ai_repository=>may_read_program( unit ) = abap_false.
-          hidden = abap_true. EXIT.
-        ENDIF.
-      ENDLOOP.
-      CHECK hidden = abap_false.
       READ TABLE mappings WITH TABLE KEY id = hook-id host = hook-programname INTO DATA(mapping).
       IF sy-subrc <> 0.
         DATA(block) = describe_block( hook ).
@@ -263,10 +250,11 @@ CLASS zcl_ai_enh_framework IMPLEMENTATION.
       APPEND hook TO <group>-hooks.
     ENDLOOP.
     LOOP AT groups ASSIGNING <group>.
-      CHECK zcl_ai_repository=>may_read_program( <group>-physical ) = abap_true.
       reason = 'SOURCE_UNAVAILABLE'.
-      READ REPORT <group>-physical INTO source STATE 'A'.
-      IF sy-subrc = 0. CLEAR reason. ENDIF.
+      IF zcl_ai_repository=>may_read_program( <group>-physical ) = abap_true.
+        READ REPORT <group>-physical INTO source STATE 'A'.
+        IF sy-subrc = 0. CLEAR reason. ENDIF.
+      ENDIF.
       IF reason IS INITIAL.
         verified = compare_bodies( source = source hooks = <group>-hooks ).
         LOOP AT verified ASSIGNING FIELD-SYMBOL(<block>) WHERE mapping_status = 'VERIFIED'.

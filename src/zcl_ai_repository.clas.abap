@@ -169,8 +169,6 @@ CLASS zcl_ai_repository DEFINITION
 
     " 详情定位器与最终读取入口共用同一套物理源码核权规则。
     CLASS-METHODS may_read_program IMPORTING program TYPE progname RETURNING VALUE(allowed) TYPE abap_bool.
-    CLASS-METHODS may_read_directory IMPORTING kind TYPE tadir-object name TYPE tadir-obj_name
-      RETURNING VALUE(allowed) TYPE abap_bool.
     METHODS read_object
       IMPORTING
         iv_object_type TYPE string
@@ -920,16 +918,15 @@ ENDMETHOD.
     " 精确读取可跨包；用目标对象实际所属包检查显示权限，不枚举包或读取业务表数据。
     SELECT SINGLE devclass INTO lv_package FROM tadir
       WHERE pgmid = 'R3TR' AND object = lv_objtype AND obj_name = lv_tabname AND delflag = space.
-    IF sy-subrc <> 0 OR lv_package IS INITIAL
-       OR zcl_ai_tool_read_table_data=>authority_enabled( auth_object = 'S_DEVELOP' transaction = 'ZAI' ) = abap_false.
-      rs_result-message = 'DDIC definition unavailable or display access denied.'.
+    IF sy-subrc <> 0.
+      rs_result-message = 'DDIC object not found for the requested type.'.
       RETURN.
     ENDIF.
     AUTHORITY-CHECK OBJECT 'S_DEVELOP' ID 'ACTVT' FIELD '03'
       ID 'DEVCLASS' FIELD lv_package ID 'OBJTYPE' FIELD lv_objtype
       ID 'OBJNAME' FIELD lv_tabname ID 'P_GROUP' DUMMY.
     IF sy-subrc <> 0.
-      rs_result-message = 'DDIC definition unavailable or display access denied.'.
+      rs_result-message = 'No display authorization for this DDIC definition.'.
       RETURN.
     ENDIF.
     CASE lv_objtype.
@@ -1132,12 +1129,9 @@ ENDMETHOD.
   ENDMETHOD.
 
   METHOD directory_allowed.
-    CHECK key-devclass IS NOT INITIAL AND key-delflag IS INITIAL.
-    CHECK zcl_ai_tool_read_table_data=>authority_enabled( auth_object = 'S_DEVELOP' transaction = 'ZAI' ) = abap_true.
-    " 本地凭据实现不能通过类、方法、物理 Include 或对象关系返回。
+    CHECK key-devclass IS NOT INITIAL.
     IF key-object = 'CLAS' OR key-object = 'PROG'.
-      CHECK key-obj_name <> 'ZCL_LLM_CLIENT_DEEPSEEK'
-        AND key-obj_name NP 'ZCL_LLM_CLIENT_DEEPSEEK=*'
+      CHECK key-obj_name <> 'ZCL_LLM_CLIENT_DEEPSEEK' AND key-obj_name NP 'ZCL_LLM_CLIENT_DEEPSEEK=*'
         AND zcl_ai_tool_search_sap_docs=>is_private_source( CONV string( key-obj_name ) ) = abap_false.
     ENDIF.
     DATA(auth_kind) = key-object.
@@ -1150,16 +1144,6 @@ ENDMETHOD.
   METHOD may_read_program.
     DATA(key) = visible_program_owner( program ).
     allowed = boolc( key-object IS NOT INITIAL ).
-  ENDMETHOD.
-
-  METHOD may_read_directory.
-    IF kind = 'PROG'.
-      DATA(program) = CONV progname( name ).
-      CHECK program = name.
-      allowed = may_read_program( program ).
-    ELSE.
-      allowed = display_allowed( kind = kind name = name ).
-    ENDIF.
   ENDMETHOD.
 
   METHOD visible_program_owner.
@@ -2171,21 +2155,27 @@ ENDMETHOD.
     " 逐个读取源码并保留物理行号
     "---------------------------------------------------------------
 
-    DATA checked_candidates TYPE i.
     LOOP AT lt_programs INTO ls_program.
-      IF checked_candidates >= lv_scan_limit.
+      CHECK zcl_ai_tool_search_sap_docs=>is_private_source( CONV string( ls_program-name ) ) = abap_false.
+      CHECK ls_program-name <> 'ZCL_LLM_CLIENT_DEEPSEEK' AND ls_program-name NP 'ZCL_LLM_CLIENT_DEEPSEEK=*'.
+      IF scoped = abap_true.
+        CHECK ls_program-subc IN lt_subc_range.
+        DATA(owner) = visible_program_owner( ls_program-name ).
+        IF owner-object IS INITIAL OR owner-delflag IS NOT INITIAL.
+          ADD 1 TO rs_result-unavailable_objects.
+          CONTINUE.
+        ENDIF.
+        CHECK lv_package IS INITIAL OR owner-devclass = lv_package.
+        CHECK ls_program-name IN lt_name_range OR owner-obj_name IN lt_name_range.
+      ENDIF.
+      " 到这里才算一个符合对象类型的候选。仅当仍有候选待扫描时才标记截断。
+      IF rs_result-scanned_objects >= lv_scan_limit.
         rs_result-truncated = abap_true.
         rs_result-stop_reason = 'SCAN_LIMIT'.
         rs_result-message = 'Source scan limit reached. Search coverage is incomplete.'.
         RETURN.
       ENDIF.
-      ADD 1 TO checked_candidates.
-      " 所有候选共用 READ_SOURCE 的物理对象授权，计数和扫描均限于获准范围。
-      CHECK ls_program-subc IN lt_subc_range.
-      DATA(owner) = visible_program_owner( ls_program-name ).
-      CHECK owner-object IS NOT INITIAL AND owner-delflag IS INITIAL.
-      CHECK lv_package IS INITIAL OR owner-devclass = lv_package.
-      CHECK ls_program-name IN lt_name_range OR owner-obj_name IN lt_name_range.
+
       rs_result-scanned_objects =
         rs_result-scanned_objects + 1.
 

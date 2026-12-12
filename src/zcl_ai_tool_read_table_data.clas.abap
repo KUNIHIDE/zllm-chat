@@ -63,9 +63,6 @@ CLASS zcl_ai_tool_read_table_data DEFINITION PUBLIC FINAL CREATE PUBLIC.
            END OF ty_result.
     METHODS execute_user_select IMPORTING sql TYPE string tool_call_id TYPE string
       RETURNING VALUE(result) TYPE zif_llm_tool=>tool_result.
-    CLASS-METHODS table_display IMPORTING name TYPE tabname RETURNING VALUE(result) TYPE string.
-    CLASS-METHODS authority_enabled IMPORTING auth_object TYPE xuobject transaction TYPE sy-tcode OPTIONAL
-      RETURNING VALUE(result) TYPE abap_bool.
   PRIVATE SECTION.
     CONSTANTS gc_default_rows TYPE i VALUE 50.
     CONSTANTS gc_max_rows TYPE i VALUE 100.
@@ -73,6 +70,7 @@ CLASS zcl_ai_tool_read_table_data DEFINITION PUBLIC FINAL CREATE PUBLIC.
     CONSTANTS gc_star_columns_per_table TYPE i VALUE 48.
     CONSTANTS gc_structured_filters TYPE i VALUE 12.
     CONSTANTS gc_structured_in_values TYPE i VALUE 50.
+    CONSTANTS gc_require_registration TYPE abap_bool VALUE abap_false.
     CONSTANTS gc_identifier_chars TYPE string VALUE 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_'.
     TYPES ty_definitions TYPE STANDARD TABLE OF dfies WITH EMPTY KEY.
     TYPES: BEGIN OF ty_policy,
@@ -108,8 +106,8 @@ CLASS zcl_ai_tool_read_table_data DEFINITION PUBLIC FINAL CREATE PUBLIC.
            ty_bindings TYPE STANDARD TABLE OF REF TO data WITH EMPTY KEY.
     DATA last_result TYPE zif_llm_tool=>tool_result.
     CLASS-METHODS policy_for IMPORTING name TYPE tabname RETURNING VALUE(result) TYPE ty_policy.
-    CLASS-METHODS source_sql IMPORTING source TYPE ty_source
-      EXPORTING fragment TYPE string status TYPE string CHANGING bindings TYPE ty_bindings.
+    CLASS-METHODS table_access IMPORTING name TYPE tabname RETURNING VALUE(result) TYPE string.
+    CLASS-METHODS authority_enabled IMPORTING auth_object TYPE xuobject RETURNING VALUE(result) TYPE abap_bool.
     CLASS-METHODS resolve_user_field IMPORTING label TYPE string source TYPE ty_source
       EXPORTING field_name TYPE fieldname error TYPE string match_status TYPE string.
     CLASS-METHODS describe_source IMPORTING name TYPE tabname RETURNING VALUE(result) TYPE ty_source.
@@ -161,7 +159,7 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
     result-name = gc_name.
     result-type = zif_llm_tool=>type_function.
     result-description = `Read authorized data only. FILTERED_READ selects fields and applies bound conditions, resolving DDIC labels. ` &&
-      `PREVIEW shows approved fields of a supported table in the current client. Do not substitute another entry after denial. ` &&
+      `PREVIEW shows rows of an active transparent table in the current client. ` &&
       `SOURCE_SELECT reads rows for one previously located active single-table SELECT with literal conditions. ` &&
       `Use READ_DDIC for DDIC definitions and REPLAY_SQL for bound sample diagnostics. The application renders the returned rows.`.
     result-parameters-data_desc ?= cl_abap_typedescr=>describe_by_data( input ).
@@ -255,7 +253,7 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD policy_for.
-    " 允许投影的字段同时限定筛选、排序、关联和聚合。未验证业务授权的数据源不开放。
+    " 保留既有表的展示字段与排序，恢复登记模式时也使用这份目录。
     CASE name.
       WHEN 'ZTINTERFACE'.
         result-preview_fields = VALUE #( ( `LOGSYS` ) ( `MESTYP` ) ( `DIRECTION` ) ( `MESTYP_TEXT` ) ).
@@ -267,19 +265,6 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
         result-fields = VALUE #( ( `MANDT` ) ( `MTEXT` ) ).
         result-preview_fields = result-fields.
         result-keys = VALUE #( ( `MANDT` ) ).
-      WHEN 'VBAK' OR 'VBAP'.
-        CHECK zcl_ai_tool_catalog=>is_admin( ) = abap_true.
-        IF name = 'VBAK'.
-          result-preview_fields = VALUE #( ( `VBELN` ) ( `AUART` ) ( `VKORG` ) ( `VTWEG` ) ( `SPART` )
-                                           ( `VKGRP` ) ( `VKBUR` ) ).
-          result-keys = VALUE #( ( `VBELN` ) ).
-        ELSE.
-          result-preview_fields = VALUE #( ( `VBELN` ) ( `POSNR` ) ( `MATNR` ) ( `ARKTX` )
-                                           ( `PSTYV` ) ( `MATKL` ) ( `WERKS` ) ( `SPART` ) ).
-          result-keys = VALUE #( ( `VBELN` ) ( `POSNR` ) ).
-        ENDIF.
-        result-fields = result-preview_fields.
-        APPEND `MANDT` TO result-fields.
     ENDCASE.
   ENDMETHOD.
 
@@ -564,22 +549,18 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
     CHECK sy-subrc = 0.
     SELECT SINGLE objct FROM tobj_off INTO found WHERE objct = auth_object.
     CHECK sy-subrc <> 0.
-    DATA transactions TYPE SORTED TABLE OF sy-tcode WITH UNIQUE KEY table_line.
-    INSERT transaction INTO TABLE transactions.
-    INSERT sy-tcode INTO TABLE transactions.
-    INSERT zcl_ai_chat_async_pipe=>effective_tcode( ) INTO TABLE transactions.
-    LOOP AT transactions INTO DATA(app_tcode) WHERE table_line IS NOT INITIAL.
-      CLEAR flag.
+    DATA(app_tcode) = zcl_ai_chat_async_pipe=>effective_tcode( ).
+    IF app_tcode IS NOT INITIAL.
       SELECT SINGLE okflag FROM usobx_c INTO flag WHERE name = app_tcode AND type = 'TR' AND object = auth_object.
       IF sy-subrc <> 0 OR flag IS INITIAL OR flag = 'U'.
         SELECT SINGLE okflag FROM usobx INTO flag WHERE name = app_tcode AND type = 'TR' AND object = auth_object.
       ENDIF.
-      IF flag = 'N'. RETURN. ENDIF.
-    ENDLOOP.
+      CHECK flag <> 'N'.
+    ENDIF.
     result = abap_true.
   ENDMETHOD.
 
-  METHOD table_display.
+  METHOD table_access.
     result = 'AUTH_CHECK_UNAVAILABLE'.
     CHECK authority_enabled( 'S_TABU_DIS' ) = abap_true AND authority_enabled( 'S_TABU_NAM' ) = abap_true
       AND authority_enabled( 'S_TABU_LIN' ) = abap_true.
@@ -597,82 +578,12 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
     ENDCASE.
   ENDMETHOD.
 
-  METHOD source_sql.
-    CLEAR fragment.
-    status = 'OK'.
-    IF source-name <> 'VBAK' AND source-name <> 'VBAP'.
-      fragment = |"{ source-name }" { source-sql_alias }|.
-      RETURN.
-    ENDIF.
-
-    " 先按真实账号核验可显示的完整销售范围和单据类型，再在每一侧数据源上下推。
-    " 使用派生表确保 LEFT JOIN、子查询、COUNT、排序和数据库行数限制都看到同一范围。
-    status = 'NO_AUTHORITY'.
-    CHECK authority_enabled( auth_object = 'S_TCODE' transaction = 'VA03' ) = abap_true
-      AND authority_enabled( auth_object = 'V_VBAK_VKO' transaction = 'VA03' ) = abap_true
-      AND authority_enabled( auth_object = 'V_VBAK_AAT' transaction = 'VA03' ) = abap_true.
-    AUTHORITY-CHECK OBJECT 'S_TCODE' ID 'TCD' FIELD 'VA03'.
-    CHECK sy-subrc = 0.
-    CALL FUNCTION 'AUTHORITY_CHECK_TCODE' EXPORTING tcode = 'VA03' EXCEPTIONS ok = 0 not_ok = 1 OTHERS = 2.
-    CHECK sy-subrc = 0.
-    IF source-name = 'VBAP'.
-      status = table_display( 'VBAK' ).
-      CHECK status = 'OK'.
-    ENDIF.
-    TYPES: BEGIN OF ty_area,
-             vkorg TYPE tvta-vkorg,
-             vtweg TYPE tvta-vtweg,
-             spart TYPE tvta-spart,
-           END OF ty_area.
-    DATA areas TYPE STANDARD TABLE OF ty_area WITH EMPTY KEY.
-    DATA doc_types TYPE STANDARD TABLE OF tvak-auart WITH EMPTY KEY.
-    SELECT vkorg vtweg spart FROM tvta INTO TABLE areas UP TO 129 ROWS
-      WHERE vkorg <> space AND vtweg <> space AND spart <> space.
-    SELECT auart FROM tvak INTO TABLE doc_types UP TO 257 ROWS WHERE vbtyp = 'C'.
-    status = 'ROW_SCOPE_UNSUPPORTED'.
-    CHECK lines( areas ) <= 128 AND lines( doc_types ) <= 256.
-    DATA allowed_areas TYPE string_table.
-    DATA allowed_types TYPE string_table.
-    DATA guard_values TYPE ty_bindings.
-    LOOP AT areas INTO DATA(area).
-      AUTHORITY-CHECK OBJECT 'V_VBAK_VKO' ID 'VKORG' FIELD area-vkorg ID 'VTWEG' FIELD area-vtweg
-        ID 'SPART' FIELD area-spart ID 'ACTVT' FIELD '03'.
-      CHECK sy-subrc = 0.
-      APPEND `(ZH."VKORG" = ? AND ZH."VTWEG" = ? AND ZH."SPART" = ?)` TO allowed_areas.
-      bind_c( EXPORTING value = CONV #( area-vkorg ) length = 4 CHANGING bindings = guard_values ).
-      bind_c( EXPORTING value = CONV #( area-vtweg ) length = 2 CHANGING bindings = guard_values ).
-      bind_c( EXPORTING value = CONV #( area-spart ) length = 2 CHANGING bindings = guard_values ).
-    ENDLOOP.
-    LOOP AT doc_types INTO DATA(doc_type).
-      AUTHORITY-CHECK OBJECT 'V_VBAK_AAT' ID 'AUART' FIELD doc_type ID 'ACTVT' FIELD '03'.
-      CHECK sy-subrc = 0.
-      APPEND `?` TO allowed_types.
-      bind_c( EXPORTING value = CONV #( doc_type ) length = 4 CHANGING bindings = guard_values ).
-    ENDLOOP.
-    status = 'NO_AUTHORITY'.
-    CHECK allowed_areas IS NOT INITIAL AND allowed_types IS NOT INITIAL.
-    DATA(table_sql) = `"VBAK" ZH`.
-    DATA(row_alias) = `ZH`.
-    IF source-name = 'VBAP'.
-      table_sql = `"VBAP" ZD INNER JOIN "VBAK" ZH ON ZD."MANDT" = ZH."MANDT" AND ZD."VBELN" = ZH."VBELN"`.
-      row_alias = `ZD`.
-    ENDIF.
-    fragment = |(SELECT { row_alias }.* FROM { table_sql } WHERE ZH."MANDT" = ? AND ZH."VBTYP" = 'C'|
-      && | AND ({ concat_lines_of( table = allowed_areas sep = ` OR ` ) })|
-      && | AND ZH."AUART" IN ({ concat_lines_of( table = allowed_types sep = ',' ) })) { source-sql_alias }|.
-    bind_c( EXPORTING value = CONV #( sy-mandt ) length = 3 CHANGING bindings = bindings ).
-    APPEND LINES OF guard_values TO bindings.
-    status = 'OK'.
-  ENDMETHOD.
-
   METHOD checked_source.
-    result-status = 'NO_AUTHORITY'.
-    result-message = '没有可用于该资源的查询权限，或其数据范围尚未核实。'.
-    DATA(policy) = policy_for( name ).
-    CHECK policy-fields IS NOT INITIAL.
-    result-status = table_display( name ).
+    result = describe_source( name ).
+    CHECK result-status = 'OK'.
+    result-status = table_access( name ).
     CASE result-status.
-      WHEN 'OK'. result = describe_source( name ).
+      WHEN 'OK'.
       WHEN 'NO_AUTHORITY'.
         result-message = '当前 SAP 账号没有查询所需的表数据显示权限。'.
       WHEN 'ROW_SCOPE_UNSUPPORTED'.
@@ -688,6 +599,20 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
     result-message = |只支持能限定当前客户端的活动透明表，表 { name } 不符合要求。|.
     DATA(identifier) = CONV string( name ).
     CHECK identifier IS NOT INITIAL AND identifier CO gc_identifier_chars.
+    IF name = 'ZLLM_CHAT_HIST'.
+      result-status = 'PROTECTED_TABLE'. result-message = '会话存档只通过本人会话目录访问。'. RETURN.
+    ENDIF.
+    IF name = 'ZAI_SKILL' OR name = 'ZAI_SKILL_PERSON'.
+      result-status = 'PROTECTED_TABLE'. result-message = '技能配置只通过技能管理和会话技能入口访问。'. RETURN.
+    ENDIF.
+    IF name = 'ZAI_TOOL_AUDIT' OR name = 'USREFUS' OR name = 'UST04' OR name = 'USR04' OR name = 'USH04'
+        OR name = 'USR10' OR name = 'UST10C' OR name = 'UST10S' OR name = 'UST12'
+        OR name = 'AGR_USERS' OR name = 'AGR_PROF' OR name = 'AGR_1251' OR name = 'AGR_1252'.
+      result-status = 'PROTECTED_TABLE'. result-message = '权限资料和审计记录通过专用入口访问。'. RETURN.
+    ENDIF.
+    IF name = 'ZAI_USER_PREF'.
+      result-status = 'PROTECTED_TABLE'. result-message = '个人界面设置只通过当前账号的界面访问。'. RETURN.
+    ENDIF.
     DATA auth_group TYPE tddat-cclass.
     SELECT SINGLE cclass FROM tddat INTO auth_group WHERE tabname = name.
     IF auth_group = 'SPWD' OR name = 'USR02' OR name = 'USH02'
@@ -703,7 +628,9 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
     ENDIF.
     CHECK class = 'TRANSP' AND ( client_dependent = abap_true OR name = 'T000' ).
     DATA(policy) = policy_for( name ).
-    CHECK policy-fields IS NOT INITIAL.
+    IF gc_require_registration = abap_true AND policy-fields IS INITIAL.
+      result-status = 'TABLE_NOT_ENABLED'. result-message = |当前数据查询目录未开放表 { name }。|. RETURN.
+    ENDIF.
     DATA definitions TYPE ty_definitions.
     CALL FUNCTION 'DDIF_FIELDINFO_GET' EXPORTING tabname = name
       TABLES dfies_tab = definitions EXCEPTIONS OTHERS = 1.
@@ -724,7 +651,8 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
         AND field-decimals <= 14 AND ( field-datatype = 'INT1' OR field-datatype = 'INT2'
           OR field-datatype = 'INT4' OR field-datatype = 'INT8' OR field-datatype = 'DEC'
           OR field-datatype = 'CURR' OR field-datatype = 'QUAN' )
-        AND line_exists( policy-fields[ table_line = field_name ] ).
+        AND ( ( gc_require_registration = abap_false AND name <> 'T000' )
+          OR line_exists( policy-fields[ table_line = field_name ] ) ).
         APPEND field TO result-aggregate_fields.
       ENDIF.
       IF field_name IS INITIAL OR field_name CN gc_identifier_chars OR field-leng < 1 OR field-leng > 256
@@ -734,7 +662,8 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
         IF field-keyflag = abap_true. all_keys_supported = abap_false. ENDIF.
         CONTINUE.
       ENDIF.
-      CHECK line_exists( policy-fields[ table_line = field_name ] ).
+      CHECK ( gc_require_registration = abap_false AND name <> 'T000' )
+        OR line_exists( policy-fields[ table_line = field_name ] ).
       APPEND field TO result-fields.
       IF field_name = result-client_column. CONTINUE. ENDIF.
       IF field-keyflag = abap_true. APPEND field_name TO result-keys. ENDIF.
@@ -1048,11 +977,8 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
     DATA(sources) = VALUE ty_sources( ( source ) ).
     DATA(projection) = resolve_field( reference = query-column sources = sources allow_numeric = abap_true ).
     CHECK projection-source_index > 0.
-    source_sql( EXPORTING source = source IMPORTING fragment = DATA(from_sql) status = status CHANGING bindings = bindings ).
-    IF status <> 'OK'. error = '当前账号的数据授权范围未核实。'. RETURN. ENDIF.
-    CLEAR status.
     bind_c( EXPORTING value = CONV #( sy-mandt ) length = 3 CHANGING bindings = bindings ).
-    DATA(sql) = |SELECT { projection-expression } FROM { from_sql } | &&
+    DATA(sql) = |SELECT { projection-expression } FROM "{ source-name }" { source-sql_alias } | &&
                 |WHERE { source-sql_alias }."{ source-client_column }" = ?|.
     IF query-filters IS NOT INITIAL.
       build_predicates( EXPORTING predicates = query-filters sources = sources allow_numeric = abap_true
@@ -1092,13 +1018,8 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
           source-sql_alias = |ZA{ source_index }|.
           IF line_exists( sources[ alias = source-alias ] ). RETURN. ENDIF.
           APPEND source TO sources.
-          source_sql( EXPORTING source = source
-            IMPORTING fragment = DATA(from_sql) status = DATA(scope_status) CHANGING bindings = bindings ).
-          IF scope_status <> 'OK'.
-            result-status = scope_status. result-message = '当前账号的数据授权范围未核实。'. RETURN.
-          ENDIF.
           IF source_index = 1.
-            tables_sql = from_sql.
+            tables_sql = |"{ source-name }" { source-sql_alias }|.
             CONTINUE.
           ENDIF.
           IF requested-join_type <> 'INNER' AND requested-join_type <> 'LEFT'. RETURN. ENDIF.
@@ -1107,7 +1028,7 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
           build_predicates( EXPORTING predicates = requested-on_predicates sources = sources
             join_source = source_index allow_numeric = allow_numeric IMPORTING expression = DATA(on_sql) CHANGING bindings = bindings ).
           IF on_sql IS INITIAL. RETURN. ENDIF.
-          tables_sql = |{ tables_sql } { requested-join_type } JOIN { from_sql } ON { client_sql }{ on_sql }|.
+          tables_sql = |{ tables_sql } { requested-join_type } JOIN "{ source-name }" { source-sql_alias } ON { client_sql }{ on_sql }|.
         ENDLOOP.
         IF sources IS INITIAL. RETURN. ENDIF.
         DATA(base) = sources[ 1 ].
@@ -1247,11 +1168,6 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
         IF has_average = abap_true.
           IF result-projection_note IS NOT INITIAL. result-projection_note = result-projection_note && ` `. ENDIF.
           result-projection_note = result-projection_note && 'AVG 按字段精度返回，至少保留 6 位小数。'.
-        ENDIF.
-        IF line_exists( plan-sources[ table_name = 'VBAK' ] ) OR line_exists( plan-sources[ table_name = 'VBAP' ] )
-          OR line_exists( plan-subqueries[ table_name = 'VBAK' ] ) OR line_exists( plan-subqueries[ table_name = 'VBAP' ] ).
-          result-projection_note = condense( result-projection_note &&
-            ` 订单数据限于当前配置中获准显示的销售范围和销售订单类型（凭证类别 C）。` ).
         ENDIF.
         result-ordered = boolc( order_sql IS NOT INITIAL ).
         result-evidence_basis = 'AUTHORIZED_DATABASE_SELECT'.

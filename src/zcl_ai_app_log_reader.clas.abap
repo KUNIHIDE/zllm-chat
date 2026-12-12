@@ -38,8 +38,6 @@ CLASS zcl_ai_app_log_reader IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD can_display.
-    IF obj = 'ZLLM_CHAT'. CHECK zcl_ai_tool_catalog=>is_admin( ) = abap_true. ENDIF.
-    CHECK zcl_ai_tool_read_table_data=>authority_enabled( auth_object = 'S_APPL_LOG' transaction = 'SLG1' ) = abap_true.
     AUTHORITY-CHECK OBJECT 'S_APPL_LOG' ID 'ALG_OBJECT' FIELD obj
       ID 'ALG_SUBOBJ' FIELD subobj ID 'ACTVT' FIELD '03'.
     ok = boolc( sy-subrc = 0 ).
@@ -150,8 +148,7 @@ CLASS zcl_ai_app_log_reader IMPLEMENTATION.
     result-status = 'INVALID_INPUT'.
     result-message = 'Use exact object and subobject, inclusive YYYYMMDD dates (1-7 days), and valid limits.'.
     IF input-object IS INITIAL OR strlen( input-object ) > 20 OR input-object CA '*+? '
-       OR ( input-subobject IS INITIAL AND to_upper( input-object ) <> 'ZLLM_CHAT' )
-       OR strlen( input-subobject ) > 20 OR input-subobject CA '*+? '
+       OR input-subobject IS INITIAL OR strlen( input-subobject ) > 20 OR input-subobject CA '*+? '
        OR strlen( input-external_id ) > 100 OR strlen( input-created_by ) > 12
        OR input-max_logs < 0 OR input-max_logs > 20 OR input-max_messages < 0 OR input-max_messages > 50
        OR valid_date( input-date_from ) IS INITIAL OR valid_date( input-date_to ) IS INITIAL. RETURN. ENDIF.
