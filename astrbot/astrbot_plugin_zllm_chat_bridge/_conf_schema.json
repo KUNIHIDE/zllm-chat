@@ -1,0 +1,20 @@
+{
+  "provider_id": {
+    "description": "用于 SAP 的 AstrBot 模型提供方 ID",
+    "type": "string",
+    "hint": "选择已启用、支持工具调用的 OpenAI 兼容提供方。需要读图时也要支持图片输入。",
+    "default": ""
+  },
+  "approved_base_url": {
+    "description": "经批准处理 SAP 内容的模型 API 基础地址",
+    "type": "string",
+    "hint": "填写与所选提供方一致的基础地址（含路径）。地址不符时拒绝发送 SAP 内容。",
+    "default": ""
+  },
+  "allowed_clients": {
+    "description": "内网 SAP 应用服务器来源地址",
+    "type": "list",
+    "items": {"type": "string"},
+    "default": []
+  }
+}

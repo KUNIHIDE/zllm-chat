@@ -26,7 +26,7 @@ CLASS zcl_ai_skill_draft IMPLEMENTATION.
     anonymize( CHANGING text = input ).
 
     TRY.
-        DATA(client) = zcl_llm_factory=>get_client( 'DEEPSEEK_LOCAL' ).
+        DATA(client) = zcl_ai_astrbot_client=>create_chat( ).
         client->clear_tools( ).
         client->set_tool_choice( zif_llm_client=>tool_choice_none ).
         DATA(names) = zcl_ai_tool_catalog=>names( ).

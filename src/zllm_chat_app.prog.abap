@@ -936,7 +936,7 @@ CLASS lcl_chat_app IMPLEMENTATION.
     mv_request_id = request_id.
     CLEAR: mv_request_ready, mv_worker_response, mv_worker_error, mv_paused, mv_retry_available.
     mv_busy = abap_true.
-    mv_status = COND #( WHEN image IS NOT INITIAL THEN '正在识别图片……' ELSE 'DeepSeek 正在处理……' ).
+    mv_status = COND #( WHEN image IS NOT INITIAL THEN '正在识别图片……' ELSE '模型正在处理……' ).
   ENDMETHOD.
 
   METHOD receive_run.
@@ -969,7 +969,7 @@ CLASS lcl_chat_app IMPLEMENTATION.
 
     DATA(progress) = zcl_ai_chat_async_pipe=>read_progress( mv_request_id ).
     DATA(status) = COND string( WHEN progress-phase = 'IMAGE' THEN '正在识别图片……'
-                                WHEN progress-phase = 'MODEL' THEN 'DeepSeek 正在处理……'
+                                WHEN progress-phase = 'MODEL' THEN '模型正在处理……'
                                 WHEN progress-phase = 'TOOLS' AND progress-round_number > 0 AND progress-tool_name IS NOT INITIAL
                                   THEN |第 { progress-round_number } 轮，正在执行 { progress-tool_name }……|
                                 WHEN progress-phase = 'TOOLS' THEN '正在调用 SAP 只读工具……'

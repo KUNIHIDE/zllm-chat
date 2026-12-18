@@ -30,15 +30,12 @@ SQL 样例重查还需要目标系统具备 ZMM020 对应的活动报表、DDIC 
 
 1. 用英语登录目标开发系统，运行已安装的 abapGit。在 **New Offline** 中指定项目名称和目标包，选择 **Import ZIP**，检查对象列表，再执行 **Pull ZIP**。[abapGit 离线导入](https://docs.abapgit.org/user-guide/projects/offline/import-zip.html)
 2. 依次安装并激活 JSON 库、LLM 客户端，再导入聊天应用。对于已安装的依赖，先核实版本与活动状态。每次 Pull 后处理激活错误，再继续下一个仓库。
-3. 在 SE24 核实 `Z_UI2_JSON`、`ZCL_LLM_FACTORY`、`ZCL_LLM_CLIENT_DEEPSEEK` 和 `ZCL_LLM_SO_JS_OA` 均活动。先激活 `ZLLM_CHAT_HIST` 透明表，再激活 `EZLLM_CHAT_OWNER` 锁对象，由 SAP 生成锁函数。在 SE80 检查 `ZLLM_CHAT`、四个 Include、屏幕 `0100` 和 GUI 状态 `STATUS_0100`，在 SE93 检查事务 `ZAI` 指向程序 `ZLLM_CHAT` 的屏幕 `0100`。传输包含表定义，目标客户端留存本地会话数据。
+3. 在 SE24 核实 `Z_UI2_JSON`、`ZCL_LLM_FACTORY`、`ZCL_LLM_CLIENT_BASE` 和 `ZCL_LLM_SO_JS_OA` 已活动。激活 `ZCL_AI_ASTRBOT_CLIENT` 后激活聊天应用。先激活 `ZLLM_CHAT_HIST` 透明表，再激活 `EZLLM_CHAT_OWNER` 锁对象，由 SAP 生成锁函数。在 SE80 检查 `ZLLM_CHAT`、四个 Include、屏幕 `0100` 和 GUI 状态 `STATUS_0100`，在 SE93 检查事务 `ZAI` 指向程序 `ZLLM_CHAT` 的屏幕 `0100`。传输包含表定义，目标客户端留存本地会话数据。
 4. 安装或更新后确认 abapGit 差异中没有遗漏的类，并检查所有改动对象已激活。若 ZAI 只提示「未能接收后台查证结果」，先查同一时刻的 ST22。若 `ZCL_AI_TRANSPORT_READER` 的转储指出 `MAY_READ_DIRECTORY` 不存在，比较 `ZCL_AI_TRANSPORT_READER` 与 `ZCL_AI_REPOSITORY`，将旧版对象同步到同一提交后重新激活。
 
 ## 3. 配置目标客户端
 
-1. 在 SM59 创建或选择 HTTP 目的地（类型 G）。填写目标服务的主机、端口和匹配的路径前缀。启用 HTTPS 时配置相应 SSL 客户端的证书信任。
-2. 在 LLM 客户端库提供的 Provider 配置界面维护 Provider 类和实际 SM59 目的地。使用上游 DeepSeek 类时先按其认证方式配置凭据。[认证实现](DEPENDENCIES.md#模型认证)
-3. 在模型配置中将应用使用的模型键 `DEEPSEEK_LOCAL` 映射到该 Provider，并指定服务端已部署且支持工具调用的模型。登录实际使用的 SAP 客户端检查配置。
-4. 用计划运行应用的账号执行下面的 GUI 测试。纯文本回复可验证模型请求，工具结果还取决于 SAP 账号对所查对象的显示权限。
+先部署并验证 AstrBot 的主模型桥接，再配置 SAP 的 `ZAI_ASTRBOT` 模型键和对应 SM59 目的地。使用真实前台或后台会话验证纯文本和 SAP 工具调用。[AstrBot 主模型桥接](ASTRBOT_MODEL.md)
 
 ### 会话存档
 
@@ -48,9 +45,7 @@ SQL 样例重查还需要目标系统具备 ZMM020 对应的活动报表、DDIC 
 
 ### 启用图片识别
 
-视觉请求使用当前客户端 `DEEPSEEK_LOCAL` 映射的模型 ID，模型必须支持 `image_url`。当该模型配置的 Provider 为 `ZCL_LLM_CLIENT_DEEPSEEK`、SM59 目的地为 `ZLLM_DEEPSEEK`，且当前账号可以显示该类源码时，视觉请求可复用活动 `SET_AUTH` 中唯一且直接设置的 Bearer 认证值。认证值仅传给原目的地，请求 URI 仍由该目的地的路径前缀加 `/chat/completions` 组成。
-
-其他环境可在 `SM59` 配置类型 G 的 `ZAI_VISION`，填写完整的 Chat Completions 路径（例如 `/v1/chat/completions`），由该目的地或内网模型网关处理认证。视觉客户端复用 SAP 模型访问授权，并独立发送一次图片。 [请求格式](https://api-docs.deepseek.com/guides/vision/)
+视觉识别通过 AstrBot 独立发送一次图片，沿用 `ZAI_ASTRBOT` 的模型授权。AstrBot 选择的模型需要支持 OpenAI 兼容的 `image_url` 输入。
 
 在 SAP GUI for Windows 打开 `ZAI`，添加一张 PNG 或 JPEG，再发送问题。每条消息可附一张图，最大 2 MiB、长边 4,096 像素、总计 900 万像素。先用含明确错误原文的截图核对识别，再问它结合活动源码解释原因。后续对话使用识别文字，识别成功、移除附件或关闭会话时释放原图。
 

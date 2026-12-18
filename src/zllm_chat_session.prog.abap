@@ -9,18 +9,9 @@ CLASS lcl_chat_vision DEFINITION FINAL CREATE PRIVATE.
                 ev_error TYPE string.
 
   PRIVATE SECTION.
-    CONSTANTS gc_destination TYPE rfcdest VALUE 'ZAI_VISION'.
-    CONSTANTS gc_shared_destination TYPE rfcdest VALUE 'ZLLM_DEEPSEEK'.
-    CONSTANTS gc_shared_provider TYPE seoclsname VALUE 'ZCL_LLM_CLIENT_DEEPSEEK'.
-    CONSTANTS gc_model TYPE zllm_model VALUE 'DEEPSEEK_LOCAL'.
     CONSTANTS gc_max_image TYPE i VALUE 2097152.
     CONSTANTS gc_max_question TYPE i VALUE 2000.
     CONSTANTS gc_max_response TYPE i VALUE 65536.
-    CONSTANTS gc_timeout TYPE i VALUE 45.
-    CLASS-METHODS active_authorization RETURNING VALUE(rv_header) TYPE string.
-    CLASS-METHODS post
-      IMPORTING iv_body TYPE string iv_provider TYPE zllm_providers-provider_name
-      EXPORTING ev_response TYPE string ev_error TYPE string.
 ENDCLASS.
 
 CLASS lcl_chat_vision IMPLEMENTATION.
@@ -37,25 +28,6 @@ CLASS lcl_chat_vision IMPLEMENTATION.
     ENDIF.
 
     TRY.
-        " 沿用既有模型访问授权。先确定该模型的实际后端和 Provider。
-        DATA(badi) = zcl_llm_common=>get_llm_badi( ).
-        DATA model_auth TYPE REF TO zif_llm_auth.
-        CALL BADI badi->get_authorization_impl RECEIVING result = model_auth.
-        IF model_auth IS NOT BOUND.
-          ev_error = '无法确认当前账号的模型访问授权。'.
-          RETURN.
-        ENDIF.
-        model_auth->check_get_client( gc_model ).
-
-        DATA provider_model TYPE zllm_clnt_config-provider_model.
-        DATA provider TYPE zllm_clnt_config-provider_name.
-        SELECT SINGLE provider_model provider_name FROM zllm_clnt_config
-          INTO (provider_model, provider) WHERE model = gc_model.
-        IF sy-subrc <> 0 OR provider_model IS INITIAL.
-          ev_error = '未配置视觉识别使用的服务端模型。'.
-          RETURN.
-        ENDIF.
-
         DATA(question) = iv_question.
         IF strlen( question ) > gc_max_question.
           question = substring( val = question len = gc_max_question ).
@@ -68,8 +40,7 @@ CLASS lcl_chat_vision IMPLEMENTATION.
         DATA(context) = '请提取截图中与以下问题有关的可见信息。' &&
           cl_abap_char_utilities=>newline && question.
         DATA(encoded) = cl_http_utility=>encode_x_base64( iv_image ).
-        DATA(body) = `{"model":"`
-          && escape( val = CONV string( provider_model ) format = cl_abap_format=>e_json_string )
+        DATA(body) = `{"model":"` && zcl_ai_astrbot_client=>route_model
           && `","stream":false,"max_tokens":2400,"messages":[{"role":"system","content":"`
           && escape( val = instructions format = cl_abap_format=>e_json_string )
           && `"},{"role":"user","content":[{"type":"text","text":"`
@@ -77,11 +48,19 @@ CLASS lcl_chat_vision IMPLEMENTATION.
           && `"},{"type":"image_url","image_url":{"url":"data:`
           && iv_mime && `;base64,` && encoded && `"}}]}]}`.
         FREE encoded.
-        DATA response TYPE string.
-        post( EXPORTING iv_body = body iv_provider = provider
-              IMPORTING ev_response = response ev_error = ev_error ).
+        DATA(reply_http) = zcl_ai_astrbot_client=>complete_image( body ).
         FREE body.
-        IF ev_error IS NOT INITIAL. RETURN. ENDIF.
+        IF reply_http-code <> 200.
+          ev_error = reply_http-message.
+          IF reply_http-code = 422.
+            ev_error = 'AstrBot 的模型拒绝图片请求，请检查模型的图片输入能力。'.
+          ENDIF.
+          RETURN.
+        ENDIF.
+        IF xstrlen( cl_abap_codepage=>convert_to( reply_http-response ) ) > gc_max_response.
+          ev_error = '视觉服务回执超过允许的大小。'.
+          RETURN.
+        ENDIF.
 
         " 只取一次完成的纯文字回执，原始请求和服务端回执不进入聊天记录。
         TYPES: BEGIN OF ty_choice,
@@ -95,7 +74,7 @@ CLASS lcl_chat_vision IMPLEMENTATION.
                  choices TYPE STANDARD TABLE OF ty_choice WITH EMPTY KEY,
                END OF ty_reply.
         DATA reply TYPE ty_reply.
-        zcl_llm_common=>from_json( EXPORTING json = response CHANGING data = reply ).
+        zcl_llm_common=>from_json( EXPORTING json = reply_http-response CHANGING data = reply ).
         IF lines( reply-choices ) <> 1.
           ev_error = '视觉服务没有返回单条识别结果。'.
           RETURN.
@@ -122,138 +101,6 @@ CLASS lcl_chat_vision IMPLEMENTATION.
     ENDTRY.
   ENDMETHOD.
 
-  METHOD active_authorization.
-    " 复用现场 SET_AUTH 中唯一的静态头值。仅在已核实原 Provider 和目的地后调用。
-    DATA package TYPE devclass.
-    SELECT SINGLE devclass FROM tadir INTO package
-      WHERE pgmid = 'R3TR' AND object = 'CLAS' AND obj_name = gc_shared_provider.
-    IF sy-subrc <> 0. RETURN. ENDIF.
-    AUTHORITY-CHECK OBJECT 'S_DEVELOP' ID 'DEVCLASS' FIELD package ID 'OBJTYPE' FIELD 'CLAS'
-      ID 'OBJNAME' FIELD gc_shared_provider ID 'P_GROUP' DUMMY ID 'ACTVT' FIELD '03'.
-    IF sy-subrc <> 0. RETURN. ENDIF.
-    DATA key TYPE seocpdkey.
-    key = VALUE #( clsname = gc_shared_provider cpdname = 'SET_AUTH' ).
-    DATA method_include TYPE program.
-    cl_oo_classname_service=>get_method_include(
-      EXPORTING mtdkey = key RECEIVING result = method_include EXCEPTIONS OTHERS = 1 ).
-    IF sy-subrc <> 0 OR method_include IS INITIAL. RETURN. ENDIF.
-    DATA source TYPE string_table.
-    READ REPORT method_include INTO source STATE 'A'.
-    IF sy-subrc <> 0 OR lines( source ) > 500. RETURN. ENDIF.
-    DATA tokens TYPE STANDARD TABLE OF stokes WITH EMPTY KEY.
-    DATA statements TYPE STANDARD TABLE OF sstmnt WITH EMPTY KEY.
-    SCAN ABAP-SOURCE source TOKENS INTO tokens STATEMENTS INTO statements WITHOUT TRMAC.
-    IF sy-subrc <> 0. RETURN. ENDIF.
-
-    DATA count TYPE i.
-    DATA candidate TYPE string.
-    DATA matches TYPE match_result_tab.
-    DATA pattern TYPE string.
-    pattern = '([|''`])Bearer[[:space:]]+[A-Za-z0-9._~+/=-]{12,512}([|''`])'.
-    LOOP AT statements INTO DATA(statement).
-      DATA setter TYPE abap_bool.
-      DATA authorization TYPE abap_bool.
-      DATA bearer TYPE abap_bool.
-      CLEAR: setter, authorization, bearer.
-      LOOP AT tokens INTO DATA(token) FROM statement-from TO statement-to.
-        DATA(word) = to_upper( token-str ).
-        IF word CS 'SET_HEADER' OR word CS 'SET_REQ_HEADER'. setter = abap_true. ENDIF.
-        IF word = '''AUTHORIZATION''' OR word = '`AUTHORIZATION`'. authorization = abap_true. ENDIF.
-        IF word CS 'BEARER'. bearer = abap_true. ENDIF.
-      ENDLOOP.
-      IF setter = abap_false OR authorization = abap_false OR bearer = abap_false. CONTINUE. ENDIF.
-      DATA(first_row) = tokens[ statement-from ]-row.
-      DATA(last_row) = tokens[ statement-to ]-row.
-      LOOP AT source INTO DATA(row) FROM first_row TO last_row.
-        FIND ALL OCCURRENCES OF REGEX pattern IN row IGNORING CASE RESULTS matches.
-        LOOP AT matches INTO DATA(match).
-          IF lines( match-submatches ) <> 2. CONTINUE. ENDIF.
-          DATA(open_quote) = match-submatches[ 1 ]-offset.
-          DATA(close_quote) = match-submatches[ 2 ]-offset.
-          IF row+open_quote(1) <> row+close_quote(1). CONTINUE. ENDIF.
-          " 直接保留头值，包括 Bearer 后的空格，避免字符字面量的拼接规则改写认证值。
-          candidate = substring( val = row off = match-offset + 1 len = match-length - 2 ).
-          ADD 1 TO count.
-        ENDLOOP.
-      ENDLOOP.
-    ENDLOOP.
-    IF count = 1. rv_header = candidate. ENDIF.
-    FREE: source, tokens, statements, row, token, word, candidate.
-  ENDMETHOD.
-
-  METHOD post.
-    CLEAR: ev_response, ev_error.
-    DATA http TYPE REF TO if_http_client.
-    TRY.
-        DATA destination TYPE rfcdest.
-        DATA provider_class TYPE seoclsname.
-        DATA header TYPE string.
-        SELECT SINGLE rfc_destination provider_class FROM zllm_providers
-          INTO (destination, provider_class) WHERE provider_name = iv_provider.
-        IF destination = gc_shared_destination AND provider_class = gc_shared_provider.
-          header = active_authorization( ).
-        ENDIF.
-        DATA shared TYPE abap_bool.
-        shared = boolc( header IS NOT INITIAL ).
-        IF shared = abap_false. destination = gc_destination. ENDIF.
-
-        " 原 Provider 的头值只发给同一个 SM59 目的地。独立目的地使用自己的认证和完整路径。
-        cl_http_client=>create_by_destination(
-          EXPORTING destination = destination IMPORTING client = http EXCEPTIONS OTHERS = 1 ).
-        IF sy-subrc <> 0 OR http IS NOT BOUND.
-          ev_error = |视觉服务目的地 { destination } 未配置或不可用。|.
-        ELSE.
-          http->propertytype_redirect = if_http_client=>co_disabled.
-          http->propertytype_logon_popup = if_http_client=>co_disabled.
-          http->propertytype_accept_cookie = if_http_client=>co_disabled.
-          http->request->set_method( if_http_request=>co_request_method_post ).
-          http->request->set_header_field( name = 'Content-Type' value = 'application/json' ).
-          http->request->set_header_field( name = 'Accept' value = 'application/json' ).
-          IF shared = abap_true.
-            cl_http_utility=>set_request_uri( request = http->request uri = '/chat/completions' ).
-          ENDIF.
-          http->request->set_cdata( iv_body ).
-          IF shared = abap_true.
-            http->request->set_header_field( name = 'Authorization' value = header ).
-          ENDIF.
-          FREE header.
-          http->send( EXPORTING timeout = gc_timeout EXCEPTIONS OTHERS = 1 ).
-          IF sy-subrc = 0.
-            http->receive( EXCEPTIONS OTHERS = 1 ).
-          ENDIF.
-          IF sy-subrc <> 0.
-            ev_error = '视觉服务连接失败或等待超时。'.
-          ELSE.
-            DATA status TYPE i.
-            http->response->get_status( IMPORTING code = status ).
-            CASE status.
-              WHEN 200.
-                IF xstrlen( http->response->get_data( ) ) <= gc_max_response.
-                  ev_response = http->response->get_cdata( ).
-                ELSE.
-                  ev_error = '视觉服务回执超过允许的大小。'.
-                ENDIF.
-              WHEN 401 OR 403.
-                ev_error = '视觉服务未通过鉴权，请检查目的地的认证配置。'.
-              WHEN 408 OR 504.
-                ev_error = '视觉服务等待超时。'.
-              WHEN 429 OR 503.
-                ev_error = '视觉服务暂时繁忙，请稍后重试。'.
-              WHEN 400 OR 422.
-                ev_error = '视觉服务拒绝图片请求，请核对模型和多模态接口配置。'.
-              WHEN OTHERS.
-                ev_error = |视觉服务未完成请求（HTTP { status }）。|.
-            ENDCASE.
-          ENDIF.
-        ENDIF.
-      CATCH cx_root.
-        CLEAR ev_response.
-        ev_error = '视觉服务通信失败。'.
-    ENDTRY.
-    IF http IS BOUND.
-      http->close( EXCEPTIONS OTHERS = 1 ).
-    ENDIF.
-  ENDMETHOD.
 ENDCLASS.
 
 " 管理单个会话的模型客户端。界面通过 PROGRESS 刷新状态，通过 GET_MESSAGES 读取历史。
@@ -390,7 +237,6 @@ CLASS lcl_chat_session DEFINITION.
     METHODS load_skill IMPORTING iv_id TYPE string RETURNING VALUE(rs_skill) TYPE zcl_ai_skill_manager=>ty_result.
 
   PRIVATE SECTION.
-    CONSTANTS gc_model TYPE zllm_model VALUE 'DEEPSEEK_LOCAL'.
     CONSTANTS gc_initial_rounds TYPE i VALUE 10.
     CONSTANTS gc_round_ceiling TYPE i VALUE 20.
     CONSTANTS gc_max_calls TYPE i VALUE 50.
@@ -641,7 +487,7 @@ ENDCLASS.
 
 CLASS lcl_chat_session IMPLEMENTATION.
   METHOD create_client.
-    ro_client = zcl_llm_factory=>get_client( gc_model ).
+    ro_client = zcl_ai_astrbot_client=>create_chat( ).
     IF iv_for_routing = abap_true.
       ro_client->clear_tools( ).
     ENDIF.
@@ -4519,7 +4365,7 @@ CLASS lcl_chat_session IMPLEMENTATION.
               RAISE EVENT progress EXPORTING iv_text = '正在根据活动源码回答……'.
             ENDIF.
           ENDIF.
-          RAISE EVENT progress EXPORTING iv_text = '正在将工具结果发给 DeepSeek，等待下一条回复……'.
+          RAISE EVENT progress EXPORTING iv_text = '正在将工具结果发给模型，等待下一条回复……'.
         ENDDO.
       CATCH cx_root INTO DATA(error).
         rv_error = COND #( WHEN mv_turn_skill_context IS NOT INITIAL THEN stage && '，请重试。'

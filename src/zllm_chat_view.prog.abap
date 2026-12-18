@@ -582,7 +582,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '<div class="headerSub">ABAP Developer Assistant</div>'
       && '</td>'
       && '<td class="headerModel" valign="middle">'
-      && '<span class="modelName">DEEPSEEK_LOCAL&nbsp;&nbsp;|&nbsp;&nbsp;GPUStack</span>'
+      && '<span class="modelName">AstrBot</span>'
       && '<span class="fontControls" role="group" aria-label="页面字号">'
       && '<button type="button" id="fontDecrease" aria-label="缩小字号" onmousedown="return keepDraftFocus();" onclick="return adjustFont(-1);">A−</button>'
       && '<button type="button" id="fontScale" aria-label="恢复默认字号" onmousedown="return keepDraftFocus();"'
@@ -675,7 +675,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
           " 换行用字符引用穿过 HTML Viewer 的固定宽度传输行，与源码行号无关。
           lv_content = escape_text( iv_text = <message>-content iv_line_break = '&#10;' ).
           lv_content = '<pre class="replyRaw"><span>' && lv_content && '</span></pre>'.
-          lv_role = COND string( WHEN <message>-name = 'ZAI_HISTORY_QUERY' THEN 'SAP 表查询摘要' ELSE 'DEEPSEEK' ).
+          lv_role = COND string( WHEN <message>-name = 'ZAI_HISTORY_QUERY' THEN 'SAP 表查询摘要' ELSE '模型' ).
           lv_bubble = |<div class="msg msgAi"><div class="role">{ lv_role }</div><div class="bubble bubbleAi markdownReply">|.
 
         WHEN zif_llm_client=>role_tool.
@@ -866,13 +866,13 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '<div class="card">'
       && '<div class="cardTitle">Model</div>'
       && '<div class="cardValue">'
-      && 'DEEPSEEK_LOCAL<br>deepseek-v4-flash-0731'
+      && '由 AstrBot 选择'
       && '</div>'
       && '</div>'
       && '<div class="card">'
       && '<div class="cardTitle">Provider</div>'
       && '<div class="cardValue">'
-      && 'ZLLM_DEEPSEEK<br><span class="ok">llm_client 702</span>'
+      && 'AstrBot'
       && '</div>'
       && '</div>'
       && '<div class="card">'
@@ -894,7 +894,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '<div class="card">'
       && '<div class="cardTitle">Connection</div>'
       && '<div class="cardValue">'
-      && 'SAP<br>↓<br>llm_client<br>↓<br>GPUStack / DeepSeek'
+      && 'SAP<br>↓<br>AstrBot<br>↓<br>模型服务'
       && '</div>'
       && '</div>'
       && '<div class="card">'
