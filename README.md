@@ -12,7 +12,7 @@
 | 查看 DDIC、对象元数据及静态调用关系 | `READ_DDIC`、`GET_OBJECT_INFO`、`FIND_REFERENCES`、`GET_CALL_HIERARCHY` |
 | 预览实际授权表数据、执行直接输入或活动源码中的受支持 SELECT | `READ_TABLE_DATA` |
 | 读取订单长文本和指定接口日志消息 | `READ_BUSINESS_TEXT` |
-| 查 SAP 标准业务规则、操作前提和指定的 SAP Help 章节 | `SEARCH_SAP_DOCS` |
+| 搜索枫竹丹青的 SAP 配置文章并读取正文和分页 | `READ_FENGINFO` |
 | 核对采购订单项目的基于收货发票校验标志和当前收货 | `READ_PO_IV` |
 | 查对象、包目录、活动源码、函数组和程序成员、程序文本、消息、经典屏幕、GUI Status 和语法 | `QUERY_ADT` |
 | 定位增强及其实现 | `FIND_ENHANCEMENT`、`GET_ENHANCEMENT_INFO` |
@@ -75,7 +75,7 @@
 
 `READ_BUSINESS_TEXT` 可按业务单号或完整 SAPscript 技术键读取销售订单及采购订单的抬头和项目长文本，以及生产订单的抬头和工序长文本。它也可从 `ZCOMLOG` 和 `ZSRMLOG` 读取指定日志的返回类型与消息。[查询示例](docs/BUSINESS_TEXT.md)
 
-`SEARCH_SAP_DOCS` 可在业务排查需要标准规则时查阅官方资料。SAP ERP 6.0 EHP8 的销售范围、创建销售订单的初始录入，以及基于收货的发票校验已有精选章节。命中时返回英文原句、中文释义、官方链接和覆盖范围。单据与配置仍由 ED1 的只读工具核对。其他已登记主题可经 AstrBot 查询。用户指定受支持的 SAP Help 链接时，始终按原链接和参数读取。资料版本未知时会注明，精确版本结论需要对应的正文证据。[文档服务配置](docs/INSTALL.md#配置-sap-help-查询)
+`READ_FENGINFO` 通过 AstrBot 搜索枫竹丹青的公开 SAP 配置文章，按实际阅读页引用正文。回执会注明第三方来源、版本未核实或分页不完整。当前系统的单据和配置仍由 SAP 只读工具核对。[知识检索配置](docs/INSTALL.md#启用-fenginfo-知识检索)
 
 `READ_PO_IV` 按订单和项目号在 ED1 核对采购订单显示权限、基于收货的发票校验标志及当前收货历史。已归档、不完整或无法解释的历史会标为证据不足。历史发票录入顺序需要该次实际凭证。
 

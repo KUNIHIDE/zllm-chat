@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 
 import httpx
 from astrbot.api.star import Context, Star
@@ -11,8 +12,13 @@ from openai import APIStatusError, APITimeoutError
 
 
 WEBHOOK_ID = "zllm-chat-model"
+KNOWLEDGE_ID = "zllm-chat-knowledge"
 MAX_REQUEST_BYTES = 8 * 1024 * 1024
 MAX_RESPONSE_BYTES = 1024 * 1024
+KNOWLEDGE_TOPICS = re.compile(
+    r"MRP ?组|MRP ?类型|工厂 ?MRP ?参数|MRP ?工厂|维护工厂MRP参数|MIGO ?增强"
+    r"|采购订单|销售订单|物料主数据|计划策略组|发票校验"
+)
 OPTIONS = {
     "temperature", "top_p", "max_tokens", "max_completion_tokens",
     "frequency_penalty", "presence_penalty", "stop", "seed",
@@ -61,14 +67,16 @@ def valid_tools(payload: dict) -> bool:
     )
 
 
-class SapModelWebhook(Platform):
-    def __init__(self, bridge, event_queue):
-        super().__init__({"id": WEBHOOK_ID, "unified_webhook_mode": True, "webhook_uuid": WEBHOOK_ID}, event_queue)
+class SapWebhook(Platform):
+    def __init__(self, bridge, event_queue, webhook_id, callback):
+        super().__init__({"id": webhook_id, "unified_webhook_mode": True, "webhook_uuid": webhook_id}, event_queue)
         self.bridge = bridge
+        self.webhook_id = webhook_id
+        self.callback = callback
         self.status = PlatformStatus.RUNNING
 
     def meta(self):
-        return PlatformMetadata(name=WEBHOOK_ID, id=WEBHOOK_ID, description="SAP model completion",
+        return PlatformMetadata(name=self.webhook_id, id=self.webhook_id, description="SAP internal webhook",
                                 support_streaming_message=False, support_proactive_message=False)
 
     async def run(self):
@@ -80,7 +88,7 @@ class SapModelWebhook(Platform):
         # 内网来源限制不依赖 SAP 用户名、模型凭据或转发头。
         if request.remote_addr not in self.bridge.config.get("allowed_clients", []):
             return error("NOT_AN_INTERNAL_CLIENT", 403)
-        return await self.bridge.complete(request)
+        return await self.callback(request)
 
 
 class ZllmChatBridge(Star):
@@ -88,19 +96,73 @@ class ZllmChatBridge(Star):
         super().__init__(context)
         self.config = config
         self.slots = asyncio.Semaphore(8)
-        self.webhook = None
+        self.knowledge_slots = asyncio.Semaphore(4)
+        self.webhooks = []
 
     async def initialize(self):
         manager = self.context.platform_manager
-        if any(p.config.get("webhook_uuid") == WEBHOOK_ID for p in manager.platform_insts):
+        if any(p.config.get("webhook_uuid") in {WEBHOOK_ID, KNOWLEDGE_ID} for p in manager.platform_insts):
             raise RuntimeError("Duplicate ZLLM_CHAT webhook ID")
-        self.webhook = SapModelWebhook(self, manager.event_queue)
-        manager.platform_insts.append(self.webhook)
+        self.webhooks = [
+            SapWebhook(self, manager.event_queue, WEBHOOK_ID, self.complete),
+            SapWebhook(self, manager.event_queue, KNOWLEDGE_ID, self.knowledge),
+        ]
+        manager.platform_insts.extend(self.webhooks)
 
     async def terminate(self):
         platforms = self.context.platform_manager.platform_insts
-        if self.webhook in platforms:
-            platforms.remove(self.webhook)
+        for webhook in self.webhooks:
+            if webhook in platforms:
+                platforms.remove(webhook)
+        self.webhooks.clear()
+
+    async def knowledge(self, request):
+        if (request.content_type or "").split(";", 1)[0] != "application/json":
+            return error("EXPECTED_JSON", 415)
+        length = request.headers.get("content-length", "")
+        if not length.isascii() or not length.isdecimal() or len(length) > 4:
+            return error("CONTENT_LENGTH_REQUIRED", 411)
+        if int(length) > 512:
+            return error("REQUEST_TOO_LARGE", 413)
+        raw = await request.get_data()
+        if len(raw) > 512:
+            return error("REQUEST_TOO_LARGE", 413)
+        try:
+            payload = json.loads(raw)
+        except (ValueError, RecursionError):
+            return error("INVALID_JSON", 400)
+        if not isinstance(payload, dict) or len(payload) != 1:
+            return error("INVALID_KNOWLEDGE_REQUEST", 400)
+        field, value = next(iter(payload.items()))
+        if not isinstance(value, str):
+            return error("INVALID_KNOWLEDGE_REQUEST", 400)
+        if field == "query" and (re.fullmatch(r"[A-X][A-Z0-9_]{1,19}", value) or KNOWLEDGE_TOPICS.fullmatch(value)):
+            name = "FENGINFO_SEARCH"
+        elif field == "url" and re.fullmatch(r"https://fenginfo[.]com/[1-9][0-9]{0,11}[.]html", value):
+            name = "FENGINFO_READ"
+        else:
+            return error("INVALID_KNOWLEDGE_REQUEST", 400)
+
+        tool = self.context.provider_manager.llm_tools.get_func(name)
+        if (tool is None or not tool.active or not callable(tool.handler)
+                or type(tool).__module__ != "data.plugins.astrbot_plugin_sap_knowledge.main"):
+            return error("FENGINFO_UNAVAILABLE", 503)
+        if self.knowledge_slots.locked():
+            return error("FENGINFO_BUSY", 429)
+        async with self.knowledge_slots:
+            try:
+                async with asyncio.timeout(40):
+                    raw_result = await tool.handler(None, **payload)
+                if not isinstance(raw_result, str) or len(raw_result.encode("utf-8")) > MAX_RESPONSE_BYTES:
+                    return error("INVALID_FENGINFO_RESPONSE", 502)
+                document = json.loads(raw_result)
+                if not isinstance(document, dict) or document.get("status") not in {"OK", "PARTIAL", "NO_MATCH", "ERROR"}:
+                    return error("INVALID_FENGINFO_RESPONSE", 502)
+                return json_response(document, headers={"Cache-Control": "no-store"})
+            except TimeoutError:
+                return error("FENGINFO_TIMEOUT", 504)
+            except Exception:
+                return error("FENGINFO_ERROR", 502)
 
     async def complete(self, request):
         if request.content_type is None or request.content_type.split(";", 1)[0] != "application/json":

@@ -17,7 +17,7 @@ ENDCLASS.
 
 CLASS zcl_ai_po_iv_scenario IMPLEMENTATION.
   METHOD routing.
-    text = `For a check limited to goods-receipt-based invoice verification on one purchase order item, use PO_IV_CHECK. Set docs_needed=true if asked for standard conditions. `
+    text = `For a check limited to goods-receipt-based invoice verification on one purchase order item, use PO_IV_CHECK. `
       && `PO_IV_CHECK covers the item flag, effective current receipts and whether those facts alone prove historical sequence. It does not cover an explicit invoice record investigation, transactions, or additional independent requests. `.
   ENDMETHOD.
 

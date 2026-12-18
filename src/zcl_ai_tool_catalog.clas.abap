@@ -34,7 +34,7 @@ CLASS zcl_ai_tool_catalog IMPLEMENTATION.
       ( NEW zcl_ai_tool_read_org_auth( ) )
       ( NEW zcl_ai_tool_read_user_auth( ) )
       ( NEW zcl_ai_tool_find_enhancement( ) )
-      ( NEW zcl_ai_tool_search_sap_docs( ) )
+      ( NEW zcl_ai_tool_fenginfo( ) )
       ( NEW zcl_ai_tool_read_po_iv( ) ) ).
   ENDMETHOD.
 

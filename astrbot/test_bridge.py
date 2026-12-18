@@ -10,10 +10,13 @@ from astrbot.dashboard.services.platform_service import PlatformService
 from fastapi import FastAPI
 from openai import AsyncOpenAI
 
-from astrbot_plugin_zllm_chat_bridge.main import MAX_REQUEST_BYTES, WEBHOOK_ID, ProviderOpenAIOfficial, ZllmChatBridge
+from astrbot_plugin_zllm_chat_bridge.main import (
+    KNOWLEDGE_ID, MAX_REQUEST_BYTES, WEBHOOK_ID, ProviderOpenAIOfficial, ZllmChatBridge,
+)
 
 
 PATH = f"/api/v1/webhooks/platforms/{WEBHOOK_ID}"
+KNOWLEDGE_PATH = f"/api/v1/webhooks/platforms/{KNOWLEDGE_ID}"
 BASE_URL = "https://model.example/v1"
 TOOL = {"type": "function", "function": {"name": "READ_DDIC", "parameters": {"type": "object"}}}
 CALL = {"id": "call_sample_7", "type": "function", "function": {"name": "READ_DDIC", "arguments": '{"name":"T000"}'}}
@@ -22,6 +25,8 @@ CALL = {"id": "call_sample_7", "type": "function", "function": {"name": "READ_DD
 class BridgeTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.sent = []
+        self.knowledge_calls = []
+        self.knowledge_tools = {}
         self.upstream_status = 200
         self.provider = object.__new__(ProviderOpenAIOfficial)
         self.provider.set_model("astrbot-selected-model")
@@ -32,7 +37,10 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.provider.client.close)
         self.context = object.__new__(Context)
         self.context.platform_manager = SimpleNamespace(platform_insts=[], event_queue=asyncio.Queue())
-        self.context.provider_manager = SimpleNamespace(inst_map={"sap-provider": self.provider})
+        self.context.provider_manager = SimpleNamespace(
+            inst_map={"sap-provider": self.provider},
+            llm_tools=SimpleNamespace(get_func=self.knowledge_tools.get),
+        )
         self.config = {"provider_id": "sap-provider", "approved_base_url": BASE_URL,
                        "allowed_clients": ["192.168.5.188"]}
         self.bridge = ZllmChatBridge(self.context, self.config)
@@ -134,4 +142,49 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reply.status_code, 413)
         await self.bridge.terminate()
         self.assertEqual(self.context.platform_manager.platform_insts, [])
+        self.assertEqual(self.sent, [])
+
+    def add_knowledge_tool(self, name, status):
+        tool_type = type("FengInfoTool", (SimpleNamespace,), {
+            "__module__": "data.plugins.astrbot_plugin_sap_knowledge.main",
+        })
+
+        async def handler(event, **kwargs):
+            self.assertIsNone(event)
+            self.knowledge_calls.append((name, kwargs))
+            return json.dumps({"status": status})
+
+        tool = tool_type(active=True, handler=handler)
+        self.knowledge_tools[name] = tool
+        return tool
+
+    async def test_knowledge_dispatches_to_fenginfo_without_model(self):
+        self.add_knowledge_tool("FENGINFO_SEARCH", "OK")
+        self.add_knowledge_tool("FENGINFO_READ", "PARTIAL")
+        article = "https://fenginfo.com/4214.html"
+        search = await self.http.post(KNOWLEDGE_PATH, json={"query": "OPPR"})
+        read = await self.http.post(KNOWLEDGE_PATH, json={"url": article})
+        self.assertEqual([search.status_code, read.status_code], [200, 200])
+        self.assertEqual([search.json()["status"], read.json()["status"]], ["OK", "PARTIAL"])
+        self.assertEqual(self.knowledge_calls, [
+            ("FENGINFO_SEARCH", {"query": "OPPR"}), ("FENGINFO_READ", {"url": article}),
+        ])
+        self.assertEqual(self.sent, [])
+
+    async def test_knowledge_rejects_unapproved_arguments_and_tool_ownership(self):
+        tool = self.add_knowledge_tool("FENGINFO_SEARCH", "OK")
+        for payload in (
+            {"query": "这个客户的销售订单没有发货"},
+            {"query": "ZMM020"},
+            {"url": "https://fenginfo.com/4214.html/2"},
+            {"url": "https://fenginfo.com.example/4214.html"},
+            {"query": "OPPR", "user": "operator"},
+        ):
+            reply = await self.http.post(KNOWLEDGE_PATH, json=payload)
+            self.assertEqual(reply.status_code, 400)
+        tool.active = False
+        self.assertEqual((await self.http.post(KNOWLEDGE_PATH, json={"query": "OPPR"})).status_code, 503)
+        self.knowledge_tools["FENGINFO_SEARCH"] = SimpleNamespace(active=True, handler=tool.handler)
+        self.assertEqual((await self.http.post(KNOWLEDGE_PATH, json={"query": "OPPR"})).status_code, 503)
+        self.assertEqual(self.knowledge_calls, [])
         self.assertEqual(self.sent, [])

@@ -13,6 +13,9 @@ CLASS zcl_ai_astrbot_client DEFINITION
     CLASS-METHODS complete_image IMPORTING body TYPE string
       RETURNING VALUE(result) TYPE zif_llm_http_client_wrapper=>response
       RAISING zcx_llm_validation zcx_llm_authorization zcx_llm_http_error.
+    CLASS-METHODS fetch_knowledge IMPORTING body TYPE string
+      RETURNING VALUE(result) TYPE zif_llm_http_client_wrapper=>response
+      RAISING zcx_llm_validation zcx_llm_authorization zcx_llm_http_error.
     METHODS constructor
       IMPORTING client_config TYPE zllm_clnt_config provider_config TYPE zllm_providers
       RAISING zcx_llm_validation zcx_llm_authorization.
@@ -79,5 +82,16 @@ CLASS zcl_ai_astrbot_client IMPLEMENTATION.
     configured ?= zcl_llm_factory=>get_client_int( model_id ).
     configured->client->set_url( configured->get_chat_endpoint( ) ).
     result = configured->client->communicate( request = body session_id = configured->id msg = 1 ).
+  ENDMETHOD.
+
+  METHOD fetch_knowledge.
+    check_route( ).
+    DATA configured TYPE REF TO zcl_ai_astrbot_client.
+    configured ?= zcl_llm_factory=>get_client_int( model_id ).
+    DATA http TYPE REF TO zif_llm_http_client_wrapper.
+    CREATE OBJECT http TYPE lcl_astrbot_http
+      EXPORTING destination = configured->provider_config-rfc_destination.
+    http->set_url( '/api/v1/webhooks/platforms/zllm-chat-knowledge' ).
+    result = http->communicate( request = body session_id = configured->id msg = 1 ).
   ENDMETHOD.
 ENDCLASS.
