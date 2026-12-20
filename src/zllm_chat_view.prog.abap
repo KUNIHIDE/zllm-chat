@@ -103,6 +103,7 @@ CLASS lcl_chat_view DEFINITION FINAL CREATE PRIVATE.
     CLASS-METHODS font_styles IMPORTING iv_styles TYPE string RETURNING VALUE(rv_css) TYPE string.
     CLASS-METHODS font_script RETURNING VALUE(rv_html) TYPE string.
     CLASS-METHODS reply_markdown_script RETURNING VALUE(rv_html) TYPE string.
+    CLASS-METHODS evidence_answer IMPORTING content TYPE string RETURNING VALUE(rv_html) TYPE string.
     CLASS-METHODS reply_inline_script RETURNING VALUE(rv_html) TYPE string.
     CLASS-METHODS reply_table_script RETURNING VALUE(rv_html) TYPE string.
     CLASS-METHODS page_header IMPORTING iv_font_scale TYPE i iv_deep_mode TYPE abap_bool
@@ -193,6 +194,10 @@ CLASS lcl_chat_view IMPLEMENTATION.
     IF is_history-skills-mode IS INITIAL.
       lv_pager = history_navigation( ls_range ).
       lv_chat_body = history( it_messages = it_messages is_range = ls_range it_run_logs = is_history-run_logs ).
+      IF is_history-show_live_run = abap_true AND it_messages IS NOT INITIAL.
+        lv_chat_body = lv_chat_body && '<div id="chatLiveRun">'
+          && execution_panel( is_run = is_history-live_run iv_live = abap_true iv_status = iv_status ) && '</div>'.
+      ENDIF.
     ELSE.
       lv_chat_body = skill_content( is_history-skills ).
       lv_scroll_page = 1.
@@ -707,6 +712,11 @@ CLASS lcl_chat_view IMPLEMENTATION.
             FIND REGEX '。查询返回 [1-9][0-9]* 行。' IN <message>-content.
             IF sy-subrc <> 0. CONTINUE. ENDIF.
           ENDIF.
+          IF <message>-name = lcl_chat_evidence=>message_name.
+            lv_turn_html = lv_turn_html && '<div class="msg msgAi"><div class="role">模型</div>'
+              && '<div class="bubble bubbleAi">' && evidence_answer( <message>-content ) && '</div></div>'.
+            CONTINUE.
+          ENDIF.
           " 先让 PRE 保护模型原文的缩进，再按 Markdown 排版。SPAN 保留正文开头的换行。
           " 换行用字符引用穿过 HTML Viewer 的固定宽度传输行，与源码行号无关。
           lv_content = escape_text( iv_text = <message>-content iv_line_break = '&#10;' ).
@@ -732,6 +742,44 @@ CLASS lcl_chat_view IMPLEMENTATION.
       rv_html = '<div class="empty" id="chatEmpty"><div>请输入问题开始对话。</div>'
         && '<div>也可以从导航选择快捷操作，填写程序名或错误描述。</div></div>'.
     ENDIF.
+  ENDMETHOD.
+
+  METHOD evidence_answer.
+    DATA(answer) = VALUE lcl_chat_evidence=>ty_answer( ).
+    TRY.
+        zcl_llm_common=>from_json( EXPORTING json = content CHANGING data = answer ).
+      CATCH cx_root.
+        rv_html = '<div>无法显示这条答复的证据。</div>'.
+        RETURN.
+    ENDTRY.
+    rv_html = '<div class="evidenceAnswer">'.
+    IF answer-boundary IS NOT INITIAL.
+      rv_html = rv_html && '<p>' && escape_text( answer-boundary ) && '</p>'.
+    ENDIF.
+    IF answer-notice IS NOT INITIAL.
+      rv_html = rv_html && '<p>' && escape_text( answer-notice ) && '</p>'.
+    ENDIF.
+    DATA(position) = 0.
+    LOOP AT answer-items INTO DATA(item).
+      ADD 1 TO position.
+      rv_html = rv_html && '<div class="evidenceClaim"><span class="evidenceKind">'
+        && escape_text( lcl_chat_evidence=>label( item-kind ) ) && '</span> '
+        && escape_text( item-text ).
+      DATA(reference) = 0.
+      LOOP AT item-receipts INTO DATA(card).
+        ADD 1 TO reference.
+        DATA(key) = escape( val = |evidence-{ card-call_id }-{ position }-{ reference }|
+                            format = cl_abap_format=>e_html_attr ).
+        DATA(title) = |{ card-tool } { card-location }|.
+        rv_html = rv_html && '<div class="evidenceReference">'
+          && |<button type="button" class="toolToggle" data-detail-key="{ key }" aria-expanded="false"|
+          && | onclick="return toggleToolDetails(this)">查看证据 · { escape_text( title ) }</button>|
+          && '<div class="toolDetails" style="display:none" aria-hidden="true"><pre>'
+          && escape_text( iv_text = card-excerpt iv_line_break = '&#10;' ) && '</pre></div></div>'.
+      ENDLOOP.
+      rv_html = rv_html && '</div>'.
+    ENDLOOP.
+    rv_html = rv_html && '</div>'.
   ENDMETHOD.
 
   METHOD execution_panel.
@@ -1111,6 +1159,12 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '.toolChain button:before{content:"+";display:inline-block;width:1em;}'
       && '.toolChain button[aria-expanded="true"]:before{content:"−";}'
       && '.toolDetails{margin:6px 0 0;overflow:auto;max-height:24em;max-width:64em;}'
+      && '.evidenceClaim{border-top:1px solid #dbe5ef;padding:8px 0;white-space:normal;}'
+      && '.evidenceClaim:first-child{border-top:0;}'
+      && '.evidenceKind{font-weight:bold;color:#174687;}'
+      && '.evidenceReference{margin:5px 0 0 0;}'
+      && '.evidenceReference button{font-size:.9em;}'
+      && '.evidenceReference pre{margin:0;white-space:pre-wrap;word-wrap:break-word;font-size:.9em;}'
       && '.toolRound{margin:0 0 8px;border:1px solid #d8e2ee;background:#fff;}'
       && '.toolRoundTitle{padding:5px 10px;background:#edf2f8;color:#344e6b;font-weight:bold;font-size:12px;}'
       && '.toolCall{padding:7px 10px;}.toolCall+.toolCall{border-top:1px solid #e8edf3;}'

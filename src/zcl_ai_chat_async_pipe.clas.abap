@@ -16,6 +16,8 @@ CLASS zcl_ai_chat_async_pipe DEFINITION PUBLIC FINAL CREATE PRIVATE.
            BEGIN OF ty_request,
              prompt TYPE string,
              resume_of_request TYPE sysuuid_c32,
+             conversation_id TYPE sysuuid_c32,
+             finish_from_checkpoint TYPE abap_bool,
              image_mime TYPE string,
              image_context TYPE string,
              snapshot_json TYPE string,
@@ -33,6 +35,7 @@ CLASS zcl_ai_chat_async_pipe DEFINITION PUBLIC FINAL CREATE PRIVATE.
              image_consumed TYPE abap_bool,
              paused TYPE abap_bool,
              deep_recoverable TYPE abap_bool,
+             deep_checkpoint TYPE abap_bool,
            END OF ty_result,
            BEGIN OF ty_deep_step,
              id TYPE string,
@@ -60,7 +63,16 @@ CLASS zcl_ai_chat_async_pipe DEFINITION PUBLIC FINAL CREATE PRIVATE.
              reconnected TYPE abap_bool,
              progress TYPE ty_progress,
            END OF ty_run_log,
-           ty_run_logs TYPE SORTED TABLE OF ty_run_log WITH UNIQUE KEY question.
+           ty_run_logs TYPE SORTED TABLE OF ty_run_log WITH UNIQUE KEY question,
+           BEGIN OF ty_deep_link,
+             task_id TYPE sysuuid_c32,
+             prompt TYPE string,
+             revision TYPE i,
+             state TYPE c LENGTH 1,
+             updated_at TYPE timestampl,
+             progress TYPE ty_progress,
+             reply TYPE ty_result,
+           END OF ty_deep_link.
 
     CLASS-METHODS encode_request IMPORTING request TYPE ty_request RETURNING VALUE(payload) TYPE xstring.
     CLASS-METHODS decode_request IMPORTING payload TYPE xstring RETURNING VALUE(request) TYPE ty_request.
@@ -74,8 +86,10 @@ CLASS zcl_ai_chat_async_pipe DEFINITION PUBLIC FINAL CREATE PRIVATE.
     CLASS-METHODS read_progress IMPORTING request_id TYPE sysuuid_c32 RETURNING VALUE(progress) TYPE ty_progress.
     CLASS-METHODS clear_progress IMPORTING request_id TYPE sysuuid_c32.
     CLASS-METHODS seal_skill_snapshot IMPORTING request_id TYPE sysuuid_c32 skill_snapshot_json TYPE string snapshot_json TYPE string OPTIONAL
+                                     binding TYPE string OPTIONAL
                                      RETURNING VALUE(valid) TYPE abap_bool.
     CLASS-METHODS consume_skill_snapshot IMPORTING request_id TYPE sysuuid_c32 skill_snapshot_json TYPE string snapshot_json TYPE string OPTIONAL
+                                        binding TYPE string OPTIONAL
                                         RETURNING VALUE(valid) TYPE abap_bool.
     CLASS-METHODS clear_skill_snapshot IMPORTING request_id TYPE sysuuid_c32.
     CLASS-METHODS lock_checkpoint IMPORTING request_id TYPE sysuuid_c32 RETURNING VALUE(locked) TYPE abap_bool.
@@ -87,6 +101,15 @@ CLASS zcl_ai_chat_async_pipe DEFINITION PUBLIC FINAL CREATE PRIVATE.
     CLASS-METHODS save_deep_step IMPORTING request_id TYPE sysuuid_c32 step TYPE ty_deep_step
       RETURNING VALUE(saved) TYPE abap_bool.
     CLASS-METHODS load_deep_step IMPORTING request_id TYPE sysuuid_c32 RETURNING VALUE(step) TYPE ty_deep_step.
+    CLASS-METHODS deep_binding IMPORTING request TYPE ty_request RETURNING VALUE(binding) TYPE string.
+    CLASS-METHODS lock_deep_link IMPORTING conversation_id TYPE sysuuid_c32 RETURNING VALUE(locked) TYPE abap_bool.
+    CLASS-METHODS unlock_deep_link IMPORTING conversation_id TYPE sysuuid_c32.
+    CLASS-METHODS read_deep_link IMPORTING conversation_id TYPE sysuuid_c32 RETURNING VALUE(link) TYPE ty_deep_link.
+    CLASS-METHODS write_deep_link IMPORTING conversation_id TYPE sysuuid_c32 link TYPE ty_deep_link
+      RETURNING VALUE(saved) TYPE abap_bool RAISING cx_sy_open_sql_db.
+    CLASS-METHODS delete_deep_link IMPORTING conversation_id TYPE sysuuid_c32 RAISING cx_sy_open_sql_db.
+    CLASS-METHODS linked_conversation IMPORTING task_id TYPE sysuuid_c32 RETURNING VALUE(conversation_id) TYPE sysuuid_c32.
+    CLASS-METHODS queued_deep_link IMPORTING link TYPE ty_deep_link RETURNING VALUE(queued) TYPE abap_bool.
     CLASS-METHODS set_worker_context.
     CLASS-METHODS effective_tcode RETURNING VALUE(result) TYPE sy-tcode.
 
@@ -103,6 +126,7 @@ CLASS zcl_ai_chat_async_pipe DEFINITION PUBLIC FINAL CREATE PRIVATE.
     CONSTANTS gc_checkpoint_ttl TYPE i VALUE 86400.
     CONSTANTS gc_checkpoint_format TYPE i VALUE 1.
     CONSTANTS gc_checkpoint_size TYPE i VALUE 2097152.
+    CONSTANTS gc_queued_seconds TYPE i VALUE 30.
     CLASS-METHODS checkpoint_cutoff RETURNING VALUE(cutoff) TYPE timestampl.
 ENDCLASS.
 
@@ -223,6 +247,7 @@ CLASS zcl_ai_chat_async_pipe IMPLEMENTATION.
     DATA row TYPE zllm_chat_hist.
     TRY.
         DATA(sealed_text) = |{ strlen( skill_snapshot_json ) }:{ skill_snapshot_json }{ snapshot_json }|.
+        IF binding IS NOT INITIAL. sealed_text = |{ strlen( binding ) }:{ binding }{ sealed_text }|. ENDIF.
         cl_abap_message_digest=>calculate_hash_for_char( EXPORTING if_algorithm = 'SHA256' if_data = sealed_text
           IMPORTING ef_hashstring = seal-digest ).
         CHECK seal-digest IS NOT INITIAL.
@@ -249,6 +274,7 @@ CLASS zcl_ai_chat_async_pipe IMPLEMENTATION.
         DATA(age) = cl_abap_tstmp=>subtract( tstmp1 = now tstmp2 = seal-created_at ).
         CHECK age BETWEEN 0 AND 600.
         DATA(sealed_text) = |{ strlen( skill_snapshot_json ) }:{ skill_snapshot_json }{ snapshot_json }|.
+        IF binding IS NOT INITIAL. sealed_text = |{ strlen( binding ) }:{ binding }{ sealed_text }|. ENDIF.
         cl_abap_message_digest=>calculate_hash_for_char( EXPORTING if_algorithm = 'SHA256' if_data = sealed_text
           IMPORTING ef_hashstring = digest ).
         CHECK digest = seal-digest.
@@ -370,6 +396,71 @@ CLASS zcl_ai_chat_async_pipe IMPLEMENTATION.
       CATCH cx_root.
         CLEAR step.
     ENDTRY.
+  ENDMETHOD.
+
+  METHOD deep_binding.
+    CHECK request-conversation_id IS NOT INITIAL.
+    binding = |{ request-conversation_id }/{ request-resume_of_request }/{ request-finish_from_checkpoint }|.
+  ENDMETHOD.
+
+  METHOD lock_deep_link.
+    CHECK valid_request_id( conversation_id ) = abap_true.
+    CALL FUNCTION 'ENQUEUE_EZLLM_CHAT_OWNER'
+      EXPORTING mandt = sy-mandt relid = 'DX' owner = sy-uname conv_id = conversation_id _scope = '1'
+      EXCEPTIONS foreign_lock = 1 system_failure = 2 OTHERS = 3.
+    locked = boolc( sy-subrc = 0 ).
+  ENDMETHOD.
+
+  METHOD unlock_deep_link.
+    CHECK valid_request_id( conversation_id ) = abap_true.
+    CALL FUNCTION 'DEQUEUE_EZLLM_CHAT_OWNER'
+      EXPORTING mandt = sy-mandt relid = 'DX' owner = sy-uname conv_id = conversation_id _scope = '1' _synchron = abap_true.
+  ENDMETHOD.
+
+  METHOD read_deep_link.
+    CHECK valid_request_id( conversation_id ) = abap_true.
+    DATA(key) = VALUE ty_key( owner = sy-uname conv_id = conversation_id ).
+    TRY.
+        IMPORT link = link FROM DATABASE zllm_chat_hist(dx) ID key.
+        IF sy-subrc <> 0 OR valid_request_id( link-task_id ) = abap_false. CLEAR link. ENDIF.
+      CATCH cx_root.
+        CLEAR link.
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD write_deep_link.
+    CHECK valid_request_id( conversation_id ) = abap_true AND valid_request_id( link-task_id ) = abap_true.
+    DATA(key) = VALUE ty_key( owner = sy-uname conv_id = conversation_id ).
+    DATA(row) = VALUE zllm_chat_hist( title = link-task_id revision = link-revision ).
+    DATA(entry) = link.
+    GET TIME STAMP FIELD entry-updated_at.
+    row-updated_at = entry-updated_at.
+    EXPORT link = entry TO DATABASE zllm_chat_hist(dx) FROM row ID key COMPRESSION ON.
+    saved = boolc( sy-subrc = 0 ).
+  ENDMETHOD.
+
+  METHOD delete_deep_link.
+    CHECK valid_request_id( conversation_id ) = abap_true.
+    DATA(key) = VALUE ty_key( owner = sy-uname conv_id = conversation_id ).
+    DELETE FROM DATABASE zllm_chat_hist(dx) ID key.
+  ENDMETHOD.
+
+  METHOD linked_conversation.
+    CHECK valid_request_id( task_id ) = abap_true.
+    DATA(task_title) = CONV zllm_chat_hist-title( task_id ).
+    TRY.
+        SELECT SINGLE conv_id FROM zllm_chat_hist INTO conversation_id
+          WHERE relid = 'DX' AND owner = sy-uname AND title = task_title AND srtf2 = 0.
+      CATCH cx_sy_open_sql_db.
+        CLEAR conversation_id.
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD queued_deep_link.
+    CHECK link-state = 'Q' AND link-updated_at IS NOT INITIAL.
+    DATA now TYPE timestampl.
+    GET TIME STAMP FIELD now.
+    queued = boolc( cl_abap_tstmp=>subtract( tstmp1 = now tstmp2 = link-updated_at ) < gc_queued_seconds ).
   ENDMETHOD.
 
   METHOD set_worker_context.

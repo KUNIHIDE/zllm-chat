@@ -13,10 +13,11 @@ CLASS zcl_ai_tool_replay_sql IMPLEMENTATION.
     result-type = zif_llm_tool=>type_function.
     result-description = 'Read-only sample diagnostics tied to an active SELECT, never free-form SQL or report execution. '
       && 'PLAN validates its physical source and lists required bindings. REPLAY probes authorized sample keys in the current client. '
+      && 'STOCK_FLOW diagnoses one current ZMM020 MCHB/ZCHB batch or MARD non-batch row, including downstream filters and the output table. '
       && 'TRACE lists static ABAP candidates. COMPARE contrasts supplied historical evidence. SIMULATE only applies typed what-if rules in memory.'.
     result-parameters-data_desc ?= cl_abap_typedescr=>describe_by_data( input ).
     desc-fieldname = 'mode'.
-    desc-description = 'PLAN, REPLAY, TRACE, COMPARE, or SIMULATE. Start with PLAN when bindings are uncertain.'.
+    desc-description = 'PLAN, REPLAY, STOCK_FLOW, TRACE, COMPARE, or SIMULATE. For current ZMM020 output diagnostics use STOCK_FLOW. Use PLAN if bindings are uncertain.'.
     APPEND desc TO result-parameters-descriptions.
     desc-fieldname = 'object_type'.
     desc-description = 'Exact physical PROG, INCL, or qualified METH. SIMULATE has no source requirement.'.
@@ -37,7 +38,11 @@ CLASS zcl_ai_tool_replay_sql IMPLEMENTATION.
     desc-description = 'Maximum returned sample rows, 1 to 20. 0 selects 5. Truncated evidence is incomplete.'.
     APPEND desc TO result-parameters-descriptions.
     desc-fieldname = 'screen_inputs'.
-    desc-description = 'Selection-screen inputs for evidence. They do not set SQL host values.'.
+    desc-description = 'For STOCK_FLOW, matching screen keys and confirmed post-query ranges. Material group and type support one I/EQ. '
+      && 'Unconfirmed or unsupported batch characteristic ranges stop the downstream replay. Never sets SQL bindings.'.
+    APPEND desc TO result-parameters-descriptions.
+    desc-fieldname = 'stock_other_filters_empty'.
+    desc-description = 'STOCK_FLOW only. True only if the user explicitly confirmed all other post-query filters empty for this current sample. Unconfirmed filters stop evaluation.'.
     APPEND desc TO result-parameters-descriptions.
     desc-fieldname = 'sql_bindings'.
     desc-description = 'Exact host names, format INTERNAL or EXTERNAL, and typed range entries with sign, option, low, high. '
@@ -48,7 +53,8 @@ CLASS zcl_ai_tool_replay_sql IMPLEMENTATION.
     APPEND desc TO result-parameters-descriptions.
     desc-fieldname = 'sample_key'.
     desc-description = 'Separate bounded sample key. Use the DDIC column names from required_keys, not SQL host names. '
-      && 'Forward original display values as EXTERNAL without manual padding. Leave this empty for FAE.'.
+      && 'For batch STOCK_FLOW include MATNR, WERKS, LGORT and CHARG even when the actual S_CHARG range is confirmed empty. '
+      && 'Forward display values as EXTERNAL without padding. Leave empty for FAE.'.
     APPEND desc TO result-parameters-descriptions.
     desc-fieldname = 'driver_supplied'.
     desc-description = 'True only when FAE driver content is supplied. True plus empty driver_rows diagnoses an empty driver without scanning.'.
@@ -57,8 +63,9 @@ CLASS zcl_ai_tool_replay_sql IMPLEMENTATION.
     desc-description = 'At most eight explicitly supplied FAE rows. Each has a key label and cells with name, value, format.'.
     APPEND desc TO result-parameters-descriptions.
     desc-fieldname = 'observations'.
-    desc-description = 'A single observation for COMPARE, empty otherwise. Supply run ID, UTC ISO 8601 time, fingerprints, system_id, client, actor, row count and optional events. '
-      && 'For one observed row, set quantity_field to a projected field and include its quantity in SELECT_RESULT.'.
+    desc-description = 'A single observation for COMPARE, empty otherwise. Supply run ID, UTC ISO 8601 time, fingerprints, system_id, client, actor, row count and events. '
+      && 'ZMM020_SINGLE_RUN requires an explicit user observation block. It compares recorded checkpoints without querying current inventory. '
+      && 'Never infer observation fields from source or replay results.'.
     APPEND desc TO result-parameters-descriptions.
     desc-fieldname = 'simulation_rows'.
     desc-description = 'SIMULATE uses only these supplied local rows. Up to 20 rows with cells.'.

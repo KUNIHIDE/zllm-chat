@@ -1,5 +1,6 @@
 CLASS zcl_ai_sql_replay DEFINITION PUBLIC FINAL CREATE PUBLIC.
   PUBLIC SECTION.
+    CONSTANTS stock_observation_scope TYPE string VALUE 'ZMM020_SINGLE_RUN'.
     TYPES: BEGIN OF ty_value,
              name TYPE string, value TYPE string, format TYPE string,
            END OF ty_value,
@@ -20,6 +21,7 @@ CLASS zcl_ai_sql_replay DEFINITION PUBLIC FINAL CREATE PUBLIC.
            ty_rows TYPE STANDARD TABLE OF ty_row WITH EMPTY KEY,
            BEGIN OF ty_runtime_event,
              physical_line TYPE i, event TYPE string, row_count TYPE i, quantity TYPE string,
+             run_id TYPE string, stock_value TYPE string, stock_presence TYPE string,
            END OF ty_runtime_event,
            ty_runtime_events TYPE STANDARD TABLE OF ty_runtime_event WITH EMPTY KEY,
            BEGIN OF ty_observed,
@@ -27,6 +29,7 @@ CLASS zcl_ai_sql_replay DEFINITION PUBLIC FINAL CREATE PUBLIC.
              captured_utc TYPE string, source_sha256 TYPE string,
              input_sha256 TYPE string, row_count TYPE i, truncated TYPE abap_bool,
              quantity_field TYPE string,
+             scope TYPE string, origin TYPE string,
              events TYPE ty_runtime_events,
            END OF ty_observed,
            ty_observations TYPE STANDARD TABLE OF ty_observed WITH EMPTY KEY,
@@ -41,7 +44,14 @@ CLASS zcl_ai_sql_replay DEFINITION PUBLIC FINAL CREATE PUBLIC.
              screen_inputs TYPE ty_bindings, sql_bindings TYPE ty_bindings,
              sample_key TYPE ty_values, driver_rows TYPE ty_rows, driver_supplied TYPE abap_bool,
              observations TYPE ty_observations, simulation_rows TYPE ty_rows, rules TYPE ty_rules,
+             stock_other_filters_empty TYPE abap_bool,
            END OF ty_input,
+           BEGIN OF ty_stock_stage,
+             step TYPE string, state TYPE string, line TYPE i, action_line TYPE i,
+             before_rows TYPE i, after_rows TYPE i,
+             observed TYPE string, condition TYPE string, source_excerpt TYPE string,
+           END OF ty_stock_stage,
+           ty_stock_stages TYPE STANDARD TABLE OF ty_stock_stage WITH EMPTY KEY,
            BEGIN OF ty_condition,
              stage TYPE string, source_table TYPE string, field_name TYPE string, operator TYPE string,
              value_kind TYPE string, reference TYPE string, normalized_actual TYPE string, matched TYPE abap_bool,
@@ -70,6 +80,12 @@ CLASS zcl_ai_sql_replay DEFINITION PUBLIC FINAL CREATE PUBLIC.
              first_reported_row_change TYPE ty_runtime_event,
              first_reported_qty_change TYPE ty_runtime_event,
              reported_events TYPE ty_runtime_events,
+             observed_from TYPE ty_runtime_event, observed_to TYPE ty_runtime_event,
+             observed_action_line TYPE i, observed_missing TYPE string_table, observed_source TYPE string,
+             observed_run_id TYPE string, observed_origin TYPE string, observed_captured_utc TYPE string,
+             stock_outcome TYPE string, stock_stages TYPE ty_stock_stages,
+             first_stock_loss TYPE ty_stock_stage, stock_quantity TYPE string, stock_unit TYPE meins,
+             stock_path TYPE string,
              notes TYPE string_table,
            END OF ty_result.
     METHODS execute IMPORTING input TYPE ty_input RETURNING VALUE(result) TYPE ty_result.
@@ -112,6 +128,7 @@ CLASS zcl_ai_sql_replay DEFINITION PUBLIC FINAL CREATE PUBLIC.
     DATA request TYPE ty_input.
     DATA answer TYPE ty_result.
     DATA wildcard TYPE abap_bool.
+    DATA stock_source TYPE string_table.
     DATA fingerprint_rows TYPE SORTED TABLE OF string WITH UNIQUE KEY table_line.
     METHODS parse IMPORTING source_text TYPE string.
     METHODS load_source.
@@ -140,6 +157,17 @@ CLASS zcl_ai_sql_replay DEFINITION PUBLIC FINAL CREATE PUBLIC.
       RETURNING VALUE(ref) TYPE REF TO data.
     METHODS key_profile IMPORTING tab TYPE tabname RETURNING VALUE(keys) TYPE string_table.
     METHODS source_permitted RETURNING VALUE(ok) TYPE abap_bool.
+    METHODS table_visible IMPORTING name TYPE tabname RETURNING VALUE(ok) TYPE abap_bool.
+    METHODS stock_replay.
+    METHODS batch_stock_replay.
+    METHODS batch_filter_names RETURNING VALUE(names) TYPE string_table.
+    METHODS stock_inputs CHANGING stock TYPE any.
+    METHODS stock_range_empty IMPORTING name TYPE string RETURNING VALUE(empty) TYPE abap_bool.
+    METHODS compare_stock_observation.
+    METHODS stock_stage IMPORTING step TYPE string state TYPE string line TYPE i action_line TYPE i DEFAULT 0
+      before_rows TYPE i DEFAULT 1 after_rows TYPE i DEFAULT 1 observed TYPE string condition TYPE string OPTIONAL.
+    METHODS stock_filter IMPORTING name TYPE string actual TYPE string line TYPE i delete_line TYPE i DEFAULT 0
+      RETURNING VALUE(passed) TYPE abap_bool.
     METHODS add_row IMPORTING left TYPE REF TO data right TYPE REF TO data.
     METHODS trace_flow IMPORTING root TYPE zcl_ai_repository=>ty_object_info end_line TYPE i.
     METHODS compare_observed.
@@ -151,7 +179,7 @@ ENDCLASS.
 CLASS zcl_ai_sql_replay IMPLEMENTATION.
   METHOD execute.
     CLEAR: words, pos, issue, sources, columns, where_atoms, join_atoms,
-           answer, wildcard, fingerprint_rows.
+           answer, wildcard, fingerprint_rows, stock_source.
     request = input.
     request-mode = to_upper( condense( request-mode ) ).
     answer-version = '2.1'.
@@ -167,9 +195,9 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
         ENDIF.
         IF request-mode IS INITIAL. request-mode = 'PLAN'. ENDIF.
         IF request-mode <> 'PLAN' AND request-mode <> 'REPLAY'
-            AND request-mode <> 'TRACE' AND request-mode <> 'COMPARE'.
+            AND request-mode <> 'TRACE' AND request-mode <> 'COMPARE' AND request-mode <> 'STOCK_FLOW'.
           answer-status = 'INVALID_INPUT'.
-          answer-message = 'Use PLAN, REPLAY, TRACE, COMPARE or SIMULATE.'.
+          answer-message = 'Use PLAN, REPLAY, TRACE, COMPARE, SIMULATE or STOCK_FLOW.'.
           result = answer. RETURN.
         ENDIF.
         IF request-mode = 'COMPARE' AND lines( request-observations ) <> 1.
@@ -177,6 +205,15 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
           answer-message = 'COMPARE 需要提供一条待对照的运行观测。'.
           result = answer. RETURN.
         ENDIF.
+        IF request-mode = 'COMPARE' AND request-observations[ 1 ]-scope IS NOT INITIAL
+            AND request-observations[ 1 ]-scope <> stock_observation_scope.
+          answer-status = 'INVALID_OBSERVATION'.
+          answer-message = '不支持该现场观测范围。'.
+          result = answer. RETURN.
+        ENDIF.
+        DATA single_run TYPE abap_bool.
+        single_run = boolc( request-mode = 'COMPARE' AND
+          line_exists( request-observations[ scope = stock_observation_scope ] ) ).
         IF request-line <= 0 OR request-column < 0 OR request-max_rows < 0 OR request-max_rows > max_output
             OR lines( request-sql_bindings ) > max_where OR lines( request-screen_inputs ) > max_where
             OR lines( request-sample_key ) > 8 OR lines( request-driver_rows ) > max_driver.
@@ -222,7 +259,18 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
           APPEND CONV string( source-name ) TO answer-source_tables.
         ENDLOOP.
         IF sources IS NOT INITIAL. answer-required_keys = key_profile( sources[ 1 ]-name ). ENDIF.
-        IF request-mode = 'TRACE'.
+        DATA: mard_flow TYPE abap_bool, batch_flow TYPE abap_bool.
+        mard_flow = boolc( answer-line = 903 AND lines( sources ) = 1
+          AND line_exists( answer-source_tables[ table_line = 'MARD' ] ) ).
+        batch_flow = boolc( answer-line = 752 AND answer-join_kind = 'INNER'
+          AND lines( sources ) = 2 AND line_exists( answer-source_tables[ table_line = 'MCHB' ] )
+          AND line_exists( answer-source_tables[ table_line = 'ZCHB' ] ) ).
+        IF ( request-mode = 'STOCK_FLOW' OR single_run = abap_true )
+          AND ( answer-program <> 'ZMMR020N' OR answer-physical_include <> 'ZMMR020N'
+            OR ( mard_flow = abap_false AND ( single_run = abap_true OR batch_flow = abap_false ) ) ).
+          answer-status = 'UNSUPPORTED_STOCK_FLOW'.
+          answer-message = '当前库存回放仅支持已核验的 MCHB/ZCHB 普通批次及 MARD 非批次路径。同次现场记录对照仅支持 MARD。'.
+        ELSEIF request-mode = 'TRACE'.
           trace_flow( root = context-root end_line = location-end_line ).
         ELSEIF request-mode <> 'PLAN'.
           IF source_permitted( ) = abap_false.
@@ -231,9 +279,19 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
           ELSE.
             verify_bindings( ).
             IF answer-status = 'OK'.
-              replay( ).
+              IF request-mode = 'STOCK_FLOW'.
+                IF batch_flow = abap_true.
+                  batch_stock_replay( ).
+                ELSE.
+                  stock_replay( ).
+                ENDIF.
+              ELSEIF single_run = abap_true.
+                compare_stock_observation( ).
+              ELSE.
+                replay( ).
+              ENDIF.
               " 只做语义诊断的空驱动没有当前数据，不能当作当前读取参与对照。
-              IF request-mode = 'COMPARE' AND answer-status = 'OK' AND answer-lookups > 0.
+              IF request-mode = 'COMPARE' AND single_run = abap_false AND answer-status = 'OK' AND answer-lookups > 0.
                 compare_observed( ).
               ENDIF.
               IF answer-status = 'OK' AND answer-lookups > 0 AND answer-evidence_kind = 'STATIC_SOURCE'.
@@ -243,7 +301,9 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
           ENDIF.
         ENDIF.
       CATCH cx_root.
-        CLEAR: answer-rows, answer-conditions.
+        CLEAR: answer-rows, answer-conditions, answer-stock_stages, answer-first_stock_loss, answer-stock_outcome,
+          answer-stock_quantity, answer-stock_unit, answer-stock_path, answer-observed_from, answer-observed_to, answer-observed_action_line,
+          answer-observed_missing, answer-observed_source.
         answer-status = 'DIAGNOSTIC_ERROR'.
         answer-message = '复演未完成，无法确认数据结果。'.
     ENDTRY.
@@ -801,19 +861,398 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
     READ REPORT 'ZMMR020N' INTO active_source STATE 'A'.
     CHECK sy-subrc = 0.
     CHECK hash( concat_lines_of( table = active_source sep = cl_abap_char_utilities=>newline ) ) = zmm020_source_hash.
-    DATA line_auth TYPE vimty_oc_type.
     LOOP AT sources INTO DATA(source).
-      DATA(keys) = key_profile( source-name ).
-      IF keys IS INITIAL. RETURN. ENDIF.
-      " 已有行级组织限制无法下推到固定样例读取时，不能仅凭表级权限放行。
-      CLEAR line_auth.
-      CALL FUNCTION 'VIEW_AUTHORITY_CHECK'
-        EXPORTING view_action = 'S' view_name = source-name
-        CHANGING org_crit_inst = line_auth
-        EXCEPTIONS OTHERS = 1.
-      IF sy-subrc <> 0 OR line_auth IS BOUND. RETURN. ENDIF.
+      IF key_profile( source-name ) IS INITIAL OR table_visible( source-name ) = abap_false. RETURN. ENDIF.
     ENDLOOP.
+    IF request-mode = 'STOCK_FLOW' OR line_exists( request-observations[ scope = stock_observation_scope ] ).
+      stock_source = active_source.
+    ENDIF.
     ok = abap_true.
+  ENDMETHOD.
+
+  METHOD table_visible.
+    " 无法落实表的行级组织限制时停止取数。
+    DATA line_auth TYPE vimty_oc_type.
+    CALL FUNCTION 'VIEW_AUTHORITY_CHECK'
+      EXPORTING view_action = 'S' view_name = name
+      CHANGING org_crit_inst = line_auth
+      EXCEPTIONS OTHERS = 1.
+    ok = boolc( sy-subrc = 0 AND line_auth IS NOT BOUND ).
+  ENDMETHOD.
+
+  METHOD stock_stage.
+    DATA(stage) = VALUE ty_stock_stage( step = step state = state line = line action_line = action_line
+      observed = observed condition = condition before_rows = before_rows
+      after_rows = COND #( WHEN state = 'UNKNOWN' THEN -1 ELSE after_rows ) ).
+    " 摘录必须来自同一次已核验指纹的活动报表。
+    IF state = 'DROPPED' OR step = 'INTO_IT_KUCUN_N' OR step = 'IT_OUTPUT_APPEND' OR step = 'IT_OUTPUT_FINAL'.
+      DATA(first_line) = COND i( WHEN step = 'INTO_IT_KUCUN_N' THEN 903 WHEN step = 'IT_OUTPUT_FINAL' THEN line - 4
+        ELSE nmax( val1 = 1 val2 = line - 1 ) ).
+      DATA(last_line) = COND i( WHEN step = 'INTO_IT_KUCUN_N' THEN 908 WHEN step = 'IT_OUTPUT_FINAL' THEN line
+        ELSE nmax( val1 = line val2 = action_line ) + 1 ).
+      DATA(excerpt) = VALUE string_table( ).
+      LOOP AT stock_source INTO DATA(code) FROM first_line TO last_line.
+        APPEND |{ sy-tabix } \| { code }| TO excerpt.
+      ENDLOOP.
+      stage-source_excerpt = concat_lines_of( table = excerpt sep = cl_abap_char_utilities=>newline ).
+    ENDIF.
+    APPEND stage TO answer-stock_stages.
+    CASE state.
+      WHEN 'DROPPED'.
+        IF answer-first_stock_loss IS INITIAL. answer-first_stock_loss = stage. ENDIF.
+        answer-stock_outcome = 'DROPPED'.
+      WHEN 'UNKNOWN'. answer-stock_outcome = 'INCOMPLETE'.
+    ENDCASE.
+  ENDMETHOD.
+
+  METHOD stock_range_empty.
+    READ TABLE request-screen_inputs WITH KEY name = name INTO DATA(filter).
+    IF sy-subrc = 0.
+      empty = boolc( filter-empty_range_supplied = abap_true AND filter-ranges IS INITIAL ).
+    ELSE.
+      empty = request-stock_other_filters_empty.
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD stock_filter.
+    READ TABLE request-screen_inputs WITH KEY name = name INTO DATA(filter).
+    IF sy-subrc <> 0.
+      IF request-stock_other_filters_empty = abap_true.
+        filter-empty_range_supplied = abap_true.
+      ELSE.
+        stock_stage( step = name line = line state = 'UNKNOWN'
+          observed = |需确认本次的 { name } 范围和值；空范围需要明确提供。| ).
+        RETURN.
+      ENDIF.
+    ENDIF.
+    IF filter-empty_range_supplied = abap_true AND filter-ranges IS INITIAL.
+      stock_stage( step = name line = line state = 'KEPT' observed = |值 [{ actual }]；范围为空| condition = name ).
+      passed = abap_true.
+      RETURN.
+    ENDIF.
+    IF ( name <> 'S_MATKL' AND name <> 'S_MTART' ) OR lines( filter-ranges ) <> 1
+      OR filter-empty_range_supplied = abap_true.
+      stock_stage( step = name line = line state = 'UNKNOWN'
+        observed = |该后处理范围暂不能回放。需取得 { name } 及该行通过此检查后的内表观测。| ).
+      RETURN.
+    ENDIF.
+    DATA(entry) = filter-ranges[ 1 ].
+    DATA(expected) = to_upper( entry-low ).
+    DATA(width) = COND i( WHEN name = 'S_MATKL' THEN 9 ELSE 4 ).
+    IF entry-sign <> 'I' OR entry-option <> 'EQ' OR entry-high IS NOT INITIAL
+      OR expected IS INITIAL OR strlen( expected ) > width OR expected CN 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-/'.
+      stock_stage( step = name line = line state = 'UNKNOWN'
+        observed = |{ name } 当前仅支持确认的空范围或单个 I/EQ 条件。| ).
+      RETURN.
+    ENDIF.
+    passed = boolc( actual = expected ).
+    stock_stage( step = name line = line action_line = COND #( WHEN passed = abap_false THEN delete_line ELSE 0 )
+      state = COND #( WHEN passed = abap_true THEN 'KEPT' ELSE 'DROPPED' )
+      after_rows = COND #( WHEN passed = abap_true THEN 1 ELSE 0 )
+      observed = |主数据值 [{ actual }]，筛选值 [{ expected }]| condition = |{ name } I/EQ| ).
+  ENDMETHOD.
+
+  METHOD stock_inputs.
+    DATA(profile) = answer-required_keys.
+    DATA(batch_characteristic_filters) = batch_filter_names( ).
+    IF lines( request-sample_key ) <> lines( profile ) OR request-driver_rows IS NOT INITIAL OR request-driver_supplied = abap_true
+      OR ( request-stock_other_filters_empty IS NOT INITIAL AND request-stock_other_filters_empty <> abap_true ).
+      answer-status = 'INVALID_SAMPLE'.
+      answer-message = '请按 required_keys 提供当前库存的单笔样例键。批次样例必须提供 CHARG。'.
+      RETURN.
+    ENDIF.
+    DATA names TYPE SORTED TABLE OF string WITH UNIQUE KEY table_line.
+    LOOP AT request-sample_key INTO DATA(key).
+      DATA(name) = to_upper( condense( key-name ) ).
+      IF NOT line_exists( profile[ table_line = name ] ). answer-status = 'INVALID_SAMPLE'. RETURN. ENDIF.
+      INSERT name INTO TABLE names.
+      IF sy-subrc <> 0. answer-status = 'INVALID_SAMPLE'. RETURN. ENDIF.
+      DATA(field) = VALUE ty_column( source_index = 1 field = name ).
+      DATA(key_value) = typed_value( column = field value = key-value format = to_upper( condense( key-format ) ) ).
+      IF key_value IS NOT BOUND. answer-status = 'INVALID_SAMPLE'. answer-message = issue. RETURN. ENDIF.
+      ASSIGN key_value->* TO FIELD-SYMBOL(<key_value>).
+      IF <key_value> IS INITIAL. answer-status = 'INVALID_SAMPLE'. RETURN. ENDIF.
+      DATA(binding) = request-sql_bindings[ name = |S_{ name }| ].
+      IF name <> 'CHARG' OR binding-empty_range_supplied <> abap_true.
+        DATA(values) = bound_values( VALUE #( kind = 'RANGE' left = field right = binding-name ) ).
+        IF lines( values ) <> 1 OR values[ 1 ]-sign <> 'I' OR values[ 1 ]-option <> 'EQ'
+          OR binding-ranges[ 1 ]-high IS NOT INITIAL.
+          answer-status = 'INVALID_BINDING'. answer-message = '键绑定须各为一个无高值的 I/EQ；批次范围可以明确为空。'. RETURN.
+        ENDIF.
+        DATA(checked_value) = values[ 1 ]-value.
+        ASSIGN checked_value->* TO FIELD-SYMBOL(<binding_value>).
+        IF <key_value> <> <binding_value>.
+          answer-status = 'INVALID_BINDING'. answer-message = '样例键与 SQL 中已填写的单值范围必须一致。'. RETURN.
+        ENDIF.
+      ENDIF.
+      ASSIGN COMPONENT name OF STRUCTURE stock TO FIELD-SYMBOL(<target>).
+      <target> = <key_value>.
+      APPEND VALUE #( name = name value = CONV string( <key_value> ) format = 'INTERNAL' ) TO answer-normalized_sample_key.
+    ENDLOOP.
+    CLEAR names.
+    LOOP AT request-screen_inputs ASSIGNING FIELD-SYMBOL(<filter>).
+      <filter>-name = to_upper( condense( <filter>-name ) ).
+      INSERT <filter>-name INTO TABLE names.
+      IF sy-subrc <> 0.
+        answer-status = 'INVALID_INPUT'. answer-message = '选择屏幕条件重复。'. RETURN.
+      ENDIF.
+      IF ( <filter>-empty_range_supplied IS NOT INITIAL AND <filter>-empty_range_supplied <> abap_true )
+         OR ( <filter>-empty_range_supplied = abap_true AND <filter>-ranges IS NOT INITIAL ).
+        answer-status = 'INVALID_INPUT'. answer-message = '空范围标志与已提供的选择条件不一致。'. RETURN.
+      ENDIF.
+      DATA screen_field TYPE string.
+      CLEAR screen_field.
+      IF <filter>-name CP 'S_*'. screen_field = <filter>-name+2. ENDIF.
+      IF line_exists( profile[ table_line = screen_field ] ).
+        IF screen_field = 'CHARG'.
+          DATA(sql_batch) = request-sql_bindings[ name = 'S_CHARG' ].
+          IF sql_batch-empty_range_supplied <> <filter>-empty_range_supplied.
+            answer-status = 'INVALID_BINDING'. answer-message = '屏幕批次与 SQL 批次范围不一致。'. RETURN.
+          ENDIF.
+          IF sql_batch-empty_range_supplied = abap_true. CONTINUE. ENDIF.
+        ENDIF.
+        IF lines( <filter>-ranges ) <> 1 OR <filter>-empty_range_supplied = abap_true.
+          answer-status = 'INVALID_BINDING'. answer-message = '选择屏幕主键只支持对应的单值。'. RETURN.
+        ENDIF.
+        DATA(screen_entry) = <filter>-ranges[ 1 ].
+        DATA(screen_value) = typed_value( column = VALUE #( source_index = 1 field = screen_field ) value = screen_entry-low
+          format = to_upper( condense( <filter>-format ) ) ).
+        ASSIGN COMPONENT screen_field OF STRUCTURE stock TO FIELD-SYMBOL(<screen_target>).
+        IF screen_value IS NOT BOUND OR screen_entry-sign <> 'I' OR screen_entry-option <> 'EQ' OR screen_entry-high IS NOT INITIAL.
+          answer-status = 'INVALID_BINDING'. answer-message = '选择屏幕主键必须是有效的单个 I/EQ。'. RETURN.
+        ENDIF.
+        ASSIGN screen_value->* TO FIELD-SYMBOL(<screen_value>).
+        IF <screen_value> <> <screen_target>.
+          answer-status = 'INVALID_BINDING'. answer-message = '选择屏幕主键与样例键或活动 SQL 绑定不一致。'. RETURN.
+        ENDIF.
+        CONTINUE.
+      ENDIF.
+      CASE <filter>-name.
+        WHEN 'S_CHARG'.
+          IF <filter>-empty_range_supplied <> abap_true.
+            answer-status = 'INVALID_INPUT'. answer-message = '非批次 MARD 路径要求批次范围为空。'. RETURN.
+          ENDIF.
+        WHEN 'S_MATKL' OR 'S_MTART' OR 'S_VBELN' OR 'S_LIFNR' OR 'S_KUNNR' OR 'S_UMWRK'.
+          " 这些范围在后处理时按源码顺序应用。
+        WHEN OTHERS.
+          IF answer-line <> 752 OR NOT line_exists( batch_characteristic_filters[ table_line = <filter>-name ] ).
+            answer-status = 'INVALID_INPUT'. answer-message = '选择屏幕条件不在此单笔库存回放范围。'. RETURN.
+          ENDIF.
+      ENDCASE.
+    ENDLOOP.
+    answer-screen_inputs = request-screen_inputs.
+    DATA(plant) = CONV werks_d( answer-normalized_sample_key[ name = 'WERKS' ]-value ).
+    AUTHORITY-CHECK OBJECT 'ZMM0' ID 'WERKS' FIELD plant.
+    IF sy-subrc <> 0. answer-status = 'AUTHORIZATION_DENIED'. RETURN. ENDIF.
+    DATA: BEGIN OF scope_inputs,
+            scope TYPE string, keys TYPE ty_values, filters TYPE ty_bindings, others_empty TYPE abap_bool,
+          END OF scope_inputs.
+    scope_inputs-scope = stock_observation_scope.
+    IF answer-line = 752. scope_inputs-scope = 'ZMM020_BATCH_STOCK'. ENDIF.
+    scope_inputs-keys = answer-normalized_sample_key.
+    SORT scope_inputs-keys BY name.
+    scope_inputs-filters = request-screen_inputs.
+    DELETE scope_inputs-filters WHERE name = 'S_MATNR' OR name = 'S_WERKS' OR name = 'S_LGORT'.
+    SORT scope_inputs-filters BY name.
+    scope_inputs-others_empty = request-stock_other_filters_empty.
+    answer-input_sha256 = hash( zcl_llm_common=>to_json( data = scope_inputs compress = abap_true ) ).
+    IF answer-input_sha256 IS INITIAL. answer-status = 'INPUT_FINGERPRINT_UNAVAILABLE'. ENDIF.
+  ENDMETHOD.
+
+  METHOD stock_replay.
+    answer-stock_path = 'NON_BATCH'.
+    APPEND '当前非批次分支样例回放，采用活动源码 703、747、897–900 的分支前提。未运行 ZMM020；不证明当次历史执行、其他库存来源或 ALV 显示。' TO answer-notes.
+    IF request-observations IS NOT INITIAL.
+      answer-status = 'INVALID_SAMPLE'. answer-message = '当前回放不接收历史观测。'. RETURN.
+    ENDIF.
+    DATA stock TYPE mard.
+    stock_inputs( CHANGING stock = stock ).
+    CHECK answer-status = 'OK'.
+    IF table_visible( 'MARC' ) = abap_false OR table_visible( 'MARA' ) = abap_false.
+      answer-status = 'AUTHORIZATION_DENIED'.
+      answer-message = '未能验证当前账号可读取该诊断所需的物料主数据。'.
+      RETURN.
+    ENDIF.
+
+    " 单次按同一业务键取库位数量、物料和工厂视图证据。不提交原报表。
+    DATA marc_material TYPE matnr.
+    DATA mara_material TYPE matnr.
+    DATA xchar TYPE marc-xchar.
+    DATA matkl TYPE mara-matkl.
+    DATA mtart TYPE mara-mtart.
+    SELECT SINGLE s~labst p~matnr p~xchar m~matnr m~matkl m~mtart m~meins
+      INTO (stock-labst,marc_material,xchar,mara_material,matkl,mtart,answer-stock_unit)
+      FROM mard AS s LEFT OUTER JOIN marc AS p ON p~matnr = s~matnr AND p~werks = s~werks
+                     LEFT OUTER JOIN mara AS m ON m~matnr = s~matnr
+      WHERE s~matnr = stock-matnr AND s~werks = stock-werks AND s~lgort = stock-lgort.
+    DATA found TYPE abap_bool.
+    found = boolc( sy-subrc = 0 ).
+    answer-lookups = 1.
+    answer-evidence_kind = 'CURRENT_READ_ONLY_SAMPLE'.
+    IF found = abap_false.
+      answer-outcome = 'KEY_NOT_FOUND'.
+      answer-stock_outcome = 'KEY_NOT_FOUND'.
+      stock_stage( step = 'MARD_KEY' state = 'NO_CANDIDATE' line = 903 before_rows = 0 after_rows = 0
+        observed = '当前 MARD 未命中此键。没有候选行可以检查 WHERE 和后处理。' ).
+      RETURN.
+    ENDIF.
+    answer-source_matches = 1.
+    answer-stock_quantity = |{ stock-labst STYLE = SIMPLE }|.
+    stock_stage( step = 'MARD_KEY' state = 'FOUND' line = 903
+      observed = |MARD-LABST={ answer-stock_quantity } { answer-stock_unit }| ).
+    DATA(row) = REF #( stock ).
+    IF evaluate( left = row right = VALUE #( ) driver = VALUE #( ) ) = abap_false.
+      answer-outcome = 'WHERE_MISMATCH'.
+      IF issue IS NOT INITIAL OR stock-labst <> 0.
+        stock_stage( step = 'MARD_WHERE' state = 'UNKNOWN' line = 905
+          observed = '未能将样例差异归到受支持的条件。' ).
+      ELSE.
+        stock_stage( step = 'MARD_WHERE' state = 'DROPPED' line = 908 after_rows = 0
+          observed = 'MARD-LABST=0' condition = 'MARD-LABST <> 0' ).
+      ENDIF.
+      RETURN.
+    ENDIF.
+    add_row( left = row right = VALUE #( ) ).
+    answer-after_rows = lines( answer-rows ).
+    answer-outcome = 'MATCH'.
+    stock_stage( step = 'INTO_IT_KUCUN_N' state = 'KEPT' line = 904
+      observed = |样例行通过 WHERE；MENGE={ answer-stock_quantity }| ).
+    IF marc_material IS INITIAL.
+      stock_stage( step = 'MARC_XCHAR' state = 'UNKNOWN' line = 1645
+        observed = '此物料和工厂未找到 MARC 视图。需要当次的主数据或程序变量值。' ).
+      RETURN.
+    ENDIF.
+    IF xchar = 'X'.
+      stock_stage( step = 'MARC_XCHAR' state = 'DROPPED' line = 1646 action_line = 1647 after_rows = 0
+        observed = 'MARC-XCHAR=X；当前行跳过，未进入添加到 IT_OUTPUT 的动作。' condition = 'L_XCHAR = X' ).
+      RETURN.
+    ENDIF.
+    stock_stage( step = 'MARC_XCHAR' state = 'KEPT' line = 1646 observed = |MARC-XCHAR=[{ xchar }]| ).
+    IF mara_material IS INITIAL.
+      stock_stage( step = 'MARA' state = 'UNKNOWN' line = 1642
+        observed = '当前未找到 MARA，无法确认报表工作区中的物料组、类型和单位。' ).
+      RETURN.
+    ENDIF.
+    CHECK stock_filter( name = 'S_MATKL' actual = CONV #( matkl ) line = 1655 delete_line = 1659 ) = abap_true.
+    CHECK stock_filter( name = 'S_MTART' actual = CONV #( mtart ) line = 1662 delete_line = 1664 ) = abap_true.
+    CHECK stock_filter( name = 'S_VBELN' actual = '' line = 1667 ) = abap_true.
+    CHECK stock_filter( name = 'S_LIFNR' actual = '' line = 1672 ) = abap_true.
+    CHECK stock_filter( name = 'S_KUNNR' actual = '' line = 1677 ) = abap_true.
+    CHECK stock_filter( name = 'S_UMWRK' actual = '' line = 1687 ) = abap_true.
+    stock_stage( step = 'IT_OUTPUT_APPEND' state = 'KEPT' line = 1827
+      observed = |该非批次样例可到达 IT_OUTPUT 追加位置；MENGE={ answer-stock_quantity } { answer-stock_unit }。| ).
+    answer-stock_outcome = 'REACHES_OUTPUT_APPEND'.
+  ENDMETHOD.
+
+  METHOD batch_filter_names.
+    names = VALUE #( ( `S_SJWJ` ) ( `S_SJBH` ) ( `S_WJ` ) ( `S_BH` ) ( `S_KD` ) ( `S_CD` ) ( `S_DZ` )
+      ( `S_CDI` ) ( `S_LH` ) ( `S_PHDL` ) ( `S_JTPH` ) ( `S_JHDH` ) ( `S_NI` ) ( `S_P` ) ( `S_C` ) ( `S_MO` ) ).
+  ENDMETHOD.
+
+  METHOD batch_stock_replay.
+    answer-stock_path = 'BATCH'.
+    APPEND '当前普通批次单行回放。采用 A_FLAG1/C_FLAG1 已开启的口径；范围为活动 752 行及此候选的后处理。' TO answer-notes.
+    APPEND '回放验证该行的筛选、数量和输出内表保留。未运行原报表、屏幕或附加描述与估价等赋值。' TO answer-notes.
+    IF request-observations IS NOT INITIAL.
+      answer-status = 'INVALID_SAMPLE'. answer-message = '当前回放不接收历史观测。'. RETURN.
+    ENDIF.
+    DATA stock TYPE mchb.
+    stock_inputs( CHANGING stock = stock ).
+    CHECK answer-status = 'OK'.
+    IF stock_range_empty( 'S_VBELN' ) <> abap_true.
+      stock_stage( step = 'BATCH_ENTRY' line = 750 before_rows = 0 state = 'UNKNOWN'
+        observed = '普通批次 SELECT 要求 S_VBELN 为空。范围未确认或不为空，当前入口不能用于这题。' ).
+      RETURN.
+    ENDIF.
+
+    " 复用活动 SELECT 的类型校验、JOIN 语义和精确授权键查询。
+    DATA(scope_digest) = answer-input_sha256.
+    CLEAR answer-normalized_sample_key.
+    replay( ).
+    CHECK answer-status = 'OK'.
+    answer-input_sha256 = hash( scope_digest && `:` && answer-input_sha256 ).
+    IF answer-input_sha256 IS INITIAL. answer-status = 'INPUT_FINGERPRINT_UNAVAILABLE'. RETURN. ENDIF.
+    IF answer-truncated = abap_true OR answer-source_matches > 1 OR answer-after_rows > 1.
+      stock_stage( step = 'BATCH_SELECT' line = 752 state = 'UNKNOWN'
+        observed = '此键未得到唯一可完整复核的候选，不能用单行回放归因。' ).
+      RETURN.
+    ENDIF.
+    IF answer-after_rows = 0.
+      CASE answer-outcome.
+        WHEN 'KEY_NOT_FOUND'.
+          answer-stock_outcome = 'KEY_NOT_FOUND'.
+          stock_stage( step = 'BATCH_SELECT' line = 752 state = 'NO_CANDIDATE' before_rows = 0 after_rows = 0
+            observed = '当前 MCHB 未命中此业务键，尚无候选行进入批次后处理。' ).
+        WHEN 'JOIN_NO_MATCH'.
+          stock_stage( step = 'BATCH_JOIN' line = 754 state = 'DROPPED' after_rows = 0
+            observed = '当前 MCHB 有该键，未找到满足 MCHB/ZCHB 内连接的记录。' ).
+        WHEN 'WHERE_MISMATCH'.
+          stock_stage( step = 'BATCH_WHERE' line = 764 state = 'DROPPED' after_rows = 0
+            observed = '当前联接行不满足 CLABS 或 CSPEM 非零的取数条件。' ).
+        WHEN OTHERS.
+          stock_stage( step = 'BATCH_SELECT' line = 752 state = 'UNKNOWN'
+            observed = '未收齐确认候选去向的取数回执。' ).
+      ENDCASE.
+      RETURN.
+    ENDIF.
+
+    DATA(batch_row) = answer-rows[ 1 ].
+    DATA(quantity) = batch_row-cells[ name = 'MENGE' ]-value.
+    DATA(blocked) = batch_row-cells[ name = 'ZDJSL' ]-value.
+    DATA output_row TYPE zmm020_output.
+    output_row-matnr = stock-matnr. output_row-werks = stock-werks.
+    output_row-lgort = stock-lgort. output_row-charg = stock-charg.
+    output_row-menge = quantity. output_row-zdjsl = blocked.
+    answer-stock_quantity = |{ output_row-menge STYLE = SIMPLE }|.
+    stock_stage( step = 'BATCH_SELECT' line = 759 state = 'KEPT'
+      observed = |MCHB/ZCHB 命中 1 行并进入 IT_KUCUN；MENGE={ answer-stock_quantity }，ZDJSL={ blocked }| ).
+
+    IF table_visible( 'MARA' ) = abap_false.
+      stock_stage( step = 'MARA' line = 1268 state = 'UNKNOWN' observed = '无法核实读取物料主数据的权限。' ).
+      RETURN.
+    ENDIF.
+    DATA: matkl TYPE mara-matkl, mtart TYPE mara-mtart.
+    ADD 1 TO answer-lookups.
+    SELECT SINGLE matkl mtart meins FROM mara INTO (matkl,mtart,output_row-meins) WHERE matnr = stock-matnr.
+    IF sy-subrc <> 0.
+      stock_stage( step = 'MARA' line = 1268 state = 'UNKNOWN' observed = '物料主数据未命中，不能确认其组、类型与单位。' ).
+      RETURN.
+    ENDIF.
+    answer-stock_unit = output_row-meins.
+    CHECK stock_filter( name = 'S_MATKL' actual = CONV #( matkl ) line = 1270 delete_line = 1274 ) = abap_true.
+    CHECK stock_filter( name = 'S_MTART' actual = CONV #( mtart ) line = 1277 delete_line = 1279 ) = abap_true.
+    CHECK stock_filter( name = 'S_VBELN' actual = '' line = 1282 ) = abap_true.
+    CHECK stock_filter( name = 'S_LIFNR' actual = '' line = 1287 ) = abap_true.
+    CHECK stock_filter( name = 'S_KUNNR' actual = '' line = 1292 ) = abap_true.
+
+    " 按已校验的源码，配置过程 2112 清空标志；其设标及追加前的特性检查均依赖已设范围。
+    " 空范围时无需读取分类明细。存在非空或未知范围时保守停止，避免用猜测代替特性比较。
+    DATA(characteristic_filters) = batch_filter_names( ).
+    LOOP AT characteristic_filters INTO DATA(filter).
+      IF stock_range_empty( filter ) = abap_false.
+        stock_stage( step = 'BATCH_CONFIGURATION' line = 1303 state = 'UNKNOWN'
+          observed = |{ filter } 未确认空范围，需核实特性实际值与 FRM_GET_CONFIG 的筛选结果。| ).
+        RETURN.
+      ENDIF.
+    ENDLOOP.
+    stock_stage( step = 'BATCH_CONFIGURATION' line = 1304 state = 'KEPT'
+      observed = '按已确认的空特性范围演算；2112 清空 L_FLAG_C，特性条件不触发跳过。' ).
+    CHECK stock_filter( name = 'S_UMWRK' actual = '' line = 1345 ) = abap_true.
+
+    " 原投影未提供 SOBKZ，普通批次行初始化为空；下面只模拟与行保留有关的输出字段。
+    DATA output TYPE STANDARD TABLE OF zmm020_output WITH EMPTY KEY.
+    APPEND output_row TO output.
+    stock_stage( step = 'IT_OUTPUT_APPEND' line = 1636 state = 'KEPT' before_rows = 0 after_rows = lines( output )
+      observed = |追加到 IT_OUTPUT，数量 { answer-stock_quantity } { answer-stock_unit }。| ).
+    IF output_row-sobkz = 'B' AND ( output_row-werks = '2701' OR output_row-werks = '2702' ) AND output_row-menge = 0.
+      DELETE output INDEX 1.
+      stock_stage( step = 'IT_OUTPUT_FINAL' line = 1832 action_line = 1833 state = 'DROPPED' after_rows = 0
+        observed = '尾部的客供料零数量条件删除了样例。' ).
+      RETURN.
+    ENDIF.
+    stock_stage( step = 'IT_OUTPUT_FINAL' line = 1835 state = 'KEPT' after_rows = lines( output )
+      observed = |末尾 1831–1835 检查后仍保留 1 行；SOBKZ=[{ output_row-sobkz }]，WERKS={ output_row-werks }。| ).
+    answer-stock_outcome = 'RETAINED_IN_OUTPUT'.
   ENDMETHOD.
 
   METHOD exact_read.
@@ -1174,6 +1613,108 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
     APPEND '仅列所选 SELECT 之后本物理源码范围内对目标内表的静态引用，需结合控制流和运行证据判断顺序、过滤或赋值。' TO answer-notes.
   ENDMETHOD.
 
+  METHOD compare_stock_observation.
+    DATA stock TYPE mard.
+    stock_inputs( CHANGING stock = stock ).
+    CHECK answer-status = 'OK'.
+    DATA(observation) = request-observations[ 1 ].
+    answer-status = 'OBSERVATION_CONTEXT_MISMATCH'.
+    answer-message = '现场证据需与当前系统、客户端、账号、活动 SQL 指纹及样例绑定指纹一致。'.
+    IF observation-system_id <> sy-sysid OR observation-client <> sy-mandt OR observation-actor <> sy-uname
+      OR observation-source_sha256 <> answer-source_sha256 OR observation-input_sha256 <> answer-input_sha256.
+      RETURN.
+    ENDIF.
+    answer-status = 'INVALID_OBSERVATION'.
+    answer-message = '现场记录需带同一运行编号、UTC 时间、来源及按顺序记录的单行检查点。'.
+    FIND REGEX '^[A-Za-z0-9_/-]{1,80}$' IN observation-run_id.
+    CHECK sy-subrc = 0.
+    FIND REGEX '^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]Z$' IN observation-captured_utc.
+    CHECK sy-subrc = 0 AND ( observation-origin = 'FIELD_CAPTURE' OR observation-origin = 'CONTROLLED_REPRODUCTION' )
+      AND observation-row_count >= 0 AND observation-row_count <= 1 AND lines( observation-events ) <= 4
+      AND observation-events IS NOT INITIAL AND observation-quantity_field = 'MENGE'.
+    DATA day TYPE d.
+    DATA captures TYPE string.
+    captures = observation-captured_utc(10).
+    REPLACE ALL OCCURRENCES OF '-' IN captures WITH ''.
+    day = captures.
+    CALL FUNCTION 'DATE_CHECK_PLAUSIBILITY' EXPORTING date = day EXCEPTIONS OTHERS = 1.
+    CHECK sy-subrc = 0.
+    TYPES: BEGIN OF ty_marker, name TYPE string, line TYPE i, END OF ty_marker.
+    DATA checkpoints TYPE STANDARD TABLE OF ty_marker WITH EMPTY KEY.
+    checkpoints = VALUE #( ( name = 'SELECT_RESULT' line = 908 ) ( name = 'XCHAR_BEFORE' line = 1646 )
+      ( name = 'XCHAR_RESULT' line = 1648 ) ( name = 'OUTPUT' line = 1827 ) ).
+    DATA(previous) = VALUE ty_runtime_event( ).
+    DATA(previous_index) = 0.
+    DATA(from_index) = 0.
+    DATA(to_index) = 0.
+    DATA(from_event) = VALUE ty_runtime_event( ).
+    DATA(to_event) = VALUE ty_runtime_event( ).
+    LOOP AT observation-events INTO DATA(event).
+      READ TABLE checkpoints INTO DATA(point) WITH KEY name = event-event.
+      IF sy-subrc <> 0. RETURN. ENDIF.
+      DATA(index) = sy-tabix.
+      IF event-run_id <> observation-run_id OR event-physical_line <> point-line
+        OR index <= previous_index OR event-row_count < 0 OR event-row_count > 1
+        OR ( event-row_count = 1 AND event-stock_presence <> 'PRESENT' )
+        OR ( event-row_count = 0 AND ( event-stock_presence <> 'ABSENT' OR event-quantity IS NOT INITIAL ) )
+        OR ( event-quantity IS NOT INITIAL AND is_decimal( event-quantity ) = abap_false )
+        OR ( event-stock_value IS NOT INITIAL AND ( index <> 2 OR event-row_count <> 1
+          OR ( event-stock_value <> 'X' AND event-stock_value <> 'SPACE' ) ) ).
+        RETURN.
+      ENDIF.
+      IF index = 1 AND event-row_count <> observation-row_count. RETURN. ENDIF.
+      IF previous_index <> 0 AND previous-row_count < event-row_count. RETURN. ENDIF.
+      IF previous_index = 2 AND index = 3 AND previous-stock_value IS NOT INITIAL
+        AND ( ( previous-stock_value = 'X' AND event-row_count <> 0 )
+           OR ( previous-stock_value = 'SPACE' AND event-row_count <> 1 ) ).
+        answer-message = 'XCHAR 的观测值与紧邻的分支结果矛盾。请核对运行编号和样例行。'.
+        RETURN.
+      ENDIF.
+      IF to_index = 0 AND previous_index > 0 AND previous-row_count > event-row_count.
+        from_index = previous_index. to_index = index.
+        from_event = previous. to_event = event.
+      ENDIF.
+      previous_index = index. previous = event.
+    ENDLOOP.
+    CLEAR answer-message.
+    answer-status = 'OK'.
+    answer-evidence_kind = 'SUPPLIED_SINGLE_RUN_OBSERVATION'.
+    answer-observed_run_id = observation-run_id.
+    answer-observed_origin = observation-origin.
+    answer-observed_captured_utc = observation-captured_utc.
+    answer-reported_events = observation-events.
+    IF observation-truncated = abap_true.
+      answer-outcome = 'OBSERVATION_INCOMPLETE'.
+      answer-message = '输入记录有截断，未定位首处掉行。'.
+      RETURN.
+    ENDIF.
+    LOOP AT checkpoints INTO point.
+      IF NOT line_exists( observation-events[ event = point-name ] ).
+        APPEND point-name TO answer-observed_missing.
+      ENDIF.
+    ENDLOOP.
+    IF to_index = 0.
+      answer-outcome = 'OBSERVATION_NO_LOSS'.
+      IF answer-observed_missing IS NOT INITIAL. answer-outcome = 'OBSERVATION_INCOMPLETE'. ENDIF.
+      RETURN.
+    ENDIF.
+    answer-observed_from = from_event.
+    answer-observed_to = to_event.
+    answer-outcome = 'OBSERVATION_INTERVAL'.
+    IF from_index = 2 AND to_index = 3 AND from_event-stock_value = 'X'
+        AND line_exists( observation-events[ event = 'SELECT_RESULT' row_count = 1 ] ).
+      answer-outcome = 'OBSERVATION_EXACT'.
+      answer-observed_action_line = 1647.
+      DATA excerpt TYPE string_table.
+      LOOP AT stock_source INTO DATA(code) FROM 1644 TO 1648.
+        APPEND |{ sy-tabix } \| { code }| TO excerpt.
+      ENDLOOP.
+      answer-observed_source = concat_lines_of( table = excerpt sep = cl_abap_char_utilities=>newline ).
+    ELSEIF from_index = 2 AND to_index = 3 AND from_event-stock_value IS INITIAL.
+      APPEND 'XCHAR_VALUE' TO answer-observed_missing.
+    ENDIF.
+  ENDMETHOD.
+
   METHOD compare_observed.
     DATA(observation) = request-observations[ 1 ].
     IF observation-run_id IS INITIAL OR observation-captured_utc IS INITIAL
@@ -1193,7 +1734,9 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
     DATA(observed_quantity) = CONV string( '' ).
     DATA(previous) = VALUE ty_runtime_event( ).
     DATA(first_row_change) = VALUE ty_runtime_event( ).
+    DATA(first_row_from) = VALUE ty_runtime_event( ).
     DATA(first_qty_change) = VALUE ty_runtime_event( ).
+    DATA(first_qty_from) = VALUE ty_runtime_event( ).
     DATA active_source TYPE string_table.
     IF observation-events IS NOT INITIAL.
       READ REPORT 'ZMMR020N' INTO active_source STATE 'A'.
@@ -1216,11 +1759,13 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
           answer-status = 'INVALID_OBSERVATION'. RETURN.
         ENDIF.
         IF first_row_change-event IS INITIAL AND previous-row_count <> event-row_count.
+          first_row_from = previous.
           first_row_change = event.
         ENDIF.
         IF first_qty_change-event IS INITIAL AND previous-quantity IS NOT INITIAL
             AND event-quantity IS NOT INITIAL
             AND CONV decfloat34( previous-quantity ) <> CONV decfloat34( event-quantity ).
+          first_qty_from = previous.
           first_qty_change = event.
         ENDIF.
       ENDIF.
@@ -1236,6 +1781,14 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
     ENDIF.
     answer-first_reported_row_change = first_row_change.
     answer-first_reported_qty_change = first_qty_change.
+    IF first_row_change IS NOT INITIAL.
+      answer-observed_from = first_row_from. answer-observed_to = first_row_change.
+    ELSEIF first_qty_change IS NOT INITIAL.
+      answer-observed_from = first_qty_from. answer-observed_to = first_qty_change.
+    ENDIF.
+    IF answer-observed_to IS NOT INITIAL.
+      APPEND '旧式观测只提供差异区间，后一个观测位置是区间终点。确认确切动作需要按已登记的固定检查点采样。' TO answer-notes.
+    ENDIF.
     answer-delta_rows = answer-after_rows - observation-row_count.
     IF answer-delta_rows <> 0.
       answer-outcome = 'ROW_COUNT_CHANGED'. RETURN.

@@ -22,6 +22,9 @@ CLASS lcl_chat_worker DEFINITION FINAL CREATE PRIVATE.
     CLASS-METHODS answer IMPORTING request TYPE zcl_ai_chat_async_pipe=>ty_request
       image TYPE xstring action TYPE char10
       RETURNING VALUE(result) TYPE zcl_ai_chat_async_pipe=>ty_result.
+    CLASS-METHODS dispatch_linked IMPORTING action TYPE char10 request_id TYPE sysuuid_c32
+      request TYPE zcl_ai_chat_async_pipe=>ty_request image TYPE xstring
+      EXPORTING result TYPE xstring error TYPE string.
 ENDCLASS.
 
 CLASS lcl_chat_worker IMPLEMENTATION.
@@ -82,7 +85,17 @@ CLASS lcl_chat_worker IMPLEMENTATION.
       OR request-resume_of_request IS NOT INITIAL.
       error = '后台请求与当前查证状态不一致。'. RETURN.
     ENDIF.
+    IF action <> 'RESUME' AND zcl_ai_chat_async_pipe=>consume_skill_snapshot( request_id = request_id
+        skill_snapshot_json = request-skill_snapshot_json snapshot_json = request-snapshot_json
+        binding = zcl_ai_chat_async_pipe=>deep_binding( request ) ) = abap_false.
+      error = '本题技能或历史快照已失效，请重新发起问题。'. RETURN.
+    ENDIF.
     zcl_ai_chat_async_pipe=>set_worker_context( ).
+    IF request-conversation_id IS NOT INITIAL.
+      dispatch_linked( EXPORTING action = action request_id = request_id request = request image = image
+        IMPORTING result = result error = error ).
+      RETURN.
+    ENDIF.
     gv_request = request_id.
     CASE action.
       WHEN 'TURN'.
@@ -106,15 +119,69 @@ CLASS lcl_chat_worker IMPLEMENTATION.
     CLEAR gv_request.
   ENDMETHOD.
 
+  METHOD dispatch_linked.
+    DATA(conversation) = request-conversation_id.
+    DATA(root) = COND sysuuid_c32( WHEN action = 'RECOVER' THEN request-resume_of_request ELSE request_id ).
+    IF go_session IS BOUND OR ( action <> 'TURN' AND action <> 'RECOVER' )
+      OR zcl_ai_chat_async_pipe=>lock_deep_link( conversation ) = abap_false.
+      error = '会话查证已在处理，请等待原任务。'. RETURN.
+    ENDIF.
+    TRY.
+        DATA(link) = zcl_ai_chat_async_pipe=>read_deep_link( conversation ).
+        DATA revision TYPE i.
+        SELECT SINGLE revision FROM zllm_chat_hist INTO revision
+          WHERE relid = 'CH' AND owner = sy-uname AND conv_id = conversation AND srtf2 = 0.
+        IF link-task_id <> root OR link-prompt <> request-prompt OR revision <= 0 OR link-revision <> revision.
+          error = '查证与原会话不匹配。'.
+        ELSEIF link-state = 'D'.
+          link-reply-request_id = request_id.
+          result = zcl_ai_chat_async_pipe=>encode_result( link-reply ).
+        ELSEIF ( action = 'TURN' AND ( link-state <> 'Q' OR request-prompt NP '/深度查证 *' ) )
+          OR ( action = 'RECOVER' AND zcl_ai_chat_async_pipe=>load_checkpoint( root ) IS INITIAL ).
+          error = '该任务不能重新启动，请从会话查看可用状态。'.
+        ELSE.
+          link-state = 'R'.
+          IF zcl_ai_chat_async_pipe=>write_deep_link( conversation_id = conversation link = link ) = abap_true.
+            COMMIT WORK AND WAIT.
+            gv_request = request_id. gv_progress_id = root.
+            DATA(reply) = answer( request = request image = image action = action ).
+            reply-request_id = request_id.
+            link-progress = zcl_ai_chat_async_pipe=>read_progress( root ).
+            link-reply = reply.
+            " 持久结果沿用会话归档的数据范围，不保存原始工具明细或图片。
+            CLEAR: link-reply-messages, link-reply-image_context.
+            link-state = COND #( WHEN reply-error IS NOT INITIAL THEN 'E'
+              WHEN reply-paused = abap_true OR reply-deep_recoverable = abap_true OR reply-deep_checkpoint = abap_true THEN 'P'
+              ELSE 'D' ).
+            IF zcl_ai_chat_async_pipe=>write_deep_link( conversation_id = conversation link = link ) = abap_true.
+              COMMIT WORK AND WAIT.
+              IF link-state = 'D'. zcl_ai_chat_async_pipe=>clear_checkpoint( root ). ENDIF.
+              result = zcl_ai_chat_async_pipe=>encode_result( reply ).
+            ELSE.
+              ROLLBACK WORK.
+              error = '无法保存查证结果，可在原会话从检查点继续。'.
+            ENDIF.
+          ELSE.
+            ROLLBACK WORK.
+            error = '无法更新任务状态。'.
+          ENDIF.
+        ENDIF.
+      CATCH cx_root.
+        ROLLBACK WORK.
+        error = '查证意外中断，可在原会话查看检查点。'.
+    ENDTRY.
+    IF go_session IS BOUND.
+      SET HANDLER lcl_chat_worker=>on_progress FOR go_session ACTIVATION abap_false.
+    ENDIF.
+    CLEAR: go_session, gv_client, gv_owner, gv_request, gv_paused_request, gv_progress_id.
+    zcl_ai_chat_async_pipe=>unlock_deep_link( conversation ).
+  ENDMETHOD.
+
   METHOD answer.
     result-image_context = request-image_context.
     DATA(prompt) = request-prompt.
     DATA frozen TYPE lcl_chat_session=>ty_turn_skills.
     IF action <> 'RESUME'.
-      IF zcl_ai_chat_async_pipe=>consume_skill_snapshot( request_id = gv_request
-        skill_snapshot_json = request-skill_snapshot_json snapshot_json = request-snapshot_json ) = abap_false.
-        result-error = '本题技能或历史快照已失效，请重新发起问题。'. RETURN.
-      ENDIF.
       zcl_llm_common=>from_json( EXPORTING json = request-skill_snapshot_json CHANGING data = frozen ).
     ENDIF.
 
@@ -126,6 +193,7 @@ CLASS lcl_chat_worker IMPLEMENTATION.
       DATA(session) = NEW lcl_chat_session( ).
       result-error = session->initialize( is_transcript = previous ).
       IF result-error IS NOT INITIAL. RETURN. ENDIF.
+      session->bind_deep_session( request-conversation_id ).
       go_session = session.
       gv_client = sy-mandt.
       gv_owner = sy-uname.
@@ -153,7 +221,8 @@ CLASS lcl_chat_worker IMPLEMENTATION.
 
     IF result-error IS INITIAL.
       IF action = 'RECOVER'.
-        result-error = go_session->reconnect_deep( iv_id = request-resume_of_request iv_prompt = prompt ).
+        result-error = go_session->reconnect_deep( iv_id = request-resume_of_request iv_prompt = prompt
+          iv_finish = request-finish_from_checkpoint ).
       ELSEIF action = 'RESUME'.
         result-error = go_session->send( iv_prompt = prompt iv_request_id = gv_request ).
       ELSE.
@@ -169,6 +238,7 @@ CLASS lcl_chat_worker IMPLEMENTATION.
     DATA(metrics) = go_session->get_metrics( ).
     result-paused = boolc( result-error IS INITIAL AND snapshot-interrupted = abap_true AND metrics-stop_reason = 'TOKEN_BUDGET' ).
     result-deep_recoverable = boolc( result-error IS INITIAL AND metrics-stop_reason = 'DEEP_RECONNECT' ).
+    result-deep_checkpoint = boolc( metrics-stop_reason = 'DEEP_PAUSED' ).
     result-snapshot_json = zcl_llm_common=>to_json( data = snapshot compress = abap_false ).
     result-registered_tools = go_session->registered_tools.
     result-messages = zcl_ai_chat_async_pipe=>wire_messages( go_session->get_messages( ) ).

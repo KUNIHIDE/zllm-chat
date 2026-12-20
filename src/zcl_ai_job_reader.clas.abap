@@ -369,8 +369,8 @@ CLASS zcl_ai_job_reader IMPLEMENTATION.
     IF incomplete_time = abap_true.
       APPEND 'INCOMPLETE_RUNTIME_INTERVAL' TO result-coverage_reasons.
     ENDIF.
-    result-coverage_complete = boolc( result-coverage_reasons IS INITIAL ).
-    IF result-coverage_complete = abap_false.
+    result-coverage_complete = boolc( result-coverage_reasons IS INITIAL AND result-more_jobs = abap_false ).
+    IF result-coverage_reasons IS NOT INITIAL.
       result-status = 'PARTIAL'.
       result-message = 'Coverage is incomplete. Missing jobs or steps cannot be ruled out.'.
     ELSEIF result-jobs IS NOT INITIAL.
@@ -379,6 +379,12 @@ CLASS zcl_ai_job_reader IMPLEMENTATION.
       result-status = 'NOT_FOUND_OR_NOT_VISIBLE'.
     ELSE.
       result-status = 'NOT_FOUND'.
+    ENDIF.
+    IF result-more_jobs = abap_true.
+      APPEND 'JOB_LIST_LIMIT' TO result-coverage_reasons.
+      IF result-status = 'OK'.
+        result-message = 'The returned job list is limited. At least one additional visible job matched.'.
+      ENDIF.
     ENDIF.
   ENDMETHOD.
 ENDCLASS.
