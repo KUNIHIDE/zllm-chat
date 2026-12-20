@@ -1,6 +1,7 @@
 FUNCTION-POOL zai_chat_async.
 
 INCLUDE zllm_chat_session.
+INCLUDE zllm_chat_store.
 
 CLASS lcl_chat_worker DEFINITION FINAL CREATE PRIVATE.
   PUBLIC SECTION.
@@ -9,7 +10,6 @@ CLASS lcl_chat_worker DEFINITION FINAL CREATE PRIVATE.
     CLASS-METHODS on_progress FOR EVENT progress OF lcl_chat_session IMPORTING iv_text.
 
   PRIVATE SECTION.
-    CONSTANTS gc_max_image_bytes TYPE i VALUE 2097152.
     CONSTANTS gc_continue TYPE string VALUE '解除本题 Token 上限并继续'.
     CONSTANTS gc_finish TYPE string VALUE '按已有证据作答'.
     CLASS-DATA go_session TYPE REF TO lcl_chat_session.
@@ -52,7 +52,7 @@ CLASS lcl_chat_worker IMPLEMENTATION.
     IF sy-subrc <> 0.
       error = 'SAP AI 助手的启动权限检查未通过。'. RETURN.
     ENDIF.
-    IF payload IS INITIAL OR xstrlen( image ) > gc_max_image_bytes.
+    IF payload IS INITIAL OR xstrlen( image ) > lcl_chat_vision=>gc_max_packet_bytes.
       error = '异步问题参数缺失或图片超出大小限制。'. RETURN.
     ENDIF.
 
@@ -153,13 +153,19 @@ CLASS lcl_chat_worker IMPLEMENTATION.
             link-state = COND #( WHEN reply-error IS NOT INITIAL THEN 'E'
               WHEN reply-paused = abap_true OR reply-deep_recoverable = abap_true OR reply-deep_checkpoint = abap_true THEN 'P'
               ELSE 'D' ).
-            IF zcl_ai_chat_async_pipe=>write_deep_link( conversation_id = conversation link = link ) = abap_true.
+            IF link-state = 'D' AND reply-snapshot_json IS NOT INITIAL.
+              DATA snapshot TYPE lcl_chat_session=>ty_snapshot.
+              zcl_llm_common=>from_json( EXPORTING json = reply-snapshot_json CHANGING data = snapshot ).
+              " 与完成态一道提交。即使关闭页面，下载文件也不再依赖临时产物的保留时间。
+              error = lcl_chat_store=>write_files( is_snapshot = snapshot iv_id = conversation ).
+            ENDIF.
+            IF error IS INITIAL AND zcl_ai_chat_async_pipe=>write_deep_link( conversation_id = conversation link = link ) = abap_true.
               COMMIT WORK AND WAIT.
               IF link-state = 'D'. zcl_ai_chat_async_pipe=>clear_checkpoint( root ). ENDIF.
               result = zcl_ai_chat_async_pipe=>encode_result( reply ).
             ELSE.
               ROLLBACK WORK.
-              error = '无法保存查证结果，可在原会话从检查点继续。'.
+              IF error IS INITIAL. error = '无法保存查证结果，可在原会话从检查点继续。'. ENDIF.
             ENDIF.
           ELSE.
             ROLLBACK WORK.
@@ -206,13 +212,19 @@ CLASS lcl_chat_worker IMPLEMENTATION.
     IF result-error IS INITIAL AND image IS NOT INITIAL.
       FIND REGEX '[^[:space:]]' IN prompt.
       IF sy-subrc <> 0.
-        prompt = '请说明图片中可见的内容，并指出需要进一步确认的信息。'.
+        prompt = '请概述各附件中能确认的内容，并指出待核实之处。'.
       ENDIF.
       zcl_ai_chat_async_pipe=>publish_progress( request_id = gv_progress_id phase = 'IMAGE' ).
-      go_session->recognize_image( EXPORTING iv_image = image iv_mime = request-image_mime iv_question = prompt
-        IMPORTING ev_observation = DATA(observation) ev_error = result-error ).
+      DATA observation TYPE string.
+      IF request-image_mime = lcl_chat_vision=>gc_batch_mime.
+        lcl_chat_vision=>recognize_files( EXPORTING packet = image question = prompt
+          IMPORTING observation = observation error = result-error ).
+      ELSE.
+        go_session->recognize_image( EXPORTING iv_image = image iv_mime = request-image_mime iv_question = prompt
+          IMPORTING ev_observation = observation ev_error = result-error ).
+      ENDIF.
       IF result-error IS INITIAL AND observation IS INITIAL.
-        result-error = '图片识别没有返回可用内容，请重试。'.
+        result-error = '附件处理未返回可用内容，请重试。'.
       ELSEIF result-error IS INITIAL.
         result-image_context = observation.
         result-image_consumed = abap_true.

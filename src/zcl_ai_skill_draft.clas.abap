@@ -2,7 +2,6 @@ CLASS zcl_ai_skill_draft DEFINITION PUBLIC FINAL CREATE PRIVATE.
   PUBLIC SECTION.
     CLASS-METHODS generate IMPORTING requirements TYPE string
       RETURNING VALUE(result) TYPE zcl_ai_skill_manager=>ty_result.
-  PRIVATE SECTION.
     CLASS-METHODS anonymize CHANGING text TYPE string.
 ENDCLASS.
 

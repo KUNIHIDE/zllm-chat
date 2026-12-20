@@ -15,17 +15,24 @@ CLASS lcl_chat_store DEFINITION FINAL CREATE PRIVATE.
     CLASS-METHODS read_page EXPORTING et_entries TYPE ty_entries ev_error TYPE string.
     CLASS-METHODS load IMPORTING iv_id TYPE sysuuid_c32
       EXPORTING es_entry TYPE ty_entry es_snapshot TYPE lcl_chat_session=>ty_snapshot ev_error TYPE string
-        et_run_logs TYPE zcl_ai_chat_async_pipe=>ty_run_logs.
+        et_run_logs TYPE zcl_ai_chat_async_pipe=>ty_run_logs et_muted_deployments TYPE lcl_chat_session=>ty_skill_names.
     CLASS-METHODS save IMPORTING is_snapshot TYPE lcl_chat_session=>ty_snapshot
         it_run_logs TYPE zcl_ai_chat_async_pipe=>ty_run_logs OPTIONAL
         is_deep_start TYPE zcl_ai_chat_async_pipe=>ty_deep_link OPTIONAL iv_deep_result TYPE sysuuid_c32 OPTIONAL
+        iv_file_source TYPE sysuuid_c32 OPTIONAL
+        it_muted_deployments TYPE lcl_chat_session=>ty_skill_names OPTIONAL
       EXPORTING ev_error TYPE string
       CHANGING cs_entry TYPE ty_entry.
+    CLASS-METHODS download_file IMPORTING iv_id TYPE sysuuid_c32 iv_file TYPE sysuuid_c32
+      EXPORTING es_file TYPE zcl_ai_chat_files=>ty_blob ev_error TYPE string.
+    CLASS-METHODS write_files IMPORTING is_snapshot TYPE lcl_chat_session=>ty_snapshot iv_id TYPE sysuuid_c32
+      iv_source TYPE sysuuid_c32 OPTIONAL RETURNING VALUE(rv_error) TYPE string.
     CLASS-METHODS discard_deep IMPORTING is_entry TYPE ty_entry iv_task TYPE sysuuid_c32 RETURNING VALUE(rv_error) TYPE string.
     CLASS-METHODS remove IMPORTING is_entry TYPE ty_entry RETURNING VALUE(rv_error) TYPE string.
     CLASS-METHODS set_pinned IMPORTING is_entry TYPE ty_entry iv_pinned TYPE abap_bool
       EXPORTING es_entry TYPE ty_entry ev_error TYPE string.
     CLASS-METHODS set_selected_skills IMPORTING is_entry TYPE ty_entry it_names TYPE lcl_chat_session=>ty_skill_names
+        it_muted_deployments TYPE lcl_chat_session=>ty_skill_names OPTIONAL
       EXPORTING es_entry TYPE ty_entry ev_error TYPE string.
     CLASS-METHODS set_deep_mode IMPORTING iv_id TYPE sysuuid_c32 iv_deep TYPE abap_bool
       RETURNING VALUE(rv_error) TYPE string.
@@ -88,8 +95,11 @@ CLASS lcl_chat_store DEFINITION FINAL CREATE PRIVATE.
     CLASS-METHODS read_deep_mode IMPORTING iv_id TYPE sysuuid_c32 RETURNING VALUE(rv_deep) TYPE abap_bool.
     CLASS-METHODS read_run_logs IMPORTING iv_id TYPE sysuuid_c32
       RETURNING VALUE(rt_logs) TYPE zcl_ai_chat_async_pipe=>ty_run_logs.
+    CLASS-METHODS read_muted_deployments IMPORTING iv_id TYPE sysuuid_c32
+      RETURNING VALUE(rt_names) TYPE lcl_chat_session=>ty_skill_names.
     CLASS-METHODS write_snapshot IMPORTING is_entry TYPE ty_entry is_snapshot TYPE lcl_chat_session=>ty_snapshot
       it_run_logs TYPE zcl_ai_chat_async_pipe=>ty_run_logs OPTIONAL
+      it_muted_deployments TYPE lcl_chat_session=>ty_skill_names OPTIONAL
       RETURNING VALUE(rv_error) TYPE string.
     CLASS-METHODS choose_victims EXPORTING et_victims TYPE ty_ids ev_error TYPE string
       RAISING cx_sy_open_sql_db.
@@ -217,6 +227,11 @@ CLASS lcl_chat_store IMPLEMENTATION.
     ENDIF.
   ENDMETHOD.
 
+  METHOD read_muted_deployments.
+    DATA(key) = VALUE ty_key( owner = sy-uname conv_id = iv_id ).
+    IMPORT muted_deployments = rt_names FROM DATABASE zllm_chat_hist(ch) ID key.
+  ENDMETHOD.
+
   METHOD write_snapshot.
     DATA ls_saved TYPE ty_v3_snapshot.
     ls_saved-messages = is_snapshot-messages.
@@ -232,13 +247,16 @@ CLASS lcl_chat_store IMPLEMENTATION.
       MODIFY TABLE logs FROM log.
       IF sy-subrc <> 0. INSERT log INTO TABLE logs. ENDIF.
     ENDLOOP.
-    EXPORT format = gc_format snapshot = ls_saved deep_mode = is_entry-deep_mode run_logs = logs
+    DATA muted TYPE lcl_chat_session=>ty_skill_names.
+    IF it_muted_deployments IS SUPPLIED. muted = it_muted_deployments.
+    ELSE. muted = read_muted_deployments( is_entry-conv_id ). ENDIF.
+    EXPORT format = gc_format snapshot = ls_saved deep_mode = is_entry-deep_mode run_logs = logs muted_deployments = muted
       TO DATABASE zllm_chat_hist(ch) FROM ls_row ID ls_key COMPRESSION ON.
     IF sy-subrc <> 0. rv_error = '会话存档写入失败，请重试。'. ENDIF.
   ENDMETHOD.
 
   METHOD load.
-    CLEAR: es_entry, es_snapshot, ev_error, et_run_logs.
+    CLEAR: es_entry, es_snapshot, ev_error, et_run_logs, et_muted_deployments.
     IF iv_id IS INITIAL.
       ev_error = '当前账号没有这条已保存会话。'.
       RETURN.
@@ -250,6 +268,7 @@ CLASS lcl_chat_store IMPLEMENTATION.
         IF es_entry-revision > 0.
           read_snapshot( EXPORTING iv_id = iv_id IMPORTING es_snapshot = es_snapshot ev_error = ev_error ).
           IF ev_error IS INITIAL AND et_run_logs IS REQUESTED. et_run_logs = read_run_logs( iv_id ). ENDIF.
+          IF ev_error IS INITIAL AND et_muted_deployments IS REQUESTED. et_muted_deployments = read_muted_deployments( iv_id ). ENDIF.
         ELSE.
           ev_error = '当前账号没有这条已保存会话。'.
         ENDIF.
@@ -258,8 +277,81 @@ CLASS lcl_chat_store IMPLEMENTATION.
     ENDTRY.
     unlock_owner( 'S' ).
     IF ev_error IS NOT INITIAL.
-      CLEAR: es_entry, es_snapshot, et_run_logs.
+      CLEAR: es_entry, es_snapshot, et_run_logs, et_muted_deployments.
     ENDIF.
+  ENDMETHOD.
+
+  METHOD write_files.
+    DATA(cards) = lcl_chat_session=>transcript_files( is_snapshot ).
+    CHECK cards IS NOT INITIAL.
+    IF lines( cards ) > zcl_ai_chat_files=>max_files_per_session.
+      rv_error = '此会话的下载文件数量已达上限。'. RETURN.
+    ENDIF.
+    DATA(existing) = zcl_ai_chat_files=>archive( iv_id ).
+    DATA copied TYPE zcl_ai_chat_files=>ty_blobs.
+    IF iv_source IS NOT INITIAL AND iv_source <> iv_id.
+      copied = zcl_ai_chat_files=>archive( iv_source ).
+    ENDIF.
+    DATA blobs TYPE zcl_ai_chat_files=>ty_blobs.
+    DATA staged TYPE STANDARD TABLE OF sysuuid_c32 WITH EMPTY KEY.
+    DATA(bytes) = 0.
+    LOOP AT cards INTO DATA(card).
+      READ TABLE existing WITH TABLE KEY file-id = card-file-id INTO DATA(blob).
+      IF sy-subrc <> 0.
+        READ TABLE copied WITH TABLE KEY file-id = card-file-id INTO blob.
+      ENDIF.
+      IF sy-subrc <> 0.
+        IF card-file-from_answer = abap_true.
+          blob-file = card-file.
+          DATA(answer) = lcl_chat_session=>answer_for_file( is_transcript = is_snapshot iv_question = card-question ).
+          blob-body = zcl_ai_chat_files=>make_text( answer ).
+        ELSE.
+          blob = zcl_ai_chat_files=>pending( card-file-id ).
+          APPEND card-file-id TO staged.
+        ENDIF.
+      ENDIF.
+      IF blob-file-id <> card-file-id OR blob-body IS INITIAL.
+        rv_error = '无法归档下载文件，文件内容为空、超限或已过期。'. RETURN.
+      ENDIF.
+      blob-file-bytes = xstrlen( blob-body ).
+      bytes = bytes + blob-file-bytes.
+      IF bytes > zcl_ai_chat_files=>max_archive_bytes.
+        rv_error = '此会话的文件已超过 8 MiB。'. RETURN.
+      ENDIF.
+      INSERT blob INTO TABLE blobs.
+    ENDLOOP.
+    IF blobs <> existing.
+      IF zcl_ai_chat_files=>save_archive( conversation = iv_id blobs = blobs ) <> abap_true.
+        rv_error = '下载文件归档失败，请重试。'. RETURN.
+      ENDIF.
+      LOOP AT staged INTO DATA(file_id).
+        zcl_ai_chat_files=>clear_pending( file_id ).
+      ENDLOOP.
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD download_file.
+    CLEAR: es_file, ev_error.
+    ev_error = '此会话中没有可下载的文件。'.
+    CHECK zcl_ai_chat_files=>valid_id( iv_id ) = abap_true AND zcl_ai_chat_files=>valid_id( iv_file ) = abap_true.
+    DATA(lock_error) = lock_owner( 'S' ).
+    IF lock_error IS NOT INITIAL. ev_error = lock_error. RETURN. ENDIF.
+    TRY.
+        DATA(entry) = read_header( iv_id ).
+        IF entry-revision > 0.
+          read_snapshot( EXPORTING iv_id = iv_id IMPORTING es_snapshot = DATA(snapshot) ev_error = DATA(read_error) ).
+          DATA(cards) = lcl_chat_session=>transcript_files( snapshot ).
+          IF read_error IS INITIAL AND line_exists( cards[ file-id = iv_file ] ).
+            DATA(files) = zcl_ai_chat_files=>archive( iv_id ).
+            READ TABLE files WITH TABLE KEY file-id = iv_file INTO es_file.
+            IF sy-subrc = 0 AND es_file-body IS NOT INITIAL. CLEAR ev_error. ENDIF.
+          ENDIF.
+        ENDIF.
+      CATCH cx_root.
+        CLEAR es_file.
+        ev_error = '暂时无法读取归档文件。'.
+    ENDTRY.
+    unlock_owner( 'S' ).
   ENDMETHOD.
 
   METHOD choose_victims.
@@ -330,7 +422,15 @@ CLASS lcl_chat_store IMPLEMENTATION.
           " 同一账号的新增、淘汰与置顶共享短锁；写入和淘汰必须同进同退。
           GET TIME STAMP FIELD ls_next-updated_at.
           ADD 1 TO ls_next-revision.
-          ev_error = write_snapshot( is_entry = ls_next is_snapshot = is_snapshot it_run_logs = it_run_logs ).
+          IF it_muted_deployments IS SUPPLIED.
+            ev_error = write_snapshot( is_entry = ls_next is_snapshot = is_snapshot it_run_logs = it_run_logs
+              it_muted_deployments = it_muted_deployments ).
+          ELSE.
+            ev_error = write_snapshot( is_entry = ls_next is_snapshot = is_snapshot it_run_logs = it_run_logs ).
+          ENDIF.
+          IF ev_error IS INITIAL.
+            ev_error = write_files( is_snapshot = is_snapshot iv_id = ls_next-conv_id iv_source = iv_file_source ).
+          ENDIF.
           IF ev_error IS INITIAL AND is_deep_start IS NOT INITIAL.
             link = is_deep_start.
             link-revision = ls_next-revision.
@@ -350,6 +450,7 @@ CLASS lcl_chat_store IMPLEMENTATION.
                 ev_error = '淘汰旧会话失败，本次存档未写入。'.
                 EXIT.
               ENDIF.
+              zcl_ai_chat_files=>delete_archive( lv_victim ).
             ENDLOOP.
           ENDIF.
         ENDIF.
@@ -409,6 +510,8 @@ CLASS lcl_chat_store IMPLEMENTATION.
           DELETE FROM DATABASE zllm_chat_hist(ch) ID ls_key.
           IF sy-subrc <> 0.
             rv_error = '删除会话存档失败，请重试。'.
+          ELSE.
+            zcl_ai_chat_files=>delete_archive( is_entry-conv_id ).
           ENDIF.
         ENDIF.
       CATCH cx_root.
@@ -475,11 +578,14 @@ CLASS lcl_chat_store IMPLEMENTATION.
           ev_error = gc_deep_pending.
         ELSE.
           read_snapshot( EXPORTING iv_id = is_entry-conv_id IMPORTING es_snapshot = DATA(ls_snapshot) ev_error = ev_error ).
-          IF ev_error IS INITIAL AND ls_snapshot-selected_skills <> it_names.
+          DATA(current_muted) = read_muted_deployments( is_entry-conv_id ).
+          DATA(muted) = current_muted.
+          IF it_muted_deployments IS SUPPLIED. muted = it_muted_deployments. ENDIF.
+          IF ev_error IS INITIAL AND ( ls_snapshot-selected_skills <> it_names OR muted <> current_muted ).
             " 勾选只更新版本与规则标识。聊天时间和消息保持原样。
             ls_snapshot-selected_skills = it_names.
             ADD 1 TO ls_current-revision.
-            ev_error = write_snapshot( is_entry = ls_current is_snapshot = ls_snapshot ).
+            ev_error = write_snapshot( is_entry = ls_current is_snapshot = ls_snapshot it_muted_deployments = muted ).
           ENDIF.
         ENDIF.
       CATCH cx_root.
@@ -516,7 +622,7 @@ CLASS lcl_chat_store IMPLEMENTATION.
     DATA lv_size TYPE i.
     LOOP AT is_snapshot-messages ASSIGNING FIELD-SYMBOL(<ls_message>).
       IF ( <ls_message>-role <> 'U' AND <ls_message>-role <> 'A' AND <ls_message>-role <> 'Q'
-        AND <ls_message>-role <> 'R' AND <ls_message>-role <> 'P' AND <ls_message>-role <> 'E' )
+        AND <ls_message>-role <> 'R' AND <ls_message>-role <> 'P' AND <ls_message>-role <> 'E' AND <ls_message>-role <> 'F' )
         OR <ls_message>-content IS INITIAL.
         RETURN.
       ENDIF.

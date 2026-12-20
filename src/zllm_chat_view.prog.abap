@@ -26,6 +26,7 @@ CLASS lcl_chat_view DEFINITION FINAL CREATE PRIVATE.
            BEGIN OF ty_skill_panel,
              mode TYPE string,
              can_manage TYPE abap_bool,
+             inherits TYPE abap_bool,
              entries TYPE ty_skill_entries,
              inherited TYPE ty_skill_entries,
              scope TYPE c LENGTH 1,
@@ -35,11 +36,11 @@ CLASS lcl_chat_view DEFINITION FINAL CREATE PRIVATE.
              after_id TYPE string,
              next_id TYPE string,
              editor TYPE string,
-             requirements TYPE string,
              publish_source TYPE ty_skill_entry,
              publish_target TYPE ty_skill_entry,
              publish_token TYPE sysuuid_c32,
-             selection TYPE string_table,
+             selection TYPE lcl_chat_skill_runtime=>ty_refs,
+             muted_deployments TYPE lcl_chat_skill_runtime=>ty_refs,
              list_error TYPE string,
              preview TYPE ty_skill_entry,
              preview_markdown TYPE string,
@@ -50,14 +51,24 @@ CLASS lcl_chat_view DEFINITION FINAL CREATE PRIVATE.
              draft_action TYPE string,
              draft_prompt TYPE string,
              draft_program TYPE string,
-             image_name TYPE string,
-             image_bytes TYPE i,
+             attachments TYPE lcl_chat_vision=>ty_file_labels,
              image_recognized TYPE abap_bool,
              sessions TYPE ty_session_entries,
              session_id TYPE sysuuid_c32,
              session_list_ok TYPE abap_bool,
              save_failed TYPE abap_bool,
              skills TYPE ty_skill_panel,
+             reuse_open TYPE abap_bool,
+             reuse_dialog TYPE abap_bool,
+             reuse_feedback TYPE string,
+             reuse_draft TYPE zcl_ai_reuse_requests=>ty_draft,
+             reuse_requests TYPE zcl_ai_reuse_requests=>ty_requests,
+             reuse_detail TYPE zai_reuse_req,
+             reuse_delivery TYPE zcl_ai_reuse_requests=>ty_delivery,
+             reuse_legacy_zip TYPE abap_bool,
+             reuse_reviewer TYPE abap_bool,
+             reuse_approvals TYPE zcl_ai_reuse_requests=>ty_approvals,
+             reuse_candidates TYPE zcl_ai_tool_catalog=>ty_managed_list,
              view_token TYPE sysuuid_c32,
              send_ticket TYPE sysuuid_c32,
              busy TYPE abap_bool,
@@ -68,6 +79,7 @@ CLASS lcl_chat_view DEFINITION FINAL CREATE PRIVATE.
              show_live_run TYPE abap_bool,
              live_run TYPE zcl_ai_chat_async_pipe=>ty_run_log,
              run_logs TYPE zcl_ai_chat_async_pipe=>ty_run_logs,
+             files TYPE zcl_ai_chat_files=>ty_cards,
            END OF ty_history_options,
            BEGIN OF ty_history_range,
              page TYPE i,
@@ -119,18 +131,25 @@ CLASS lcl_chat_view DEFINITION FINAL CREATE PRIVATE.
       IMPORTING iv_stamp TYPE timestampl
       RETURNING VALUE(rv_html) TYPE string.
     CLASS-METHODS skill_content IMPORTING is_panel TYPE ty_skill_panel RETURNING VALUE(rv_html) TYPE string.
+    CLASS-METHODS reuse_content IMPORTING history TYPE ty_history_options RETURNING VALUE(rv_html) TYPE string.
+    CLASS-METHODS reuse_detail IMPORTING history TYPE ty_history_options RETURNING VALUE(rv_html) TYPE string.
+    CLASS-METHODS reuse_review IMPORTING history TYPE ty_history_options RETURNING VALUE(rv_html) TYPE string.
     CLASS-METHODS skill_admin IMPORTING is_panel TYPE ty_skill_panel RETURNING VALUE(rv_html) TYPE string.
     CLASS-METHODS skill_filters IMPORTING is_panel TYPE ty_skill_panel RETURNING VALUE(rv_html) TYPE string.
     CLASS-METHODS skill_pages IMPORTING is_panel TYPE ty_skill_panel RETURNING VALUE(rv_html) TYPE string.
     CLASS-METHODS skill_deploy_label IMPORTING iv_mode TYPE clike RETURNING VALUE(rv_label) TYPE string.
     CLASS-METHODS skill_selection IMPORTING is_panel TYPE ty_skill_panel RETURNING VALUE(rv_html) TYPE string.
+    CLASS-METHODS applied_skill_count IMPORTING is_panel TYPE ty_skill_panel RETURNING VALUE(count) TYPE i.
     CLASS-METHODS skill_tools IMPORTING is_entry TYPE ty_skill_entry
       RETURNING VALUE(rv_html) TYPE string.
 
     CLASS-METHODS history
       IMPORTING it_messages TYPE zllm_msgs is_range TYPE ty_history_range
         it_run_logs TYPE zcl_ai_chat_async_pipe=>ty_run_logs
+        it_files TYPE zcl_ai_chat_files=>ty_cards
       RETURNING VALUE(rv_html) TYPE string.
+    CLASS-METHODS file_links IMPORTING it_files TYPE zcl_ai_chat_files=>ty_cards iv_question TYPE i
+      RETURNING VALUE(html) TYPE string.
     CLASS-METHODS execution_panel IMPORTING is_run TYPE zcl_ai_chat_async_pipe=>ty_run_log
         iv_live TYPE abap_bool DEFAULT abap_false iv_status TYPE string OPTIONAL
       RETURNING VALUE(rv_html) TYPE string.
@@ -191,9 +210,13 @@ CLASS lcl_chat_view IMPLEMENTATION.
     DATA(scale) = is_history-font_scale.
     DATA(steps) = font_steps( ).
     IF NOT line_exists( steps[ table_line = scale ] ). scale = 100. ENDIF.
-    IF is_history-skills-mode IS INITIAL.
+    IF is_history-reuse_open = abap_true.
+      lv_chat_body = reuse_content( is_history ).
+      lv_scroll_page = 1.
+    ELSEIF is_history-skills-mode IS INITIAL.
       lv_pager = history_navigation( ls_range ).
-      lv_chat_body = history( it_messages = it_messages is_range = ls_range it_run_logs = is_history-run_logs ).
+      lv_chat_body = history( it_messages = it_messages is_range = ls_range it_run_logs = is_history-run_logs
+        it_files = is_history-files ).
       IF is_history-show_live_run = abap_true AND it_messages IS NOT INITIAL.
         lv_chat_body = lv_chat_body && '<div id="chatLiveRun">'
           && execution_panel( is_run = is_history-live_run iv_live = abap_true iv_status = iv_status ) && '</div>'.
@@ -258,12 +281,13 @@ CLASS lcl_chat_view IMPLEMENTATION.
       ( |{ busy }| ) ( |{ paused }| ) ( |{ retry }| ) ( CONV string( is_history-send_ticket ) ) ( encode_patch( status ) )
       ( |{ is_history-font_scale }| ) ) TO packet.
     IF iv_patch = 'RESULT'.
-      DATA(messages) = history( it_messages = it_messages is_range = range it_run_logs = is_history-run_logs ).
+      DATA(messages) = history( it_messages = it_messages is_range = range it_run_logs = is_history-run_logs
+        it_files = is_history-files ).
       DATA(panel) = context_panel( iv_session_no = iv_session_no iv_count = lines( it_messages )
         iv_status_html = escape_text( status ) iv_registered_tools = iv_registered_tools ).
       APPEND LINES OF VALUE string_table( ( |{ range-page }| ) ( encode_patch( history_navigation( range ) ) )
         ( encode_patch( messages ) ) ( encode_patch( navigation( is_history ) ) ) ( encode_patch( panel ) )
-        ( encode_patch( attachment( is_history ) ) ) ( |{ lines( is_history-skills-selection ) }| ) ) TO packet.
+        ( encode_patch( attachment( is_history ) ) ) ( |{ applied_skill_count( is_history-skills ) }| ) ) TO packet.
     ELSEIF iv_patch = 'STATUS'.
       DO 7 TIMES. APPEND INITIAL LINE TO packet. ENDDO.
     ENDIF.
@@ -295,10 +319,12 @@ CLASS lcl_chat_view IMPLEMENTATION.
     ENDIF.
     rv_html = rv_html && '<button type="button" class="menu navAction"'
       && ' onclick="return requestSkillAction(&quot;SKILL_MANAGE&quot;)">技能管理</button>'.
+    rv_html = rv_html && '<button type="button" class="menu navAction"'
+      && ' onclick="return requestReuseAction(&quot;REUSE_OPEN&quot;)">需求管理</button>'.
+    rv_html = rv_html && '<button type="button" class="menu navAction"'
+      && ' onclick="return requestReuseAction(&quot;REUSE_FROM_CHAT&quot;)">从对话生成技能</button>'.
     rv_html = rv_html && '<div class="section">Quick Actions</div>'
-      && '<button type="button" class="menu quickButton" onclick="chooseQuick(&quot;Q1&quot;)">读取 SAP 源码</button>'
       && '<button type="button" class="menu quickButton" onclick="chooseQuick(&quot;Q2&quot;)">分析程序</button>'
-      && '<button type="button" class="menu quickButton" onclick="chooseQuick(&quot;Q3&quot;)">分析错误</button>'
       && session_navigation( is_history )
       && '<a class="menuDanger" href="SAPEVENT:EXIT">退出</a>'
       && '</div></div>'.
@@ -395,6 +421,117 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && |{ lv_day+0(4) }-{ lv_day+4(2) }-{ lv_day+6(2) } { lv_time+0(2) }:{ lv_time+2(2) }</div>|.
   ENDMETHOD.
 
+  METHOD reuse_content.
+    DATA(heading) = COND string( WHEN history-reuse_dialog = abap_true THEN '从对话生成技能' ELSE '需求管理' ).
+    rv_html = |<div class="skillBox" role="region" aria-labelledby="skillHeading"><h2 id="skillHeading">{ heading }</h2>|
+      && '<button type="button" onclick="return requestReuseAction(&quot;REUSE_CLOSE&quot;)">返回聊天</button>'.
+    IF history-reuse_detail-request_id IS NOT INITIAL.
+      rv_html = rv_html && reuse_detail( history ) && '</div>'.
+      RETURN.
+    ENDIF.
+    IF history-reuse_dialog = abap_true.
+      IF history-reuse_feedback IS NOT INITIAL.
+        rv_html = rv_html && |<p role="status">{ escape_text( history-reuse_feedback ) }</p>|.
+      ENDIF.
+      rv_html = rv_html && '<div class="skillHelp"><label>补充适用范围或业务规则<br>'
+        && '<input id="reuseFocus" maxlength="600"></label> '
+        && '<button type="button" onclick="return requestReuseAction(&quot;REUSE_DIALOG_RETRY&quot;)">按补充重新生成</button></div>'.
+    ENDIF.
+    IF history-reuse_dialog = abap_true AND history-reuse_draft-id IS NOT INITIAL.
+      rv_html = rv_html && '<div class="skillPreview"><h3>技能预览</h3>'
+        && |<p>{ escape_text( history-reuse_draft-title ) }</p><p>实现说明｜{ escape_text( history-reuse_draft-logic ) }</p>|.
+      IF history-reuse_draft-tool_decision IS NOT INITIAL.
+        rv_html = rv_html
+          && |<p><strong>需新增业务工具｜{ escape_text( history-reuse_draft-tool_decision ) }</strong>|
+          && | · { escape_text( history-reuse_draft-tool_reason ) }</p>|.
+      ENDIF.
+      rv_html = rv_html
+        && '<h4>SKILL.md</h4>'
+        && |<pre class="skillMarkdown">{ escape_text( iv_text = history-reuse_draft-markdown iv_preserve_whitespace = abap_true ) }</pre>|.
+      IF history-reuse_draft-abap_draft IS NOT INITIAL.
+        rv_html = rv_html && '<h4>ABAP 草稿</h4><p>这份草稿会一起打包，供开发者审阅。</p>'
+          && |<pre class="skillMarkdown">{ escape_text( iv_text = history-reuse_draft-abap_draft iv_preserve_whitespace = abap_true ) }</pre>|.
+      ELSEIF history-reuse_draft-require_tool = abap_true.
+        rv_html = rv_html && '<p>本次尚未生成可供审阅的 ABAP 草稿，资料包会附上需求说明和技能草稿。</p>'.
+      ENDIF.
+      IF history-reuse_draft-tool_decision = '否'.
+        rv_html = rv_html && |<button type="button" data-skill-etag="{ history-reuse_draft-id }"|
+          && ' onclick="return requestReuseAction(&quot;REUSE_DOWNLOAD&quot;,this)">下载 SKILL.md</button>'
+          && '<p>下载后可在「技能管理」上传使用。</p>'.
+      ELSEIF history-reuse_draft-require_tool = abap_true.
+        rv_html = rv_html && |<button type="button" data-skill-etag="{ history-reuse_draft-id }"|
+          && ' onclick="return requestReuseAction(&quot;REUSE_SUBMIT&quot;,this)">确认提交并发送微信资料包</button>'.
+      ENDIF.
+      rv_html = rv_html && '</div>'.
+    ENDIF.
+    IF history-reuse_dialog = abap_true.
+      rv_html = rv_html && '</div>'.
+      RETURN.
+    ENDIF.
+    rv_html = rv_html && '<h3>已提交的开发需求</h3>'.
+    IF history-reuse_requests IS INITIAL.
+      rv_html = rv_html && '<p>暂无已提交的开发需求。</p>'.
+    ENDIF.
+    LOOP AT history-reuse_requests INTO DATA(row).
+      rv_html = rv_html && |<div class="skillRow"><strong>{ escape_text( CONV string( row-title ) ) }</strong>|
+        && | · { escape_text( CONV string( row-owner ) ) } · { escape_text( CONV string( row-work_status ) ) }|
+        && |<p>{ escape_text( CONV string( row-logic ) ) }</p>|
+        && |<button type="button" data-skill-id="{ row-request_id }"|
+        && ' onclick="return requestReuseAction(&quot;REUSE_DETAILS&quot;,this)">查看详情</button></div>'.
+    ENDLOOP.
+    IF history-reuse_reviewer = abap_true. rv_html = rv_html && reuse_review( history ). ENDIF.
+    rv_html = rv_html && '</div>'.
+  ENDMETHOD.
+
+  METHOD reuse_detail.
+    DATA(row) = history-reuse_detail.
+    DATA(delivery) = history-reuse_delivery.
+    DATA(state) = COND string( WHEN delivery-status = 'FOUND'
+      THEN |微信已接受 { delivery-accepted }，待发 { delivery-waiting }，需核对 { delivery-other }|
+      WHEN delivery-status = 'RECORDED' THEN 'AstrBot 已接收，微信结果稍后查询'
+      WHEN delivery-status = 'FAILED' THEN '派送失败，请联系管理员'
+      WHEN delivery-status IS INITIAL THEN '暂无投递记录' ELSE '已进入待发队列' ).
+    rv_html = '<div class="skillPreview"><button type="button"'
+      && ' onclick="return requestReuseAction(&quot;REUSE_BACK&quot;)">返回需求列表</button>'
+      && |<h3>{ escape_text( CONV string( row-title ) ) }</h3>|
+      && |<p>需求号 { row-request_id } · 申请账号 { escape_text( CONV string( row-owner ) ) }</p>|
+      && |<p>状态 { escape_text( CONV string( row-work_status ) ) } · { escape_text( state ) }</p>|
+      && |<h4>实现说明</h4><p>{ escape_text( CONV string( row-logic ) ) }</p>|
+      && |<button type="button" data-skill-id="{ row-request_id }"|
+      && ' onclick="return requestReuseAction(&quot;REUSE_DETAILS&quot;,this)">刷新投递状态</button>'.
+    IF history-reuse_legacy_zip = abap_true.
+      rv_html = rv_html && |<button type="button" data-skill-id="{ row-request_id }"|
+        && ' onclick="return requestReuseAction(&quot;REUSE_ZIP&quot;,this)">下载历史资料包</button>'.
+    ENDIF.
+    rv_html = rv_html && '</div>'.
+  ENDMETHOD.
+
+  METHOD reuse_review.
+    rv_html = '<h3>业务工具审批</h3>'.
+    IF history-reuse_candidates IS INITIAL.
+      rv_html = rv_html && '<p>暂无已登记的业务工具候选版本。</p>'. RETURN.
+    ENDIF.
+    rv_html = rv_html && '<div class="skillHelp"><label>需求 <select id="reviewRequest">'.
+    LOOP AT history-reuse_requests INTO DATA(req) WHERE require_tool = abap_true.
+      rv_html = rv_html && |<option value="{ req-request_id }">{ escape_text( CONV string( req-title ) ) }</option>|.
+    ENDLOOP.
+    rv_html = rv_html && '</select></label><br><label>已登记的工具版本 <select id="reviewTool">'.
+    DATA approval TYPE zai_reuse_appr.
+    LOOP AT history-reuse_candidates INTO DATA(tool).
+      CLEAR approval.
+      READ TABLE history-reuse_approvals WITH KEY tool_name = tool-name revision = tool-revision INTO approval.
+      rv_html = rv_html && |<option value="{ escape_text( CONV string( tool-name ) ) }" data-tag="{ approval-etag }">|
+        && |{ escape_text( CONV string( tool-name ) ) } · { escape_text( CONV string( tool-revision ) ) }|
+        && | · { escape_text( CONV string( approval-phase ) ) }</option>|.
+    ENDLOOP.
+    rv_html = rv_html && '</select></label><br><label>操作 <select id="reviewOperation">'
+      && '<option value="APPROVE_TEST">批准试用</option><option value="PASS_TEST">登记试用通过</option>'
+      && '<option value="PUBLISH">批准正式发布</option><option value="STOP">停用</option></select></label><br>'
+      && '<label>试用 SAP 账号 <input id="reviewTester" maxlength="12"></label><br>'
+      && '<label>验收记录 <input id="reviewEvidence" maxlength="160"></label><br>'
+      && '<button type="button" onclick="return requestReuseAction(&quot;REUSE_REVIEW&quot;)">确认审批</button></div>'.
+  ENDMETHOD.
+
   METHOD skill_content.
     DATA(lv_title) = COND string( WHEN is_panel-mode = 'ADMIN' THEN '技能管理' ELSE '本会话技能' ).
     rv_html = |<div class="skillBox" role="region" aria-labelledby="skillHeading"><h2 id="skillHeading">{ lv_title }</h2>|
@@ -415,9 +552,14 @@ CLASS lcl_chat_view IMPLEMENTATION.
     DATA(global) = COND string( WHEN is_panel-scope = 'G' THEN ' selected="selected"' ).
     DATA(enabled) = COND string( WHEN is_panel-state = 'ENABLED' THEN ' selected="selected"' ).
     DATA(disabled) = COND string( WHEN is_panel-state = 'DISABLED' THEN ' selected="selected"' ).
-    rv_html = '<div class="skillHelp"><label>范围 <select id="skillScope">'
-      && |<option value="P"{ personal }>我的技能</option><option value="G"{ global }>全局技能</option>|
-      && '</select></label> <label>名称或用途 '
+    rv_html = '<div class="skillHelp">'.
+    IF is_panel-inherits = abap_true.
+      rv_html = rv_html && '<input type="hidden" id="skillScope" value="P">'.
+    ELSE.
+      rv_html = rv_html && '<label>范围 <select id="skillScope">'
+        && |<option value="P"{ personal }>我的技能</option><option value="G"{ global }>全局技能</option>| && '</select></label> '.
+    ENDIF.
+    rv_html = rv_html && '<label>名称或用途 '
       && |<input id="skillKeyword" maxlength="100" value="{ escape_text( is_panel-keyword ) }"></label> |.
     IF is_panel-mode = 'ADMIN'.
       rv_html = rv_html && '<label>状态 <select id="skillState"><option value="">全部</option>'
@@ -443,28 +585,24 @@ CLASS lcl_chat_view IMPLEMENTATION.
 
   METHOD skill_deploy_label.
     CASE iv_mode.
-      WHEN 'A'. rv_label = '全员部署 · 每问必用'.
-      WHEN 'M'. rv_label = '全员部署 · 命中场景时必用'.
+      WHEN 'A'. rv_label = '全局部署 · 每问使用'.
+      WHEN 'M'. rv_label = '全局部署 · 按场景使用'.
     ENDCASE.
   ENDMETHOD.
 
   METHOD skill_admin.
     rv_html = '<div class="skillHelp"><p><strong>技能怎么用</strong>　技能可以指导 AI 查资料和回答。</p>'
-      && '<p>上传或生成 SKILL.md，确认保存并启用后，在「本会话技能」中选择。</p>'.
+      && '<p>上传 SKILL.md，确认保存并启用后，在「本会话技能」中选择。</p>'.
     IF is_panel-can_manage = abap_true AND is_panel-scope = 'G'.
-      rv_html = rv_html && '<p>全员部署覆盖当前客户端，ABAP 开头的账号除外。这些账号仍可手选已启用的技能。</p>'.
+      rv_html = rv_html && '<p><strong>按场景使用（推荐）</strong>：仅在问题符合技能用途时加载，适合查接口、找增强等专项任务。</p>'
+        && '<p><strong>每问使用</strong>：在适用会话的每个新问题加载规则，适合通用的表达要求。</p>'
+        && '<p>部署后在「本会话技能」查看。ABAP 开头的账号默认不应用，可手动启用。各会话可单独停用。</p>'.
     ENDIF.
     rv_html = rv_html && '</div>' && skill_filters( is_panel ).
     DATA(can_edit) = boolc( is_panel-scope = 'P' OR is_panel-can_manage = abap_true ).
     IF can_edit = abap_true.
       rv_html = rv_html && '<button type="button" class="smallButton"'
         && ' onclick="return requestSkillAction(&quot;SKILL_UPLOAD&quot;)">上传 SKILL.md</button>'.
-      IF is_panel-scope = 'P' AND is_panel-owner IS INITIAL.
-        DATA(requirements) = escape_text( iv_text = is_panel-requirements iv_preserve_whitespace = abap_true ).
-        rv_html = rv_html && '<p><label for="skillRequirements">描述用途、步骤和回答方式</label></p>'
-          && |<textarea id="skillRequirements" class="skillMarkdown" rows="3" maxlength="8000">{ requirements }</textarea>|
-          && '<button type="button" onclick="return requestSkillAction(&quot;SKILL_GENERATE&quot;)">生成个人技能</button>'.
-      ENDIF.
       IF is_panel-editor IS NOT INITIAL.
         DATA(markdown) = escape_text( iv_text = is_panel-editor iv_preserve_whitespace = abap_true ).
         rv_html = rv_html && '<div class="skillPreview"><label for="skillEditor">编辑 SKILL.md</label>'
@@ -485,8 +623,10 @@ CLASS lcl_chat_view IMPLEMENTATION.
       rv_html = rv_html && '<div class="skillPreview"><h3>保存预览</h3>'
         && |<div><strong>{ lv_name }</strong> ({ lv_id }) · { scope_label }</div><p>{ lv_preview_note }</p>|
         && |<p>{ escape_text( is_panel-preview-description ) }</p>| && skill_tools( is_panel-preview )
+        && |<pre class="skillMarkdown">{ escape_text( iv_text = is_panel-preview_markdown iv_preserve_whitespace = abap_true ) }</pre>|
         && |<button type="button" id="skillConfirmSave" data-skill-etag="{ lv_key }"|
-        && | onclick="return requestSkillAction(&quot;SKILL_INSTALL&quot;,this)">{ lv_preview_action }</button></div>|.
+        && | onclick="return requestSkillAction(&quot;SKILL_INSTALL&quot;,this)">{ lv_preview_action }</button>|
+        && '<button type="button" onclick="return requestSkillAction(&quot;SKILL_CANCEL&quot;)">取消</button></div>'.
     ENDIF.
     IF is_panel-publish_token IS NOT INITIAL.
       DATA(publish_note) = COND string( WHEN is_panel-publish_target-deploy_mode IS NOT INITIAL
@@ -535,9 +675,9 @@ CLASS lcl_chat_view IMPLEMENTATION.
         ENDIF.
         IF entry-scope = 'G' AND entry-enabled = abap_true.
           rv_html = rv_html && |<button type="button"{ attrs }|
-            && ' onclick="return requestSkillAction(&quot;SKILL_DEPLOY_A&quot;,this)">部署：每问必用</button> '
+            && ' onclick="return requestSkillAction(&quot;SKILL_DEPLOY_M&quot;,this)">一键部署（按场景）</button> '
             && |<button type="button"{ attrs }|
-            && ' onclick="return requestSkillAction(&quot;SKILL_DEPLOY_M&quot;,this)">部署：命中场景时必用</button> '.
+            && ' onclick="return requestSkillAction(&quot;SKILL_DEPLOY_A&quot;,this)">部署（每问使用）</button> '.
           IF entry-deploy_mode IS NOT INITIAL.
             rv_html = rv_html && |<button type="button"{ attrs }|
               && ' onclick="return requestSkillAction(&quot;SKILL_REVOKE&quot;,this)">撤回部署</button>'.
@@ -561,14 +701,44 @@ CLASS lcl_chat_view IMPLEMENTATION.
     ENDIF.
   ENDMETHOD.
 
+  METHOD applied_skill_count.
+    DATA active TYPE HASHED TABLE OF string WITH UNIQUE KEY table_line.
+    LOOP AT is_panel-selection INTO DATA(raw).
+      DATA(ref) = lcl_chat_skill_runtime=>canonical_ref( raw ).
+      CHECK ref IS NOT INITIAL.
+      " 普通账号的全局技能从当前部署清单计入，避免旧手选重复或覆盖会话停用。
+      IF is_panel-inherits = abap_false OR ref(2) = 'P:'.
+        INSERT ref INTO TABLE active.
+      ENDIF.
+    ENDLOOP.
+    LOOP AT is_panel-inherited INTO DATA(deployed).
+      ref = |G:{ deployed-skill_id }|.
+      IF lcl_chat_skill_runtime=>deployment_applies( iv_ref = ref iv_inherits = is_panel-inherits
+          it_selected = is_panel-selection it_muted = is_panel-muted_deployments ) = abap_true.
+        INSERT ref INTO TABLE active.
+      ENDIF.
+    ENDLOOP.
+    count = lines( active ).
+  ENDMETHOD.
+
   METHOD skill_selection.
     rv_html = '<p>可按页选择当前会话使用的技能。应用选择后，其他页已选技能继续保留。</p>'
       && skill_filters( is_panel ).
     IF is_panel-inherited IS NOT INITIAL.
-      rv_html = rv_html && '<h3>全员部署</h3>'.
+      rv_html = rv_html && '<h3>已部署的技能</h3><p>在这里应用或停用，只影响当前会话。</p>'.
       LOOP AT is_panel-inherited INTO DATA(inherited).
         DATA(label) = skill_deploy_label( inherited-deploy_mode ).
-        rv_html = rv_html && |<p><strong>{ escape_text( inherited-name ) }</strong> · { label }</p>|.
+        DATA(deployed_ref) = |G:{ inherited-skill_id }|.
+        DATA(applied) = lcl_chat_skill_runtime=>deployment_applies( iv_ref = deployed_ref iv_inherits = is_panel-inherits
+          it_selected = is_panel-selection it_muted = is_panel-muted_deployments ).
+        DATA(state) = COND string( WHEN applied = abap_true THEN '本会话已应用' ELSE '本会话未应用' ).
+        DATA(action) = COND string( WHEN applied = abap_true THEN 'SKILL_MUTE_DEPLOYED' ELSE 'SKILL_APPLY_DEPLOYED' ).
+        DATA(button) = COND string( WHEN applied = abap_true THEN '本会话停用' ELSE '应用到本会话' ).
+        rv_html = rv_html && '<div class="skillRow">'
+          && |<strong>{ escape_text( inherited-name ) }</strong> <span class="skillState">{ label } · { state }</span>|
+          && |<p>{ escape_text( inherited-description ) }</p>|
+          && |<button type="button" data-skill-id="{ escape_text( inherited-skill_id ) }"|
+          && | onclick="return requestSkillAction(&quot;{ action }&quot;,this)">{ button }</button></div>|.
       ENDLOOP.
     ENDIF.
     IF is_panel-selection IS NOT INITIAL.
@@ -579,6 +749,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
     IF is_panel-entries IS INITIAL. rv_html = rv_html && '<p>没有匹配的已启用技能。</p>'. ENDIF.
     rv_html = rv_html && '<div id="skillSelection">'.
     LOOP AT is_panel-entries INTO DATA(entry) WHERE enabled = abap_true.
+      IF entry-scope = 'G' AND entry-deploy_mode IS NOT INITIAL. CONTINUE. ENDIF.
       DATA(ref) = |{ entry-scope }:{ entry-skill_id }|.
       DATA(lv_id) = escape_text( ref ).
       DATA(lv_checked) = COND string( WHEN line_exists( is_panel-selection[ table_line = ref ] )
@@ -586,6 +757,8 @@ CLASS lcl_chat_view IMPLEMENTATION.
         THEN ' checked="checked"' ).
       rv_html = rv_html && '<div class="skillRow"><label>'
         && |<input type="checkbox" value="{ lv_id }"{ lv_checked }><strong>{ escape_text( entry-name ) }</strong></label>|
+        && COND string( WHEN entry-scope = 'P' THEN ' <span class="skillState">个人技能</span>'
+          ELSE ' <span class="skillState">全局技能</span>' )
         && |<p>{ escape_text( entry-description ) }</p></div>|.
     ENDLOOP.
     rv_html = rv_html && '</div><button type="button" class="smallButton"'
@@ -684,6 +857,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
       CASE <message>-role.
         WHEN zif_llm_client=>role_user.
           rv_html = rv_html && tool_chain( it_rounds = lt_rounds iv_requests = lv_requests iv_detail_key = lv_detail_key ) && lv_turn_html.
+          rv_html = rv_html && file_links( it_files = it_files iv_question = question ).
           CLEAR: lv_requests, lt_rounds, lv_turn_html, lv_detail_key.
           ADD 1 TO question.
           lv_content = escape_text( iv_text = <message>-content ).
@@ -737,11 +911,28 @@ CLASS lcl_chat_view IMPLEMENTATION.
       lv_turn_html = lv_turn_html && lv_bubble && lv_content && '</div></div>'.
     ENDLOOP.
     rv_html = rv_html && tool_chain( it_rounds = lt_rounds iv_requests = lv_requests iv_detail_key = lv_detail_key ) && lv_turn_html.
+    rv_html = rv_html && file_links( it_files = it_files iv_question = question ).
     " 新会话已有一条内部系统消息，按可见内容判断是否给出输入提示。
     IF rv_html IS INITIAL.
       rv_html = '<div class="empty" id="chatEmpty"><div>请输入问题开始对话。</div>'
         && '<div>也可以从导航选择快捷操作，填写程序名或错误描述。</div></div>'.
     ENDIF.
+  ENDMETHOD.
+
+  METHOD file_links.
+    LOOP AT it_files INTO DATA(card) WHERE question = iv_question.
+      IF html IS INITIAL. html = '<div class="msg chatFiles" aria-label="下载文件">'. ENDIF.
+      DATA(title) = escape_text( card-file-filename ).
+      html = html && |<div><button class="toolToggle" type="button" data-file-id="{ card-file-id }"|
+        && | onclick="return downloadChatFile(this)">下载 { title }</button>|.
+      IF card-file-row_count > 0.
+        html = html && | <span>{ card-file-row_count } 行|.
+        IF card-file-limited = abap_true. html = html && ' · 本次结果有截断'. ENDIF.
+        html = html && '</span>'.
+      ENDIF.
+      html = html && '</div>'.
+    ENDLOOP.
+    IF html IS NOT INITIAL. html = html && '</div>'. ENDIF.
   ENDMETHOD.
 
   METHOD evidence_answer.
@@ -785,7 +976,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
   METHOD execution_panel.
     DATA steps TYPE string_table.
     DATA rows TYPE i.
-    IF is_run-progress-image_started = abap_true. APPEND '已发起图片识别' TO steps. ENDIF.
+    IF is_run-progress-image_started = abap_true. APPEND '已发起附件读取' TO steps. ENDIF.
     IF is_run-progress-model_started = abap_true. APPEND '已请求模型回复' TO steps. ENDIF.
     IF is_run-deep = abap_true.
       DATA round TYPE i.
@@ -902,6 +1093,9 @@ CLASS lcl_chat_view IMPLEMENTATION.
       DATA(name) = escape_text( iv_text = <call>-function-name ).
       DATA(parameters) = COND string( WHEN <call>-function-json_response IS INITIAL THEN '（参数为空）'
         ELSE <call>-function-json_response ).
+      IF <call>-function-name = zcl_ai_tool_generate_file=>gc_name.
+        parameters = '文件正文可在答复下方下载。'.
+      ENDIF.
       " 参数中的引号、空格和换行作为原文显示，保留行首换行。
       rv_html = rv_html && |<div class="toolCall"><div class="toolCallName">{ name }</div>|
         && |<pre class="toolArgs"><span>{ escape_text( iv_text = parameters iv_preserve_whitespace = abap_true ) }</span></pre></div>|.
@@ -910,11 +1104,9 @@ CLASS lcl_chat_view IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD input_area.
-    DATA(lv_mode) = COND string( WHEN is_history-draft_action = 'Q1' OR is_history-draft_action = 'Q2'
-      OR is_history-draft_action = 'Q3' THEN is_history-draft_action ).
+    DATA(lv_mode) = COND string( WHEN is_history-draft_action = 'Q2' THEN 'Q2' ).
     DATA(lv_draft) = CONV string( '' ).
     DATA(lv_draft_attr) = CONV string( '' ).
-    DATA(lv_image_label) = CONV string( '附加图片' ).
     DATA(lv_send_disabled) = COND string( WHEN is_history-skills-mode IS NOT INITIAL OR is_history-busy = abap_true
       OR is_history-paused = abap_true OR is_history-retry_available = abap_true THEN ` disabled="disabled"` ).
     DATA(chat_mode) = COND string( WHEN is_history-deep_mode = abap_true THEN 'deep' ELSE 'normal' ).
@@ -923,7 +1115,6 @@ CLASS lcl_chat_view IMPLEMENTATION.
       lv_draft = ` ` && escape_text( iv_text = is_history-draft_prompt iv_line_break = '&#10;' ).
       lv_draft_attr = ' data-draft="1"'.
     ENDIF.
-    IF is_history-image_bytes > 0. lv_image_label = '更换图片'. ENDIF.
     rv_html =
       '<tr>'
       && '<td id="inputArea" class="inputArea" valign="top">'
@@ -954,10 +1145,11 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '<button type="button" id="chatContinue" class="smallButton" onclick="return resumeChat(&quot;RUN_CONTINUE&quot;)">继续查证</button>'
       && '<button type="button" id="chatRetry" class="smallButton" onclick="return resumeChat(&quot;RUN_RETRY&quot;)">重试上一问</button>'
       && '<button type="button" id="chatFinish" class="smallButton" onclick="return resumeChat(&quot;RUN_FINISH&quot;)">按已有证据作答</button></span>'
-      && '<button type="button" id="chatImageButton" class="smallButton imageButton" title="一张 PNG 或 JPEG 图片，最大 2 MiB"'
-      && ' onclick="return requestDraft(&quot;IMAGE_ATTACH&quot;)">' && lv_image_label && '</button>'
+      && '<button type="button" id="chatImageButton" class="smallButton imageButton"'
+      && ' title="可多选图片、PDF、Office 或文本，单个 2 MiB，合计 4 MiB"'
+      && ' onclick="return requestDraft(&quot;IMAGE_ATTACH&quot;)">添加附件</button>'
       && '<button type="button" id="chatSkillButton" class="smallButton" onclick="return requestSkillAction(&quot;SKILL_PICK&quot;)">'
-      && |本会话技能 ({ lines( is_history-skills-selection ) })</button>|
+      && |本会话技能 ({ applied_skill_count( is_history-skills ) })</button>|
       && '<button type="button" class="smallButton" onclick="return requestSessionAction(&quot;NEW&quot;)">新会话</button>'
       && '<span class="status" id="chatRunStatus" role="status" aria-live="polite">' && iv_status_html && '</span>'
       && '<span id="quickError" class="quickError" role="alert"></span>'
@@ -968,14 +1160,18 @@ CLASS lcl_chat_view IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD attachment.
-    CHECK is_history-image_bytes > 0.
-    rv_html = '<div class="imageAttachment" id="imageAttachment"><span>'
-      && escape_text( iv_text = is_history-image_name iv_line_break = ' ' )
-      && |（{ is_history-image_bytes } 字节）</span>|.
+    CHECK is_history-attachments IS NOT INITIAL.
+    rv_html = '<div class="imageAttachment" id="imageAttachment">'.
+    LOOP AT is_history-attachments INTO DATA(file).
+      DATA(index) = sy-tabix.
+      rv_html = rv_html && '<div><span>' && escape_text( iv_text = file-name iv_line_break = ' ' )
+        && |（{ file-size } 字节）</span>|
+        && |<button type="button" onclick="return requestDraft(&quot;IMAGE_REMOVE&quot;,&quot;{ index }&quot;)">移除</button></div>|.
+    ENDLOOP.
     IF is_history-image_recognized = abap_true.
-      rv_html = rv_html && ' <span>已识别，可重试发送</span>'.
+      rv_html = rv_html && '<div>附件已读取，可重试发送</div>'.
     ENDIF.
-    rv_html = rv_html && '<button type="button" onclick="return requestDraft(&quot;IMAGE_REMOVE&quot;)">移除</button></div>'.
+    rv_html = rv_html && '</div>'.
   ENDMETHOD.
 
   METHOD context_panel.
@@ -1474,19 +1670,17 @@ CLASS lcl_chat_view IMPLEMENTATION.
       'function field(id){return document.getElementById(id);}'
       && 'function labelText(el,s){while(el.firstChild){el.removeChild(el.firstChild);}el.appendChild(document.createTextNode(s));}'
       && 'function chooseQuick(mode,focusComposer){'
-      && '  var titles={Q1:"读取 SAP 源码",Q2:"分析程序",Q3:"分析错误"};'
-      && '  if(mode!==""&&!titles[mode]){return;}'
-      && '  var p=field("prompt"),label=field("promptLabel"),errorMode=mode==="Q3";'
-      && '  var desc=errorMode?"错误描述或图片":"补充说明（可选）";'
+      && '  if(mode!==""&&mode!=="Q2"){return;}'
+      && '  var p=field("prompt"),label=field("promptLabel"),desc="补充说明（可选）";'
       && '  field("quick_mode").value=mode;field("quickOptions").style.display=mode?"block":"none";'
-      && '  labelText(field("quickTitle"),titles[mode]||"");labelText(field("quickError"),"");'
-      && '  labelText(field("programLabel"),errorMode?"程序名（可选）":"程序名（必填）");'
-      && '  field("programName").setAttribute("aria-required",mode&&!errorMode?"true":"false");'
+      && '  labelText(field("quickTitle"),mode?"分析程序":"");labelText(field("quickError"),"");'
+      && '  labelText(field("programLabel"),"程序名（必填）");'
+      && '  field("programName").setAttribute("aria-required",mode?"true":"false");'
       && '  label.style.display=mode?"block":"none";labelText(label,mode?desc:"");'
       && '  p.setAttribute("aria-label",mode?desc:"聊天消息");'
-      && '  p.setAttribute("placeholder",errorMode?"请粘贴错误原文，可包含多行":(mode?"可填写行号、方法或关注点":"请输入问题……"));'
+      && '  p.setAttribute("placeholder",mode?"可填写行号、方法或关注点":"请输入问题……");'
       && '  if(typeof closeChatPanels==="function"){closeChatPanels();}fitChat();'
-      && '  if(focusComposer!==false){(mode&&!errorMode?field("programName"):p).focus();}'
+      && '  if(focusComposer!==false){(mode?field("programName"):p).focus();}'
       && '}'
       && 'function requestSessionAction(action,button){'
       && '  var id=button?button.getAttribute("data-session-id"):"", question="";'
@@ -1508,6 +1702,23 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '  return requestDraft(action,id);'
       && '}'
       && 'function skillEditorDirty(){var save=field("skillConfirmSave");if(save){save.disabled=true;}}'
+      && 'function requestReuseAction(action,button){'
+      && '  if(action==="REUSE_DIALOG_RETRY"){'
+      && '    var focus=field("reuseFocus"),encoded=field("skill_value_b64");'
+      && '    if(!focus||!/\S/.test(focus.value)){return false;}'
+      && '    encoded.value=utf8ToBase64Url(focus.value);'
+      && '    try{return requestDraft(action);}finally{encoded.value="";}'
+      && '  }'
+      && '  if(action==="REUSE_REVIEW"){'
+      && '    var tool=field("reviewTool"),request=field("reviewRequest"),operation=field("reviewOperation");'
+      && '    if(!tool.value||!request.value||!window.confirm("确认提交这项审批操作？")){return false;}'
+      && '    var value=field("skill_value_b64"),tag=field("skill_etag");'
+      && '    value.value=utf8ToBase64Url(JSON.stringify({id:request.value,name:tool.value,action:operation.value,tester:field("reviewTester").value,evidence:field("reviewEvidence").value}));'
+      && '    tag.value=tool.options[tool.selectedIndex].getAttribute("data-tag")||"";'
+      && '    try{return requestDraft(action);}finally{value.value="";tag.value="";}'
+      && '  }'
+      && '  return requestSkillAction(action,button);'
+      && '}'
       && 'function requestSkillAction(action,button){'
       && '  var payload=button?button.getAttribute("data-skill-id")||"":"";'
       && '  var tag=button?button.getAttribute("data-skill-etag")||"":"";'
@@ -1515,8 +1726,8 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '    var scope=field("skillScope"),state=field("skillState"),owner=field("skillOwner"),word=field("skillKeyword");'
       && '    payload=[scope.value,state?state.value:"",scope.value==="P"&&owner?owner.value:"",word.value].join("\n");'
       && '  }'
-      && '  if(action==="SKILL_GENERATE"||action==="SKILL_REVIEW"){'
-      && '    var editor=field(action==="SKILL_GENERATE"?"skillRequirements":"skillEditor");'
+      && '  if(action==="SKILL_REVIEW"){'
+      && '    var editor=field("skillEditor");'
       && '    if(!editor||!/\S/.test(editor.value)){return false;}payload=editor.value;'
       && '  }'
       && '  if(action==="SKILL_DELETE"||action==="SKILL_DISABLE"||action==="SKILL_DEPLOY_A"'
@@ -1524,7 +1735,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '    if(!button||!payload){return false;}var title=button.getAttribute("data-skill-title")||payload;'
       && '    var deployed=button.getAttribute("data-skill-deployed");'
       && '    var label=action==="SKILL_DELETE"?"卸载":action==="SKILL_DISABLE"?"停用":action==="SKILL_REVOKE"?"撤回全员部署":'
-      && '      action==="SKILL_DEPLOY_A"?"全员部署，每问必用（ABAP 开头账号除外）":"全员部署，命中场景时必用（ABAP 开头账号除外）";'
+      && '      action==="SKILL_DEPLOY_A"?"全员部署，每问使用":"全员部署，按场景使用";'
       && '    if((action!=="SKILL_DISABLE"||deployed)&&!window.confirm(label+"「"+title+"」？")){return false;}'
       && '  }'
       && '  if(action==="SKILL_APPLY"){'
@@ -1559,10 +1770,10 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '  if(field("skillHeading")||liveBusy||livePaused||liveRetry){return false;}'
       && '  var mode=field("quick_mode").value,pr=field("programName"),name=pr.value.replace(/^\s+|\s+$/g,"").toUpperCase();'
       && '  field("program_b64").value="";hidden.value="";labelText(field("quickError"),"");'
-      && '  if((mode==="Q1"||mode==="Q2")&&!name){return inputError(pr,"请输入程序名。");}'
+      && '  if(mode&&!name){return inputError(pr,"请输入程序名。");}'
       && '  if(mode&&name&&(name.length>40||/\s/.test(name))){return inputError(pr,"程序名最多 40 个字符，不能含空白。");}'
-      && '  if((!mode||mode==="Q3")&&!/\S/.test(p.value)&&!field("imageAttachment"))'
-      && '    {return inputError(p,mode?"请输入错误描述，或附加一张图片。":"请输入消息，或附加一张图片。");}'
+      && '  if(!mode&&!/\S/.test(p.value)&&!field("imageAttachment"))'
+      && '    {return inputError(p,"请输入消息，或添加附件。");}'
       && '  if(mode){field("program_b64").value=utf8ToBase64Url(name);}'
       && '  hidden.value=utf8ToBase64Url(p.value);'
       && '  if(!liveViewToken){return true;}return beginChat("SEND",{quick_mode:mode,program_b64:field("program_b64").value,'
@@ -1703,6 +1914,12 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '  var posted=false;try{form.submit();posted=true;}catch(e){}'
       && '  window.setTimeout(function(){if(form.parentNode){form.parentNode.removeChild(form);}},0);return posted;'
       && '}'
+      && 'function downloadChatFile(button){'
+      && '  var id=button.getAttribute("data-file-id")||"";'
+      && '  if(!/^[0-9A-F]{32}$/.test(id)||!postLive("FILE_DOWNLOAD",{file_id:id})){'
+      && '    labelText(field("chatRunStatus"),"无法打开文件下载，请重试。");'
+      && '  }return false;'
+      && '}'
       && 'function selectChatMode(mode){'
       && '  var choice=field("chatMode"),revision=field("chatModeRevision");'
       && '  if(!choice||mode===choice.value){return false;}'
@@ -1765,7 +1982,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '    var parts=[],title=field("quickTitle");'
       && '    if(pendingDraft.mode){parts.push((title.textContent||title.innerText)+(pendingDraft.program?" "+pendingDraft.program:""));}'
       && '    if(/\S/.test(pendingDraft.prompt)){parts.push(pendingDraft.prompt);}'
-      && '    if(field("imageAttachment")){parts.push("已附加图片");}'
+      && '    if(field("imageAttachment")){parts.push("已添加附件");}'
       && '    pendingQuestion=parts.join("\n");'
       && '    prompt.value="";field("programName").value="";chooseQuick("",false);'
       && '    field("prompt_b64").value="";field("program_b64").value="";prompt.focus();'
@@ -1831,7 +2048,6 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '      replaceHistory(packet[10],decodeLive(packet[11]),decodeLive(packet[12]),packet[6]==="1"&&packet[7]===liveTicket);'
       && '      replacePanel("chatNav",decodeLive(packet[13]));replacePanel("chatContext",decodeLive(packet[14]));'
       && '      field("chatAttachment").innerHTML=decodeLive(packet[15]);'
-      && '      labelText(field("chatImageButton"),field("imageAttachment")?"更换图片":"附加图片");'
       && '      labelText(field("chatSkillButton"),"本会话技能 ("+Number(packet[16])+")");'
       && '    }'
       && '    liveRevision=revision;liveBusy=packet[4]==="1";livePaused=packet[5]==="1";liveRetry=packet[6]==="1";liveTicket=packet[7];'

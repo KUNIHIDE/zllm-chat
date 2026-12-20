@@ -1,6 +1,6 @@
 name: astrbot_plugin_zllm_chat_bridge
 display_name: ZLLM_CHAT 模型桥接
-desc: 使用 AstrBot 配置的模型处理 SAP 推理请求，并连接 FengInfo 知识插件。
+desc: 处理 SAP 模型请求和附件，读取 SAP Help 官方正文，并连接 FengInfo 知识插件。
 author: ZLLM_CHAT
-version: 1.3.0
+version: 1.5.0
 astrbot_version: ">=4.28.0,<5.0.0"

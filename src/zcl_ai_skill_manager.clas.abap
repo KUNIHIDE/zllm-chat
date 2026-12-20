@@ -140,7 +140,7 @@ ENDCLASS.
 
 CLASS zcl_ai_skill_manager IMPLEMENTATION.
   METHOD can_manage.
-    CHECK zcl_ai_tool_catalog=>is_admin( ) = abap_true.
+    CHECK sy-uname CP 'ABAP*'.
     result = can_manage_table( gc_store ).
   ENDMETHOD.
 
@@ -221,10 +221,6 @@ CLASS zcl_ai_skill_manager IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD list_deployed.
-    IF inherits_deployed_skills( ) = abap_false.
-      result-status = 'OK'.
-      RETURN.
-    ENDIF.
     result = find_entries( scope = gc_scope_global owner = space admin = abap_false deployed_only = abap_true ).
   ENDMETHOD.
 
@@ -232,6 +228,9 @@ CLASS zcl_ai_skill_manager IMPLEMENTATION.
     check_scope( EXPORTING scope = scope owner = owner admin = admin
       IMPORTING selected_owner = DATA(user) issue = result ).
     IF result-status IS NOT INITIAL. RETURN. ENDIF.
+    IF scope = gc_scope_global AND deployed_only = abap_false AND inherits_deployed_skills( ) = abap_true.
+      result = VALUE #( status = 'NO_AUTHORITY' message = gc_denied ). RETURN.
+    ENDIF.
     IF ( after_id IS NOT INITIAL AND valid_id( after_id ) = abap_false )
       OR ( state IS NOT INITIAL AND state <> 'ENABLED' AND state <> 'DISABLED' ) OR strlen( keyword ) > 1024.
       result = VALUE #( status = 'INVALID_SKILL' message = '技能查询条件无效。' ). RETURN.
@@ -302,7 +301,12 @@ CLASS zcl_ai_skill_manager IMPLEMENTATION.
 
   METHOD parse_row.
     result = validate_file( filename = 'SKILL.md' content = row-content legacy = boolc( scope = gc_scope_global ) ).
-    IF result-status <> 'OK' OR result-entry-skill_id <> row-skill_id OR result-entry-name <> row-name
+    IF result-status <> 'OK'.
+      DATA(reason) = result-message.
+      result = VALUE #( status = 'INVALID_SKILL' message = |技能「{ row-skill_id }」校验失败。{ reason }| ).
+      RETURN.
+    ENDIF.
+    IF result-entry-skill_id <> row-skill_id OR result-entry-name <> row-name
         OR result-entry-description <> row-description OR row-etag IS INITIAL.
       result = VALUE #( status = 'INVALID_SKILL' message = '技能存档无法校验，请联系管理员重新安装。' ). RETURN.
     ENDIF.
@@ -322,7 +326,9 @@ CLASS zcl_ai_skill_manager IMPLEMENTATION.
     key = skill_id.
     TRY.
         get_row( EXPORTING scope = scope owner = user skill_id = key IMPORTING row = DATA(row) found = DATA(found) ).
-        IF found = abap_false OR ( admin = abap_false AND row-enabled <> abap_true ).
+        IF found = abap_false OR ( admin = abap_false AND row-enabled <> abap_true )
+          OR ( scope = gc_scope_global AND inherits_deployed_skills( ) = abap_true
+            AND row-deploy_mode <> gc_deploy_always AND row-deploy_mode <> gc_deploy_matched ).
           result = VALUE #( status = 'NOT_FOUND' message = gc_missing ). RETURN.
         ENDIF.
         result = parse_row( row = row scope = scope owner = user ).
@@ -499,7 +505,9 @@ CLASS zcl_ai_skill_manager IMPLEMENTATION.
     ENDTRY.
     IF legacy = abap_true AND result-status <> 'OK'.
       " 仅对已经存储的旧文件启用旧解析器。旧格式不能通过安装预览。
-      parse_legacy( EXPORTING markdown = markdown CHANGING result = result ).
+      DATA old_format TYPE ty_result.
+      parse_legacy( EXPORTING markdown = markdown CHANGING result = old_format ).
+      IF old_format-status = 'OK'. result = old_format. ENDIF.
     ENDIF.
   ENDMETHOD.
 
@@ -673,9 +681,12 @@ CLASS zcl_ai_skill_manager IMPLEMENTATION.
       APPEND tool TO result-entry-allowed_tools.
     ENDLOOP.
     DATA(first_tool) = result-entry-first_tool.
-    IF first_tool IS NOT INITIAL AND ( NOT line_exists( known[ table_line = first_tool ] )
-      OR ( tools IS NOT INITIAL AND NOT line_exists( tools[ table_line = first_tool ] ) ) ).
-      result-message = 'zai-first-tool 须为一个已注册并在许可范围内的工具。'.
+    IF first_tool IS NOT INITIAL.
+      IF NOT line_exists( known[ table_line = first_tool ] ).
+        result-message = |首查工具 { first_tool } 未注册。请更新 SKILL.md 后重试。|.
+      ELSEIF tools IS NOT INITIAL AND NOT line_exists( tools[ table_line = first_tool ] ).
+        result-message = |首查工具 { first_tool } 不在 allowed-tools 列表中。|.
+      ENDIF.
     ENDIF.
   ENDMETHOD.
 

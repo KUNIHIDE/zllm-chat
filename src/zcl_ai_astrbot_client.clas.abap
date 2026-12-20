@@ -13,7 +13,10 @@ CLASS zcl_ai_astrbot_client DEFINITION
     CLASS-METHODS complete_image IMPORTING body TYPE string
       RETURNING VALUE(result) TYPE zif_llm_http_client_wrapper=>response
       RAISING zcx_llm_validation zcx_llm_authorization zcx_llm_http_error.
-    CLASS-METHODS fetch_knowledge IMPORTING body TYPE string
+    CLASS-METHODS fetch_knowledge IMPORTING body TYPE string official TYPE abap_bool DEFAULT abap_false
+      RETURNING VALUE(result) TYPE zif_llm_http_client_wrapper=>response
+      RAISING zcx_llm_validation zcx_llm_authorization zcx_llm_http_error.
+    CLASS-METHODS extract_attachments IMPORTING body TYPE string
       RETURNING VALUE(result) TYPE zif_llm_http_client_wrapper=>response
       RAISING zcx_llm_validation zcx_llm_authorization zcx_llm_http_error.
     TYPES: BEGIN OF ty_deep_task,
@@ -37,6 +40,9 @@ CLASS zcl_ai_astrbot_client DEFINITION
   PRIVATE SECTION.
     CLASS-DATA ms_deep_task TYPE ty_deep_task.
     CLASS-METHODS check_route RAISING zcx_llm_validation.
+    CLASS-METHODS post_bridge IMPORTING endpoint TYPE string body TYPE string
+      RETURNING VALUE(result) TYPE zif_llm_http_client_wrapper=>response
+      RAISING zcx_llm_validation zcx_llm_authorization zcx_llm_http_error.
 ENDCLASS.
 
 CLASS zcl_ai_astrbot_client IMPLEMENTATION.
@@ -96,13 +102,22 @@ CLASS zcl_ai_astrbot_client IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD fetch_knowledge.
+    result = post_bridge( body = body endpoint = COND #( WHEN official = abap_true
+      THEN '/api/v1/webhooks/platforms/zllm-chat-sap-help' ELSE '/api/v1/webhooks/platforms/zllm-chat-knowledge' ) ).
+  ENDMETHOD.
+
+  METHOD extract_attachments.
+    result = post_bridge( body = body endpoint = '/api/v1/webhooks/platforms/zllm-chat-attachments' ).
+  ENDMETHOD.
+
+  METHOD post_bridge.
     check_route( ).
     DATA configured TYPE REF TO zcl_ai_astrbot_client.
     configured ?= zcl_llm_factory=>get_client_int( model_id ).
     DATA http TYPE REF TO zif_llm_http_client_wrapper.
     CREATE OBJECT http TYPE lcl_astrbot_http
       EXPORTING destination = configured->provider_config-rfc_destination.
-    http->set_url( '/api/v1/webhooks/platforms/zllm-chat-knowledge' ).
+    http->set_url( endpoint ).
     result = http->communicate( request = body session_id = configured->id msg = 1 ).
   ENDMETHOD.
 

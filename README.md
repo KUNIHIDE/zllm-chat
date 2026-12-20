@@ -13,6 +13,7 @@
 | 预览实际授权表数据、执行直接输入或活动源码中的受支持 SELECT | `READ_TABLE_DATA` |
 | 读取订单长文本和指定接口日志消息 | `READ_BUSINESS_TEXT` |
 | 搜索枫竹丹青的 SAP 配置文章并读取正文和分页 | `READ_FENGINFO` |
+| 查询公开 SAP Help 正文、章节与版本 | `SEARCH_SAP_DOCS` |
 | 核对采购订单项目的基于收货发票校验标志和当前收货 | `READ_PO_IV` |
 | 查对象、包目录、活动源码、函数组和程序成员、程序文本、消息、经典屏幕、GUI Status 和语法 | `QUERY_ADT` |
 | 定位增强及其实现 | `FIND_ENHANCEMENT`、`GET_ENHANCEMENT_INFO` |
@@ -76,6 +77,8 @@
 `READ_BUSINESS_TEXT` 可按业务单号或完整 SAPscript 技术键读取销售订单及采购订单的抬头和项目长文本，以及生产订单的抬头和工序长文本。它也可从 `ZCOMLOG` 和 `ZSRMLOG` 读取指定日志的返回类型与消息。[查询示例](docs/BUSINESS_TEXT.md)
 
 `READ_FENGINFO` 通过 AstrBot 搜索枫竹丹青的公开 SAP 配置文章，按实际阅读页引用正文。回执会注明第三方来源、版本未核实或分页不完整。当前系统的单据和配置仍由 SAP 只读工具核对。[知识检索配置](docs/INSTALL.md#启用-fenginfo-知识检索)
+
+`SEARCH_SAP_DOCS` 通过 AstrBot 查询公开 SAP Help，并直接读取官网提供的文章正文。回执附上产品、可核实的版本、语言、章节和链接。可以按受支持的标准主题查找，也可以提供 SAP Help 正文链接。[SAP Help 检索配置](docs/INSTALL.md#启用-sap-help-官方文档检索)
 
 `READ_PO_IV` 按订单和项目号在 ED1 核对采购订单显示权限、基于收货的发票校验标志及当前收货历史。已归档、不完整或无法解释的历史会标为证据不足。历史发票录入顺序需要该次实际凭证。
 

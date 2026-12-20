@@ -9,6 +9,7 @@ CLASS lcl_chat_app DEFINITION FINAL.
                                 iv_error TYPE string OPTIONAL
                                 iv_draft_action TYPE string OPTIONAL
                                 iv_session_id TYPE string OPTIONAL
+                                iv_file_id TYPE string OPTIONAL
                                 iv_skill_payload TYPE string OPTIONAL
                                 iv_skill_etag TYPE string OPTIONAL
                                 iv_view_token TYPE string OPTIONAL
@@ -21,7 +22,6 @@ CLASS lcl_chat_app DEFINITION FINAL.
     METHODS receive_run IMPORTING p_task TYPE clike.
 
   PRIVATE SECTION.
-    CONSTANTS gc_max_image_bytes TYPE i VALUE 2097152.
     CONSTANTS gc_dispatch_wait TYPE p LENGTH 3 DECIMALS 2 VALUE '0.05'.
     CONSTANTS gc_deep_reconnect_limit TYPE i VALUE 2.
     DATA mv_open TYPE abap_bool.
@@ -29,9 +29,7 @@ CLASS lcl_chat_app DEFINITION FINAL.
     DATA mv_status     TYPE string.
     DATA mv_busy       TYPE abap_bool.
     DATA mv_history_page TYPE i.
-    DATA mv_image TYPE xstring.
-    DATA mv_image_mime TYPE string.
-    DATA mv_image_name TYPE string.
+    DATA mt_attachments TYPE lcl_chat_vision=>ty_files.
     DATA mv_image_bytes TYPE i.
     DATA mv_image_context TYPE string.
     DATA mt_sessions TYPE lcl_chat_store=>ty_entries.
@@ -40,7 +38,6 @@ CLASS lcl_chat_app DEFINITION FINAL.
     DATA mv_session_list_ok TYPE abap_bool.
     DATA mv_save_error TYPE string.
     DATA mv_skill_panel TYPE string.
-    DATA mv_skill_filename TYPE string.
     DATA mv_skill_content TYPE xstring.
     DATA ms_skill_preview TYPE zcl_ai_skill_manager=>ty_result.
     DATA mv_skill_preview_token TYPE sysuuid_c32.
@@ -50,7 +47,9 @@ CLASS lcl_chat_app DEFINITION FINAL.
     DATA mv_skill_state TYPE string.
     DATA mv_skill_after TYPE string.
     DATA mv_skill_editor TYPE string.
-    DATA mv_skill_requirements TYPE string.
+    DATA mv_skill_edit_id TYPE string.
+    DATA mv_skill_edit_etag TYPE sysuuid_c32.
+    DATA mt_muted_deployments TYPE lcl_chat_session=>ty_skill_names.
     DATA ms_skill_publish TYPE zcl_ai_skill_manager=>ty_result.
     DATA mv_skill_publish_token TYPE sysuuid_c32.
     DATA mv_view_token TYPE sysuuid_c32.
@@ -85,6 +84,14 @@ CLASS lcl_chat_app DEFINITION FINAL.
     DATA mt_run_base_messages TYPE zllm_msgs.
     DATA ms_live_snapshot TYPE lcl_chat_session=>ty_snapshot.
     DATA mt_live_messages TYPE zllm_msgs.
+    DATA mv_reuse_open TYPE abap_bool.
+    DATA mv_reuse_dialog TYPE abap_bool.
+    DATA mv_reuse_focus TYPE string.
+    DATA mv_reuse_detail TYPE sysuuid_c32.
+    DATA ms_reuse_draft TYPE zcl_ai_reuse_requests=>ty_draft.
+    METHODS reuse_action IMPORTING action TYPE string payload TYPE string
+      token TYPE string draft TYPE lcl_chat_view=>ty_history_options.
+    METHODS save_local_file IMPORTING blob TYPE zcl_ai_chat_files=>ty_blob.
     DATA mv_registered_tools TYPE string.
 
     METHODS update_sessions RETURNING VALUE(rv_error) TYPE string.
@@ -100,12 +107,17 @@ CLASS lcl_chat_app DEFINITION FINAL.
                               iv_patch TYPE string OPTIONAL
                               iv_entry_new TYPE abap_bool OPTIONAL
                     PREFERRED PARAMETER is_draft.
-    METHODS attach_image.
+    METHODS attach_files.
     METHODS upload_local_file IMPORTING iv_title TYPE string iv_filter TYPE string iv_max_bytes TYPE i
       EXPORTING ev_filename TYPE string ev_content TYPE xstring ev_error TYPE string.
+    METHODS read_local_file IMPORTING path TYPE string max_bytes TYPE i
+      EXPORTING filename TYPE string content TYPE xstring error TYPE string.
     METHODS clear_attachment.
+    METHODS download_file IMPORTING iv_file TYPE string.
     METHODS skill_action IMPORTING iv_action TYPE string iv_payload TYPE string iv_etag TYPE string.
+    METHODS change_deployment_selection IMPORTING iv_skill_id TYPE string iv_active TYPE abap_bool.
     METHODS persist_skill_selection IMPORTING it_names TYPE lcl_chat_session=>ty_skill_names
+      it_muted_deployments TYPE lcl_chat_session=>ty_skill_names OPTIONAL
       RETURNING VALUE(rv_error) TYPE string.
     METHODS upload_skill.
     METHODS clear_skill_preview.
@@ -134,8 +146,7 @@ CLASS lcl_chat_app DEFINITION FINAL.
     METHODS close_worker.
     METHODS finish_ticket.
     METHODS finish_failed_resume IMPORTING iv_error TYPE string OPTIONAL.
-    METHODS quick_prompt IMPORTING iv_action TYPE string
-                                   iv_program TYPE string
+    METHODS quick_prompt IMPORTING iv_program TYPE string
                                    iv_detail TYPE string
                          EXPORTING ev_prompt TYPE string
                                    ev_error TYPE string.
@@ -179,7 +190,7 @@ CLASS lcl_chat_app IMPLEMENTATION.
   METHOD open_saved_session.
     lcl_chat_store=>load( EXPORTING iv_id = iv_id
       IMPORTING es_entry = DATA(entry) es_snapshot = DATA(snapshot) ev_error = rv_error
-        et_run_logs = DATA(run_logs) ).
+        et_run_logs = DATA(run_logs) et_muted_deployments = DATA(muted) ).
     IF rv_error IS INITIAL.
       reset_session( ).
       ms_entry = entry.
@@ -187,6 +198,7 @@ CLASS lcl_chat_app IMPLEMENTATION.
       ms_live_snapshot = snapshot.
       mv_deep_mode = entry-deep_mode.
       mt_run_logs = run_logs.
+      mt_muted_deployments = muted.
       restore_deep_link( ).
     ENDIF.
   ENDMETHOD.
@@ -194,9 +206,10 @@ CLASS lcl_chat_app IMPLEMENTATION.
   METHOD reset_session.
     IF mv_busy = abap_false AND mv_link_task IS INITIAL. zcl_ai_chat_async_pipe=>clear_progress( mv_progress_id ). ENDIF.
     close_worker( ).
-    CLEAR: ms_entry, ms_saved, mv_history_page, mv_save_error, mv_skill_panel, mv_deep_mode,
+    CLEAR: ms_entry, ms_saved, mv_history_page, mv_save_error, mv_skill_panel, mv_deep_mode, mt_muted_deployments,
       mv_skill_owner, mv_skill_keyword, mv_skill_state, mv_skill_after.
     mv_skill_scope = 'P'.
+    CLEAR: mv_reuse_open, mv_reuse_dialog, mv_reuse_focus, mv_reuse_detail, ms_reuse_draft.
     CLEAR: mt_live_messages, ms_live_snapshot, mv_registered_tools,
       mv_paused, mv_paused_request_id, mv_retry_available,
       mv_deep_task_id, mv_deep_reconnects, mv_reconnect_pending, mv_link_task, mv_link_restored,
@@ -218,13 +231,19 @@ CLASS lcl_chat_app IMPLEMENTATION.
       CLEAR entry.
     ENDIF.
     IF entry-conv_id IS INITIAL. entry-deep_mode = mv_deep_mode. ENDIF.
-    lcl_chat_store=>save( EXPORTING is_snapshot = snapshot it_run_logs = mt_run_logs IMPORTING ev_error = mv_save_error
+    DATA(source) = COND sysuuid_c32( WHEN iv_copy = abap_true THEN ms_entry-conv_id ).
+    DATA muted TYPE lcl_chat_session=>ty_skill_names.
+    IF iv_copy = abap_false. muted = mt_muted_deployments. ENDIF.
+    lcl_chat_store=>save( EXPORTING is_snapshot = snapshot it_run_logs = mt_run_logs iv_file_source = source
+                          it_muted_deployments = muted
+                          IMPORTING ev_error = mv_save_error
                           CHANGING cs_entry = entry ).
     IF mv_save_error IS NOT INITIAL.
       RETURN.
     ENDIF.
     ms_entry = entry.
     ms_saved = snapshot.
+    mt_muted_deployments = muted.
     mv_status = update_sessions( ).
   ENDMETHOD.
 
@@ -341,7 +360,12 @@ CLASS lcl_chat_app IMPLEMENTATION.
       close( ).
       LEAVE PROGRAM.
     ENDIF.
-    DATA(is_send) = CONV abap_bool( boolc( iv_action = 'SEND' OR iv_action = 'Q1' OR iv_action = 'Q2' OR iv_action = 'Q3' ) ).
+    IF iv_action = 'FILE_DOWNLOAD'.
+      CHECK mv_open = abap_true AND mv_view_token IS NOT INITIAL AND iv_view_token = mv_view_token.
+      download_file( iv_file_id ).
+      RETURN.
+    ENDIF.
+    DATA(is_send) = CONV abap_bool( boolc( iv_action = 'SEND' OR iv_action = 'Q2' ) ).
     DATA(is_run) = CONV abap_bool( boolc( iv_action = 'RUN_POLL' OR iv_action = 'RUN_RETRY'
       OR iv_action = 'RUN_CONTINUE' OR iv_action = 'RUN_FINISH' ) ).
     IF iv_entry_new = abap_true.
@@ -352,7 +376,7 @@ CLASS lcl_chat_app IMPLEMENTATION.
         AND ( iv_draft_action IS INITIAL OR iv_draft_action = 'SEND' )
         AND mv_image_bytes = 0 AND ms_entry-conv_id IS INITIAL.
     ELSEIF is_send = abap_true OR is_run = abap_true OR iv_action = 'FONT_SCALE'
-      OR iv_action = 'CHAT_MODE' OR iv_action CP 'SKILL_*'.
+      OR iv_action = 'CHAT_MODE' OR iv_action CP 'SKILL_*' OR iv_action CP 'REUSE_*'.
       CHECK mv_open = abap_true AND mv_view_token IS NOT INITIAL AND iv_view_token = mv_view_token.
     ELSEIF iv_view_token IS NOT INITIAL.
       CHECK iv_view_token = mv_view_token.
@@ -389,8 +413,8 @@ CLASS lcl_chat_app IMPLEMENTATION.
     DATA(deep) = mv_deep_mode.
     IF is_send = abap_true.
       CHECK mv_send_ticket IS NOT INITIAL AND iv_ticket = mv_send_ticket AND mv_ticket_used = abap_false.
-      IF mv_skill_panel IS NOT INITIAL.
-        mv_status = '请关闭技能面板后再发送。'.
+      IF mv_skill_panel IS NOT INITIAL OR mv_reuse_open = abap_true.
+        mv_status = '请关闭管理面板后再发送。'.
         refresh( iv_patch = 'STATUS' ).
         RETURN.
       ENDIF.
@@ -412,7 +436,7 @@ CLASS lcl_chat_app IMPLEMENTATION.
     ls_draft-draft_prompt = iv_prompt.
     ls_draft-draft_program = iv_program.
     ls_draft-draft_action = iv_draft_action.
-    IF iv_action = 'Q1' OR iv_action = 'Q2' OR iv_action = 'Q3'.
+    IF iv_action = 'Q2'.
       ls_draft-draft_action = iv_action.
     ENDIF.
     IF iv_error IS NOT INITIAL.
@@ -425,27 +449,26 @@ CLASS lcl_chat_app IMPLEMENTATION.
       RETURN.
     ENDIF.
 
+    IF iv_action CP 'REUSE_*'.
+      reuse_action( action = iv_action payload = iv_skill_payload token = iv_skill_etag draft = ls_draft ).
+      RETURN.
+    ENDIF.
+    IF iv_action = 'SKILL_MANAGE' OR iv_action = 'SKILL_PICK'. CLEAR mv_reuse_open. ENDIF.
+
     CASE iv_action.
       WHEN 'SEND'.
-        FIND REGEX '^[[:space:]]*生成(个人)?技能([：:]|[[:space:]]|$)' IN iv_prompt MATCH LENGTH DATA(prefix_length).
-        IF sy-subrc = 0 AND mv_image_bytes = 0.
-          skill_action( iv_action = 'SKILL_MANAGE' iv_payload = `` iv_etag = `` ).
-          DATA(requirements) = substring( val = iv_prompt off = prefix_length ).
-          IF requirements IS NOT INITIAL.
-            skill_action( iv_action = 'SKILL_GENERATE' iv_payload = requirements iv_etag = `` ).
-          ENDIF.
-          refresh( ls_draft ).
-          RETURN.
-        ENDIF.
         FIND REGEX '[^[:space:]]' IN iv_prompt.
         IF sy-subrc <> 0 AND mv_image_bytes = 0.
           mv_status = '没有收到输入内容。'.
           refresh( iv_patch = 'STATUS' ).
+        ELSEIF mv_image_bytes = 0 AND zcl_ai_reuse_requests=>wants_dialog_skill( iv_prompt ) = abap_true.
+          CLEAR ls_draft-draft_prompt.
+          reuse_action( action = 'REUSE_FROM_CHAT' payload = iv_prompt token = '' draft = ls_draft ).
         ELSE.
           send_prompt( iv_prompt = iv_prompt iv_deep = deep ).
         ENDIF.
-      WHEN 'Q1' OR 'Q2' OR 'Q3'.
-        quick_prompt( EXPORTING iv_action = iv_action iv_program = iv_program iv_detail = iv_prompt
+      WHEN 'Q2'.
+        quick_prompt( EXPORTING iv_program = iv_program iv_detail = iv_prompt
                       IMPORTING ev_prompt = lv_prompt ev_error = mv_status ).
         IF mv_status IS INITIAL.
           send_prompt( iv_prompt = lv_prompt iv_deep = deep ).
@@ -455,14 +478,23 @@ CLASS lcl_chat_app IMPLEMENTATION.
       WHEN 'IMAGE_ATTACH'.
         mv_busy = abap_true.
         TRY.
-            attach_image( ).
+            attach_files( ).
           CATCH cx_root.
-            mv_status = '无法读取所选图片。'.
+            mv_status = '无法读取所选附件。'.
         ENDTRY.
         mv_busy = abap_false.
         refresh( ls_draft ).
       WHEN 'IMAGE_REMOVE'.
-        clear_attachment( ).
+        IF iv_session_id IS INITIAL.
+          clear_attachment( ).
+        ELSEIF strlen( iv_session_id ) = 1 AND iv_session_id CO '1234'.
+          DATA(index) = CONV i( iv_session_id ).
+          READ TABLE mt_attachments INDEX index INTO DATA(removed).
+          IF sy-subrc = 0.
+            DELETE mt_attachments INDEX index.
+            SUBTRACT removed-size FROM mv_image_bytes.
+          ENDIF.
+        ENDIF.
         CLEAR mv_status.
         refresh( ls_draft ).
       WHEN 'HISTORY_OLDER' OR 'HISTORY_NEWER'.
@@ -476,7 +508,7 @@ CLASS lcl_chat_app IMPLEMENTATION.
         OR 'SKILL_UPLOAD' OR 'SKILL_CANCEL' OR 'SKILL_INSTALL'
         OR 'SKILL_ENABLE' OR 'SKILL_DISABLE' OR 'SKILL_DELETE'
         OR 'SKILL_APPLY' OR 'SKILL_CLEAR' OR 'SKILL_FILTER' OR 'SKILL_NEXT' OR 'SKILL_FIRST'
-        OR 'SKILL_GENERATE' OR 'SKILL_REVIEW' OR 'SKILL_EDIT' OR 'SKILL_PUBLISH_PREVIEW'
+        OR 'SKILL_APPLY_DEPLOYED' OR 'SKILL_MUTE_DEPLOYED' OR 'SKILL_REVIEW' OR 'SKILL_EDIT' OR 'SKILL_PUBLISH_PREVIEW'
         OR 'SKILL_PUBLISH' OR 'SKILL_DEPLOY_A' OR 'SKILL_DEPLOY_M' OR 'SKILL_REVOKE'.
         mv_busy = abap_true.
         TRY.
@@ -501,10 +533,6 @@ CLASS lcl_chat_app IMPLEMENTATION.
     DATA ls_file LIKE LINE OF lt_files.
     DATA lv_selection TYPE i.
     DATA lv_user_action TYPE i.
-    DATA lv_path TYPE string.
-    DATA lv_size TYPE i.
-    DATA lv_uploaded TYPE i.
-    DATA lt_binary TYPE solix_tab.
     CLEAR: ev_filename, ev_content, ev_error.
 
     CALL METHOD cl_gui_frontend_services=>file_open_dialog
@@ -524,55 +552,86 @@ CLASS lcl_chat_app IMPLEMENTATION.
       ev_error = '请选择一个文件。'.
       RETURN.
     ENDIF.
-    lv_path = ls_file-filename.
+    read_local_file( EXPORTING path = CONV string( ls_file-filename ) max_bytes = iv_max_bytes
+      IMPORTING filename = ev_filename content = ev_content error = ev_error ).
+  ENDMETHOD.
+
+  METHOD read_local_file.
+    CLEAR: filename, content, error.
+    DATA lv_size TYPE i.
+    DATA lv_uploaded TYPE i.
+    DATA lt_binary TYPE solix_tab.
     CALL METHOD cl_gui_frontend_services=>file_get_size
-      EXPORTING file_name = lv_path IMPORTING file_size = lv_size EXCEPTIONS OTHERS = 1.
+      EXPORTING file_name = path IMPORTING file_size = lv_size EXCEPTIONS OTHERS = 1.
     IF sy-subrc = 0.
       CALL METHOD cl_gui_cfw=>flush EXCEPTIONS OTHERS = 1.
     ENDIF.
-    IF sy-subrc <> 0 OR lv_size <= 0 OR lv_size > iv_max_bytes.
-      ev_error = |无法读取文件大小，或文件为空、超过 { iv_max_bytes } 字节。|.
+    IF sy-subrc <> 0 OR lv_size <= 0 OR lv_size > max_bytes.
+      error = |无法读取文件大小，或文件为空、超过可用的 { max_bytes } 字节。|.
       RETURN.
     ENDIF.
 
     CALL METHOD cl_gui_frontend_services=>gui_upload
-      EXPORTING filename = lv_path filetype = 'BIN' IMPORTING filelength = lv_uploaded
+      EXPORTING filename = path filetype = 'BIN' IMPORTING filelength = lv_uploaded
       CHANGING data_tab = lt_binary EXCEPTIONS OTHERS = 1.
-    IF sy-subrc <> 0 OR lv_uploaded <= 0 OR lv_uploaded > iv_max_bytes OR lv_uploaded <> lv_size.
-      ev_error = '无法读取文件，或文件大小已变化。请重新选择。'.
+    IF sy-subrc <> 0 OR lv_uploaded <= 0 OR lv_uploaded > max_bytes OR lv_uploaded <> lv_size.
+      error = '无法读取文件，或文件大小已变化。请重新选择。'.
       RETURN.
     ENDIF.
     CALL FUNCTION 'SCMS_BINARY_TO_XSTRING'
-      EXPORTING input_length = lv_uploaded IMPORTING buffer = ev_content
+      EXPORTING input_length = lv_uploaded IMPORTING buffer = content
       TABLES binary_tab = lt_binary EXCEPTIONS OTHERS = 1.
-    IF sy-subrc <> 0 OR xstrlen( ev_content ) <> lv_uploaded.
-      CLEAR ev_content.
-      ev_error = '无法读取完整的文件。'.
+    IF sy-subrc <> 0 OR xstrlen( content ) <> lv_uploaded.
+      CLEAR content.
+      error = '无法读取完整的文件。'.
       RETURN.
     ENDIF.
     " 只保留文件名。本地路径不进入页面、模型或会话记录。
-    REPLACE ALL OCCURRENCES OF '\' IN lv_path WITH '/'.
-    REPLACE FIRST OCCURRENCE OF REGEX '^.*/' IN lv_path WITH ''.
-    ev_filename = lv_path.
+    filename = path.
+    REPLACE ALL OCCURRENCES OF '\' IN filename WITH '/'.
+    REPLACE FIRST OCCURRENCE OF REGEX '^.*/' IN filename WITH ''.
   ENDMETHOD.
 
-  METHOD attach_image.
-    upload_local_file( EXPORTING iv_title = '选择一张图片（PNG 或 JPEG，最大 2 MiB）'
-      iv_filter = 'PNG/JPEG (*.png;*.jpg;*.jpeg)|*.png;*.jpg;*.jpeg|' iv_max_bytes = gc_max_image_bytes
-      IMPORTING ev_filename = DATA(lv_name) ev_content = DATA(lv_image) ev_error = DATA(lv_error) ).
-    IF lv_error IS NOT INITIAL.
-      mv_status = lv_error.
+  METHOD attach_files.
+    IF lines( mt_attachments ) >= lcl_chat_vision=>gc_max_files OR mv_image_bytes >= lcl_chat_vision=>gc_max_batch_bytes.
+      mv_status = '附件已达上限，请先移除一个文件。'.
       RETURN.
     ENDIF.
-    CHECK lv_image IS NOT INITIAL.
-    lcl_chat_session=>validate_image( EXPORTING iv_image = lv_image IMPORTING ev_mime = DATA(lv_mime) ev_error = lv_error ).
-    IF lv_error IS NOT INITIAL. mv_status = lv_error. RETURN. ENDIF.
-
-    " 只有通过校验的替换才覆盖旧附件，路径不写入页面或会话。
-    mv_image = lv_image.
-    mv_image_mime = lv_mime.
-    mv_image_name = lv_name.
-    mv_image_bytes = xstrlen( lv_image ).
+    DATA selection TYPE i.
+    DATA user_action TYPE i.
+    DATA paths TYPE filetable.
+    DATA(filter) = '支持的文件|*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif;*.pdf;*.docx;*.xlsx;*.pptx;'
+      && '*.txt;*.csv;*.tsv;*.md;*.json;*.xml;*.log;*.abap;*.sql|'.
+    CALL METHOD cl_gui_frontend_services=>file_open_dialog
+      EXPORTING window_title = '添加附件（可多选，最多 4 个，合计 4 MiB）'
+                file_filter = filter multiselection = abap_true
+      CHANGING file_table = paths rc = selection user_action = user_action EXCEPTIONS OTHERS = 1.
+    IF sy-subrc <> 0 OR selection < 0.
+      mv_status = '无法打开本地文件选择窗口。'. RETURN.
+    ENDIF.
+    IF user_action = cl_gui_frontend_services=>action_cancel OR selection = 0. RETURN. ENDIF.
+    IF lines( paths ) <> selection OR lines( mt_attachments ) + selection > lcl_chat_vision=>gc_max_files.
+      mv_status = '每次提问最多可附加 4 个文件。'. RETURN.
+    ENDIF.
+    DATA added TYPE lcl_chat_vision=>ty_files.
+    DATA(total) = mv_image_bytes.
+    LOOP AT paths INTO DATA(path).
+      DATA(file) = VALUE lcl_chat_vision=>ty_file( ).
+      DATA(max_bytes) = nmin( val1 = lcl_chat_vision=>gc_max_file_bytes
+                             val2 = lcl_chat_vision=>gc_max_batch_bytes - total ).
+      read_local_file( EXPORTING path = CONV string( path-filename ) max_bytes = max_bytes
+        IMPORTING filename = file-name content = file-bytes error = DATA(error) ).
+      IF error IS NOT INITIAL. mv_status = error. RETURN. ENDIF.
+      IF lcl_chat_vision=>supported_file( file-name ) = abap_false.
+        mv_status = '附件格式不在支持范围内，或文件名过长。'. RETURN.
+      ENDIF.
+      file-size = xstrlen( file-bytes ).
+      ADD file-size TO total.
+      APPEND file TO added.
+    ENDLOOP.
+    " 本次选择全部通过后再加入，失败时保留之前已选的附件。
+    APPEND LINES OF added TO mt_attachments.
+    mv_image_bytes = total.
     CLEAR mv_image_context.
     CLEAR mv_status.
   ENDMETHOD.
@@ -596,6 +655,9 @@ CLASS lcl_chat_app IMPLEMENTATION.
       IF ( scope <> 'G' AND scope <> 'P' ) OR strlen( keyword ) > 100 OR strlen( owner ) > 12
         OR ( state IS NOT INITIAL AND state <> 'ENABLED' AND state <> 'DISABLED' ).
         mv_status = '技能筛选条件无效。'. RETURN.
+      ENDIF.
+      IF scope = 'G' AND zcl_ai_skill_manager=>inherits_deployed_skills( ) = abap_true.
+        mv_status = '全局技能库仅对 ABAP 开头的账号开放。'. RETURN.
       ENDIF.
       IF owner IS NOT INITIAL AND ( scope <> 'P' OR mv_skill_panel <> 'ADMIN'
         OR zcl_ai_skill_manager=>can_manage( ) = abap_false ).
@@ -621,6 +683,9 @@ CLASS lcl_chat_app IMPLEMENTATION.
       RETURN.
     ENDIF.
     IF mv_skill_panel = 'SELECT'.
+      IF iv_action = 'SKILL_APPLY_DEPLOYED' OR iv_action = 'SKILL_MUTE_DEPLOYED'.
+        change_deployment_selection( iv_skill_id = iv_payload iv_active = boolc( iv_action = 'SKILL_APPLY_DEPLOYED' ) ). RETURN.
+      ENDIF.
       IF iv_action <> 'SKILL_APPLY' AND iv_action <> 'SKILL_CLEAR'. RETURN. ENDIF.
       DATA names TYPE lcl_chat_session=>ty_skill_names.
       IF iv_action = 'SKILL_APPLY'.
@@ -631,6 +696,7 @@ CLASS lcl_chat_app IMPLEMENTATION.
         DATA checked TYPE string_table.
         IF iv_payload IS NOT INITIAL. SPLIT iv_payload AT ',' INTO TABLE checked. ENDIF.
         LOOP AT available-entries INTO DATA(entry).
+          IF entry-scope = 'G' AND entry-deploy_mode IS NOT INITIAL. CONTINUE. ENDIF.
           DATA(ref) = |{ entry-scope }:{ entry-skill_id }|.
           DELETE names WHERE table_line = ref.
           IF entry-scope = 'G'. DELETE names WHERE table_line = entry-skill_id. ENDIF.
@@ -653,7 +719,7 @@ CLASS lcl_chat_app IMPLEMENTATION.
     ENDIF.
 
     IF mv_skill_scope = 'G' AND zcl_ai_skill_manager=>can_manage( ) = abap_false.
-      mv_status = '当前账号可选择已启用的全局技能。'. RETURN.
+      mv_status = '当前账号没有管理全局技能的权限。'. RETURN.
     ENDIF.
     DATA outcome TYPE zcl_ai_skill_manager=>ty_result.
     DATA etag TYPE sysuuid_c32.
@@ -662,19 +728,8 @@ CLASS lcl_chat_app IMPLEMENTATION.
         upload_skill( ). RETURN.
       WHEN 'SKILL_CANCEL'.
         clear_skill_preview( ). RETURN.
-      WHEN 'SKILL_GENERATE'.
-        clear_skill_preview( ).
-        mv_skill_scope = 'P'.
-        CLEAR: mv_skill_owner, mv_skill_after, mv_skill_keyword, mv_skill_state.
-        mv_skill_requirements = iv_payload.
-        outcome = zcl_ai_skill_draft=>generate( iv_payload ).
-        mv_skill_editor = outcome-markdown.
-        mv_status = outcome-message.
-        IF outcome-status = 'OK'.
-          preview_skill( cl_abap_codepage=>convert_to( source = mv_skill_editor codepage = 'UTF-8' ) ).
-        ENDIF.
-        RETURN.
       WHEN 'SKILL_REVIEW'.
+        IF mv_skill_edit_id IS INITIAL. mv_status = '新增技能请上传 SKILL.md。'. RETURN. ENDIF.
         mv_skill_editor = iv_payload.
         preview_skill( cl_abap_codepage=>convert_to( source = iv_payload codepage = 'UTF-8' ) ).
         RETURN.
@@ -682,14 +737,18 @@ CLASS lcl_chat_app IMPLEMENTATION.
         clear_skill_preview( ).
         outcome = zcl_ai_skill_manager=>load( skill_id = iv_payload scope = mv_skill_scope
           admin = abap_true owner = mv_skill_owner ).
-        IF outcome-status = 'OK'. mv_skill_editor = outcome-markdown. ENDIF.
+        IF outcome-status = 'OK'.
+          mv_skill_editor = outcome-markdown.
+          mv_skill_edit_id = outcome-entry-skill_id.
+          mv_skill_edit_etag = outcome-entry-etag.
+        ENDIF.
         mv_status = outcome-message.
         RETURN.
       WHEN 'SKILL_INSTALL'.
         IF mv_skill_preview_token IS INITIAL OR iv_etag <> mv_skill_preview_token OR mv_skill_content IS INITIAL.
           mv_status = '技能预览已失效，请重新校验后确认。'. RETURN.
         ENDIF.
-        outcome = zcl_ai_skill_manager=>replace( filename = mv_skill_filename content = mv_skill_content
+        outcome = zcl_ai_skill_manager=>replace( filename = 'SKILL.md' content = mv_skill_content
           expected_etag = ms_skill_preview-entry-etag scope = mv_skill_scope owner = mv_skill_owner
           confirm_deployed = boolc( ms_skill_preview-entry-deploy_mode IS NOT INITIAL ) ).
         IF outcome-status = 'OK' OR outcome-status = 'CONFLICT'. clear_skill_preview( ). ENDIF.
@@ -747,7 +806,7 @@ CLASS lcl_chat_app IMPLEMENTATION.
           WHEN 'SKILL_DELETE'. mv_status = '技能已卸载。'.
           WHEN 'SKILL_PUBLISH'. mv_status = '全局技能已发布。'.
           WHEN 'SKILL_REVOKE'. mv_status = '已撤回全员部署。'.
-          WHEN OTHERS. mv_status = '已部署到当前客户端，ABAP 开头的账号除外。'.
+          WHEN OTHERS. mv_status = '部署已完成。可在「本会话技能」查看；ABAP 开头的账号默认不应用。'.
         ENDCASE.
       ELSE.
         mv_status = '技能操作未完成。'.
@@ -762,13 +821,39 @@ CLASS lcl_chat_app IMPLEMENTATION.
         OR zcl_ai_skill_manager=>can_manage( ) = abap_true ) ) ).
   ENDMETHOD.
 
+  METHOD change_deployment_selection.
+    DATA(deployed) = zcl_ai_skill_manager=>list_deployed( ).
+    IF deployed-status <> 'OK'. mv_status = deployed-message. RETURN. ENDIF.
+    IF NOT line_exists( deployed-entries[ skill_id = iv_skill_id ] ).
+      mv_status = '部署状态已变化，请刷新后重试。'. RETURN.
+    ENDIF.
+    DATA(ref) = |G:{ iv_skill_id }|.
+    DATA(names) = ms_saved-selected_skills.
+    DATA(muted) = mt_muted_deployments.
+    DELETE names WHERE table_line = ref OR table_line = iv_skill_id.
+    IF zcl_ai_skill_manager=>inherits_deployed_skills( ) = abap_true.
+      DELETE muted WHERE table_line = ref.
+      IF iv_active = abap_false. APPEND ref TO muted. ENDIF.
+    ELSEIF iv_active = abap_true.
+      APPEND ref TO names.
+    ENDIF.
+    SORT names BY table_line.
+    SORT muted BY table_line.
+    mv_status = persist_skill_selection( it_names = names it_muted_deployments = muted ).
+    IF mv_status IS INITIAL.
+      mv_status = COND #( WHEN iv_active = abap_true THEN '本会话将按部署方式使用该技能。' ELSE '已在本会话停用该技能。' ).
+    ENDIF.
+  ENDMETHOD.
+
   METHOD persist_skill_selection.
-    IF it_names = ms_saved-selected_skills.
+    DATA(muted) = mt_muted_deployments.
+    IF it_muted_deployments IS SUPPLIED. muted = it_muted_deployments. ENDIF.
+    IF it_names = ms_saved-selected_skills AND muted = mt_muted_deployments.
       ms_live_snapshot-selected_skills = it_names.
       RETURN.
     ENDIF.
     IF ms_entry-conv_id IS NOT INITIAL.
-      lcl_chat_store=>set_selected_skills( EXPORTING is_entry = ms_entry it_names = it_names
+      lcl_chat_store=>set_selected_skills( EXPORTING is_entry = ms_entry it_names = it_names it_muted_deployments = muted
         IMPORTING es_entry = DATA(updated) ev_error = rv_error ).
       IF rv_error IS NOT INITIAL. RETURN. ENDIF.
       ms_entry = updated.
@@ -777,12 +862,13 @@ CLASS lcl_chat_app IMPLEMENTATION.
     ENDIF.
     ms_saved-selected_skills = it_names.
     ms_live_snapshot-selected_skills = it_names.
+    mt_muted_deployments = muted.
   ENDMETHOD.
 
   METHOD upload_skill.
     upload_local_file( EXPORTING iv_title = '选择 SKILL.md（UTF-8，最大 64 KiB）'
       iv_filter = '技能定义 (SKILL.md)|SKILL.md|' iv_max_bytes = zcl_ai_skill_manager=>gc_max_bytes
-      IMPORTING ev_filename = DATA(filename) ev_content = DATA(content) ev_error = mv_status ).
+      IMPORTING ev_content = DATA(content) ev_error = mv_status ).
     IF mv_status IS NOT INITIAL. clear_skill_preview( ). RETURN. ENDIF.
     CHECK content IS NOT INITIAL.
     clear_skill_preview( ).
@@ -794,28 +880,42 @@ CLASS lcl_chat_app IMPLEMENTATION.
     DATA(preview) = zcl_ai_skill_manager=>preview( filename = 'SKILL.md' content = iv_content
       scope = mv_skill_scope owner = mv_skill_owner ).
     IF preview-status <> 'OK'. mv_status = preview-message. RETURN. ENDIF.
+    IF mv_skill_edit_id IS NOT INITIAL AND preview-entry-skill_id <> mv_skill_edit_id.
+      mv_status = '编辑现有技能时不能修改 ID。新增请上传 SKILL.md。'. RETURN.
+    ENDIF.
+    IF mv_skill_edit_id IS NOT INITIAL AND preview-entry-etag <> mv_skill_edit_etag.
+      mv_status = '技能已被修改，请重新打开后再编辑。'. RETURN.
+    ENDIF.
     TRY.
         mv_skill_preview_token = cl_system_uuid=>create_uuid_c32_static( ).
       CATCH cx_uuid_error.
         mv_status = '无法创建技能预览，请重试。'. RETURN.
     ENDTRY.
-    mv_skill_filename = 'SKILL.md'.
     mv_skill_content = iv_content.
     ms_skill_preview = preview.
-    mv_skill_editor = preview-markdown.
     CLEAR mv_status.
   ENDMETHOD.
 
   METHOD clear_skill_preview.
-    CLEAR: mv_skill_filename, mv_skill_content, ms_skill_preview, mv_skill_preview_token,
-      mv_skill_editor, mv_skill_requirements, ms_skill_publish, mv_skill_publish_token.
+    CLEAR: mv_skill_content, ms_skill_preview, mv_skill_preview_token,
+      mv_skill_editor, mv_skill_edit_id, mv_skill_edit_etag, ms_skill_publish, mv_skill_publish_token.
   ENDMETHOD.
 
   METHOD skill_panel.
     rs_panel-mode = mv_skill_panel.
     rs_panel-can_manage = zcl_ai_skill_manager=>can_manage( ).
+    rs_panel-inherits = zcl_ai_skill_manager=>inherits_deployed_skills( ).
     rs_panel-selection = ms_live_snapshot-selected_skills.
     IF ms_live_snapshot IS INITIAL. rs_panel-selection = ms_saved-selected_skills. ENDIF.
+    rs_panel-muted_deployments = mt_muted_deployments.
+    IF rs_panel-inherits = abap_true OR mv_skill_panel = 'SELECT'.
+      DATA(deployed) = zcl_ai_skill_manager=>list_deployed( ).
+      IF deployed-status <> 'OK' AND mv_skill_panel = 'SELECT'. rs_panel-list_error = deployed-message. ENDIF.
+      LOOP AT deployed-entries INTO DATA(deployment).
+        APPEND INITIAL LINE TO rs_panel-inherited ASSIGNING FIELD-SYMBOL(<deployed>).
+        MOVE-CORRESPONDING deployment TO <deployed>.
+      ENDLOOP.
+    ENDIF.
     CHECK mv_skill_panel IS NOT INITIAL.
     rs_panel-scope = mv_skill_scope.
     rs_panel-owner = mv_skill_owner.
@@ -823,7 +923,6 @@ CLASS lcl_chat_app IMPLEMENTATION.
     rs_panel-state = mv_skill_state.
     rs_panel-after_id = mv_skill_after.
     rs_panel-editor = mv_skill_editor.
-    rs_panel-requirements = mv_skill_requirements.
     DATA(catalog) = skill_page( ).
     IF catalog-status = 'OK'.
       LOOP AT catalog-entries INTO DATA(entry).
@@ -835,14 +934,7 @@ CLASS lcl_chat_app IMPLEMENTATION.
     ELSE.
       rs_panel-list_error = catalog-message.
     ENDIF.
-    IF mv_skill_panel = 'SELECT'.
-      DATA(deployed) = zcl_ai_skill_manager=>list_deployed( ).
-      LOOP AT deployed-entries INTO entry.
-        APPEND INITIAL LINE TO rs_panel-inherited ASSIGNING <skill>.
-        MOVE-CORRESPONDING entry TO <skill>.
-      ENDLOOP.
-      RETURN.
-    ENDIF.
+    CHECK mv_skill_panel = 'ADMIN'.
     IF mv_skill_preview_token IS NOT INITIAL.
       MOVE-CORRESPONDING ms_skill_preview-entry TO rs_panel-preview.
       rs_panel-preview_markdown = ms_skill_preview-markdown.
@@ -856,9 +948,45 @@ CLASS lcl_chat_app IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD clear_attachment.
-    FREE mv_image.
-    FREE mv_image_context.
-    CLEAR: mv_image_mime, mv_image_name, mv_image_bytes.
+    FREE: mt_attachments, mv_image_context.
+    CLEAR mv_image_bytes.
+  ENDMETHOD.
+
+  METHOD download_file.
+    CHECK strlen( iv_file ) = 32 AND iv_file CO '0123456789ABCDEF'.
+    lcl_chat_store=>download_file( EXPORTING iv_id = ms_entry-conv_id iv_file = CONV sysuuid_c32( iv_file )
+      IMPORTING es_file = DATA(blob) ev_error = DATA(error) ).
+    IF error IS NOT INITIAL.
+      MESSAGE error TYPE 'S' DISPLAY LIKE 'E'. RETURN.
+    ENDIF.
+    save_local_file( blob ).
+  ENDMETHOD.
+
+  METHOD save_local_file.
+    DATA file_name TYPE string.
+    DATA path TYPE string.
+    DATA full_path TYPE string.
+    DATA user_action TYPE i.
+    DATA(extension) = to_lower( blob-file-format ).
+    DATA(filter) = |文件 (*.{ extension })\|*.{ extension }\|| && cl_gui_frontend_services=>filetype_all.
+    CALL METHOD cl_gui_frontend_services=>file_save_dialog
+      EXPORTING window_title = '保存 ZAI 文件' default_extension = extension default_file_name = blob-file-filename
+                file_filter = filter prompt_on_overwrite = abap_true
+      CHANGING filename = file_name path = path fullpath = full_path user_action = user_action
+      EXCEPTIONS OTHERS = 1.
+    IF sy-subrc <> 0.
+      MESSAGE '无法打开本地保存窗口。' TYPE 'S' DISPLAY LIKE 'E'. RETURN.
+    ENDIF.
+    CHECK user_action <> cl_gui_frontend_services=>action_cancel AND full_path IS NOT INITIAL.
+    DATA binary TYPE solix_tab.
+    CALL FUNCTION 'SCMS_XSTRING_TO_BINARY'
+      EXPORTING buffer = blob-body TABLES binary_tab = binary.
+    DATA(bytes) = xstrlen( blob-body ).
+    CALL METHOD cl_gui_frontend_services=>gui_download
+      EXPORTING filename = full_path filetype = 'BIN' bin_filesize = bytes
+      CHANGING data_tab = binary EXCEPTIONS OTHERS = 1.
+    IF sy-subrc = 0. CALL METHOD cl_gui_cfw=>flush EXCEPTIONS OTHERS = 1. ENDIF.
+    IF sy-subrc <> 0. MESSAGE '无法保存下载文件。' TYPE 'S' DISPLAY LIKE 'E'. ENDIF.
   ENDMETHOD.
 
   METHOD apply_chat_mode.
@@ -880,7 +1008,7 @@ CLASS lcl_chat_app IMPLEMENTATION.
     DATA(prompt) = iv_prompt.
     IF mv_image_bytes > 0.
       FIND REGEX '[^[:space:]]' IN prompt.
-      IF sy-subrc <> 0. prompt = '请说明图片中可见的内容，并指出需要进一步确认的信息。'. ENDIF.
+      IF sy-subrc <> 0. prompt = '请概述各附件中能确认的内容，并指出待核实之处。'. ENDIF.
     ENDIF.
     IF iv_deep = abap_true.
       FIND REGEX '^(/深度查证|/续查|/结束查证)([[:space:]]|$)' IN prompt.
@@ -895,6 +1023,7 @@ CLASS lcl_chat_app IMPLEMENTATION.
         error = selector->set_selected_skills( base-selected_skills ).
         IF error IS INITIAL.
           selector->prepare_frozen_skills( EXPORTING iv_prompt = prompt iv_has_image = boolc( mv_image_bytes > 0 )
+            it_muted_deployments = mt_muted_deployments
             IMPORTING et_skills = DATA(skills) ev_error = error ).
         ENDIF.
         IF error IS INITIAL.
@@ -947,7 +1076,7 @@ CLASS lcl_chat_app IMPLEMENTATION.
     CLEAR snapshot-interrupted.
     DATA(entry) = ms_entry.
     IF entry-conv_id IS INITIAL. entry-deep_mode = mv_deep_mode. ENDIF.
-    lcl_chat_store=>save( EXPORTING is_snapshot = snapshot is_deep_start = link
+    lcl_chat_store=>save( EXPORTING is_snapshot = snapshot is_deep_start = link it_muted_deployments = mt_muted_deployments
       IMPORTING ev_error = rv_error CHANGING cs_entry = entry ).
     CHECK rv_error IS INITIAL.
     close_worker( ).
@@ -967,9 +1096,11 @@ CLASS lcl_chat_app IMPLEMENTATION.
     ENDIF.
     IF link-revision <> ms_entry-revision.
       lcl_chat_store=>load( EXPORTING iv_id = ms_entry-conv_id
-        IMPORTING es_entry = DATA(entry) es_snapshot = DATA(snapshot) ev_error = mv_status et_run_logs = DATA(logs) ).
+        IMPORTING es_entry = DATA(entry) es_snapshot = DATA(snapshot) ev_error = mv_status et_run_logs = DATA(logs)
+          et_muted_deployments = DATA(muted) ).
       IF mv_status IS NOT INITIAL OR entry-revision <> link-revision. RETURN. ENDIF.
       ms_entry = entry. ms_saved = snapshot. mt_run_logs = logs. ms_live_snapshot = snapshot.
+      mt_muted_deployments = muted.
     ENDIF.
     CHECK ms_saved-messages IS NOT INITIAL AND ms_saved-messages[ lines( ms_saved-messages ) ]-role = 'U'.
     ms_run_base = ms_saved.
@@ -991,9 +1122,10 @@ CLASS lcl_chat_app IMPLEMENTATION.
     IF link-task_id <> mv_link_task.
       " 另一个窗口可能已完成归档。当前窗口只重新读取，不再追加问题或结果。
       lcl_chat_store=>load( EXPORTING iv_id = ms_entry-conv_id IMPORTING es_entry = DATA(entry)
-        es_snapshot = DATA(snapshot) ev_error = mv_status et_run_logs = DATA(logs) ).
+        es_snapshot = DATA(snapshot) ev_error = mv_status et_run_logs = DATA(logs) et_muted_deployments = DATA(muted) ).
       IF mv_status IS INITIAL.
         ms_entry = entry. ms_saved = snapshot. ms_live_snapshot = snapshot. mt_run_logs = logs.
+        mt_muted_deployments = muted.
         CLEAR: mt_live_messages, mv_save_error.
         mv_status = '已同步原会话的查证状态。'.
       ENDIF.
@@ -1178,9 +1310,14 @@ CLASS lcl_chat_app IMPLEMENTATION.
           request-selected_skills = mt_run_skills.
           request-skill_snapshot_json = mv_run_skill_snapshot_json.
           IF iv_recover = abap_false.
-            request-image_mime = mv_image_mime.
             request-image_context = mv_image_context.
-            image = mv_image.
+            IF request-image_context IS INITIAL AND mt_attachments IS NOT INITIAL.
+              request-image_mime = lcl_chat_vision=>gc_batch_mime.
+              EXPORT files = mt_attachments TO DATA BUFFER image COMPRESSION OFF.
+              IF xstrlen( image ) > lcl_chat_vision=>gc_max_packet_bytes.
+                rv_error = '附件数据超过后台传输上限。'. RETURN.
+              ENDIF.
+            ENDIF.
           ENDIF.
         ENDIF.
         request_id = cl_system_uuid=>create_uuid_c32_static( ).
@@ -1226,7 +1363,7 @@ CLASS lcl_chat_app IMPLEMENTATION.
     ENDIF.
     CLEAR: mv_request_ready, mv_worker_response, mv_worker_error, mv_worker_interrupted, mv_paused, mv_retry_available.
     mv_busy = abap_true.
-    mv_status = COND #( WHEN image IS NOT INITIAL THEN '正在识别图片……' ELSE '模型正在处理……' ).
+    mv_status = COND #( WHEN image IS NOT INITIAL THEN '正在读取附件……' ELSE '模型正在处理……' ).
   ENDMETHOD.
 
   METHOD receive_run.
@@ -1275,7 +1412,7 @@ CLASS lcl_chat_app IMPLEMENTATION.
     DATA(progress) = ms_run_log-progress.
     CASE progress-phase.
       WHEN 'PREPARE'. mv_status = '正在准备问题……'.
-      WHEN 'IMAGE'. mv_status = '正在识别图片……'.
+      WHEN 'IMAGE'. mv_status = '正在读取附件……'.
       WHEN 'MODEL'. mv_status = '正在等待模型回复……'.
       WHEN 'TOOLS'.
         mv_status = COND #( WHEN progress-tool_name IS INITIAL THEN '正在处理 SAP 工具请求……'
@@ -1407,10 +1544,11 @@ CLASS lcl_chat_app IMPLEMENTATION.
     ENDIF.
 
     IF reply-image_consumed = abap_true.
-      " 模型重试沿用已经核实的图片观察，释放原始图像。
+      " 模型重试沿用已取得的附件回执，释放原始文件。
       mv_image_context = reply-image_context.
-      FREE mv_image.
-      CLEAR mv_image_mime.
+      LOOP AT mt_attachments ASSIGNING FIELD-SYMBOL(<file>).
+        FREE <file>-bytes.
+      ENDLOOP.
     ENDIF.
     mv_status = reply-error.
     mv_paused = reply-paused.
@@ -1499,6 +1637,107 @@ CLASS lcl_chat_app IMPLEMENTATION.
     ENDTRY.
   ENDMETHOD.
 
+  METHOD reuse_action.
+    CLEAR mv_status.
+    CASE action.
+      WHEN 'REUSE_OPEN'.
+        CLEAR: mv_skill_panel, mv_reuse_detail, mv_reuse_dialog, mv_reuse_focus, ms_reuse_draft.
+        mv_reuse_open = abap_true.
+      WHEN 'REUSE_FROM_CHAT' OR 'REUSE_DIALOG_RETRY'.
+        IF action = 'REUSE_DIALOG_RETRY'.
+          CHECK mv_reuse_open = abap_true AND mv_reuse_dialog = abap_true AND strlen( payload ) BETWEEN 1 AND 600.
+          IF mv_reuse_focus IS INITIAL.
+            mv_reuse_focus = payload.
+          ELSE.
+            DATA(retry_focus) = |{ mv_reuse_focus }；补充：{ payload }|.
+            mv_reuse_focus = COND #( WHEN strlen( retry_focus ) <= 600 THEN retry_focus ELSE payload ).
+          ENDIF.
+        ELSE.
+          CHECK strlen( payload ) <= 600.
+          mv_reuse_focus = payload.
+        ENDIF.
+        CLEAR: mv_skill_panel, mv_reuse_detail, ms_reuse_draft.
+        mv_reuse_open = abap_true.
+        mv_reuse_dialog = abap_true.
+        DATA(dialog) = mt_live_messages.
+        IF dialog IS INITIAL. dialog = lcl_chat_session=>transcript_messages( ms_saved ). ENDIF.
+        DATA(reused) = zcl_ai_reuse_requests=>prepare_from_dialog(
+          source = ms_entry-conv_id messages = dialog logs = mt_run_logs focus = mv_reuse_focus ).
+        CASE reused-status.
+          WHEN 'OK'. ms_reuse_draft = reused-draft.
+          WHEN 'CLARIFY'. mv_status = reused-clarification.
+          WHEN 'NO_DIALOG'. mv_status = '请先在当前会话完成一段业务问答，再从对话生成技能。'.
+          WHEN OTHERS. mv_status = '暂时未能从对话生成有效草稿，可以补充用途后重试。'.
+        ENDCASE.
+      WHEN 'REUSE_CLOSE'.
+        CLEAR: mv_reuse_open, mv_reuse_detail.
+      WHEN 'REUSE_DOWNLOAD'.
+        CHECK mv_reuse_open = abap_true AND mv_reuse_dialog = abap_true AND ms_reuse_draft-id IS NOT INITIAL
+          AND token = ms_reuse_draft-id AND ms_reuse_draft-source = ms_entry-conv_id.
+        DATA(skill_file) = zcl_ai_reuse_requests=>skill_file( ms_reuse_draft ).
+        IF skill_file-body IS INITIAL.
+          MESSAGE '暂时无法下载技能草稿。' TYPE 'S' DISPLAY LIKE 'E'.
+        ELSE.
+          save_local_file( skill_file ).
+        ENDIF.
+        RETURN.
+      WHEN 'REUSE_DETAILS'.
+        CHECK mv_reuse_open = abap_true AND strlen( payload ) = 32 AND payload CO '0123456789ABCDEF'.
+        DATA(request) = zcl_ai_reuse_requests=>load( CONV sysuuid_c32( payload ) ).
+        IF request-request_id IS INITIAL.
+          mv_status = '无法查看这条需求。'.
+        ELSE.
+          mv_reuse_detail = request-request_id.
+        ENDIF.
+      WHEN 'REUSE_BACK'.
+        CLEAR mv_reuse_detail.
+      WHEN 'REUSE_ZIP'.
+        CHECK mv_reuse_open = abap_true AND strlen( payload ) = 32 AND payload CO '0123456789ABCDEF'.
+        DATA(pack) = zcl_ai_reuse_requests=>zip( CONV sysuuid_c32( payload ) ).
+        IF pack-body IS INITIAL.
+          MESSAGE '暂时无法下载这个需求的资料包。' TYPE 'S' DISPLAY LIKE 'E'.
+        ELSE.
+          save_local_file( pack ).
+        ENDIF.
+        RETURN.
+      WHEN 'REUSE_REVIEW'.
+        CHECK mv_reuse_open = abap_true AND strlen( payload ) <= 1000.
+        DATA: BEGIN OF review,
+                id TYPE string, name TYPE string, action TYPE string, tester TYPE string, evidence TYPE string,
+              END OF review.
+        TRY.
+            zcl_llm_common=>from_json( EXPORTING json = payload CHANGING data = review ).
+            CHECK strlen( review-id ) = 32 AND strlen( review-tester ) <= 12.
+            DATA(review_status) = zcl_ai_reuse_requests=>review( id = CONV sysuuid_c32( review-id ) name = review-name
+              action = review-action etag = CONV sysuuid_c32( token ) tester = CONV syuname( to_upper( review-tester ) )
+              evidence = review-evidence ).
+            IF review_status = 'OK'.
+              mv_status = '审批结果已保存，微信通知已进入待发队列。'.
+            ELSE.
+              mv_status = |未能保存审批。请核对权限、版本和当前状态（{ review_status }）。|.
+            ENDIF.
+          CATCH cx_root.
+            mv_status = '审批参数无效。'.
+        ENDTRY.
+      WHEN 'REUSE_SUBMIT'.
+        CHECK mv_reuse_open = abap_true AND mv_reuse_dialog = abap_true
+          AND ms_reuse_draft-id IS NOT INITIAL AND token = ms_reuse_draft-id
+          AND ms_reuse_draft-source = ms_entry-conv_id AND ms_reuse_draft-require_tool = abap_true.
+        DATA(status) = zcl_ai_reuse_requests=>submit( ms_reuse_draft ).
+        IF status = 'OK'.
+          mv_reuse_detail = ms_reuse_draft-id.
+          CLEAR: mv_reuse_dialog, mv_reuse_focus.
+          mv_status = |需求 { ms_reuse_draft-id } 已提交，微信资料包已进入待发队列。|.
+          CLEAR ms_reuse_draft.
+        ELSEIF status = 'PACKAGE_UNAVAILABLE'.
+          mv_status = 'AstrBot 暂未接收资料包，草稿已保留，可以再次确认提交。'.
+        ELSE.
+          mv_status = '需求未提交成功，请重试。'.
+        ENDIF.
+    ENDCASE.
+    refresh( draft ).
+  ENDMETHOD.
+
   METHOD refresh.
     DATA lt_messages TYPE zllm_msgs.
     DATA lv_tools TYPE string.
@@ -1534,8 +1773,9 @@ CLASS lcl_chat_app IMPLEMENTATION.
           ls_history-live_run = ms_run_log.
         ENDIF.
         ls_history-page = mv_history_page.
-        ls_history-image_name = mv_image_name.
-        ls_history-image_bytes = mv_image_bytes.
+        LOOP AT mt_attachments INTO DATA(attachment).
+          APPEND VALUE #( name = attachment-name size = attachment-size ) TO ls_history-attachments.
+        ENDLOOP.
         ls_history-image_recognized = boolc( mv_image_context IS NOT INITIAL ).
         ls_history-session_id = ms_entry-conv_id.
         ls_history-session_list_ok = mv_session_list_ok.
@@ -1557,6 +1797,29 @@ CLASS lcl_chat_app IMPLEMENTATION.
             MOVE-CORRESPONDING entry TO <session>.
           ENDLOOP.
           ls_history-skills = skill_panel( ).
+          ls_history-reuse_open = mv_reuse_open.
+          IF mv_reuse_open = abap_true.
+            ls_history-reuse_dialog = mv_reuse_dialog.
+            IF mv_reuse_dialog = abap_true. ls_history-reuse_feedback = mv_status. ENDIF.
+            ls_history-reuse_draft = ms_reuse_draft.
+            IF mv_reuse_dialog = abap_false.
+              ls_history-reuse_requests = zcl_ai_reuse_requests=>list( abap_true ).
+            ENDIF.
+            IF mv_reuse_detail IS NOT INITIAL.
+              ls_history-reuse_detail = zcl_ai_reuse_requests=>load( mv_reuse_detail ).
+              ls_history-reuse_legacy_zip = boolc( ls_history-reuse_detail-content IS NOT INITIAL ).
+              CLEAR ls_history-reuse_detail-content.
+              ls_history-reuse_delivery = zcl_ai_reuse_requests=>delivery( mv_reuse_detail ).
+            ENDIF.
+            IF mv_reuse_dialog = abap_false.
+              ls_history-reuse_reviewer = zcl_ai_reuse_requests=>is_reviewer( ).
+            ENDIF.
+            IF ls_history-reuse_reviewer = abap_true.
+              ls_history-reuse_approvals = zcl_ai_reuse_requests=>approvals( ).
+              ls_history-reuse_candidates = zcl_ai_tool_catalog=>managed( ).
+            ENDIF.
+          ENDIF.
+          ls_history-files = lcl_chat_session=>transcript_files( ms_saved ).
         ENDIF.
         lv_status = mv_status.
         IF mv_save_error IS NOT INITIAL.
@@ -1580,54 +1843,27 @@ CLASS lcl_chat_app IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD quick_prompt.
-    DATA lv_program TYPE string.
-    DATA lv_has_detail TYPE abap_bool.
-    DATA lv_newline TYPE string.
-
     CLEAR: ev_prompt, ev_error.
-    lv_newline = cl_abap_char_utilities=>newline.
-    lv_program = iv_program.
+    DATA(newline) = cl_abap_char_utilities=>newline.
+    DATA(program) = iv_program.
     " 允许从其他窗口粘贴时带入的首尾空白，保留命名空间等程序名字符。
-    REPLACE ALL OCCURRENCES OF REGEX '^[[:space:]]+|[[:space:]]+$' IN lv_program WITH ``.
-    TRANSLATE lv_program TO UPPER CASE.
-    IF lv_program IS INITIAL AND ( iv_action = 'Q1' OR iv_action = 'Q2' ).
+    REPLACE ALL OCCURRENCES OF REGEX '^[[:space:]]+|[[:space:]]+$' IN program WITH ``.
+    TRANSLATE program TO UPPER CASE.
+    IF program IS INITIAL.
       ev_error = '请输入程序名。'.
       RETURN.
     ENDIF.
-    FIND REGEX '[[:space:]]' IN lv_program.
-    IF sy-subrc = 0 OR strlen( lv_program ) > 40.
+    FIND REGEX '[[:space:]]' IN program.
+    IF sy-subrc = 0 OR strlen( program ) > 40.
       ev_error = '程序名最多 40 个字符，不能包含空白。'.
       RETURN.
     ENDIF.
+    ev_prompt = '请使用 READ_SOURCE 读取 SAP ABAP 程序源码，分析主要功能、核心处理流程、关键调用和潜在风险。'
+      && newline && '程序名：' && program.
     " 只检查描述是否有可见文字，传给模型的正文保留原始缩进和换行。
     FIND REGEX '[^[:space:]]' IN iv_detail.
-    lv_has_detail = boolc( sy-subrc = 0 ).
-    CASE iv_action.
-      WHEN 'Q1'.
-        ev_prompt = '请使用 READ_SOURCE 读取 SAP ABAP 程序的真实源码，并简要说明程序结构和主要功能。'.
-      WHEN 'Q2'.
-        ev_prompt = '请使用 READ_SOURCE 读取 SAP ABAP 程序源码，分析主要功能、核心处理流程、关键调用和潜在风险。'.
-      WHEN 'Q3'.
-        IF lv_has_detail = abap_false.
-          IF mv_image_bytes = 0.
-            ev_error = '请输入错误描述，或附加一张图片。'.
-            RETURN.
-          ENDIF.
-          ev_prompt = '请根据附图分析 SAP ABAP 错误，说明可能的原因和验证步骤。'.
-        ELSE.
-          ev_prompt = '请根据以下错误描述分析 SAP ABAP 错误，说明可能的原因和验证步骤。'.
-        ENDIF.
-    ENDCASE.
-    IF lv_program IS NOT INITIAL.
-      ev_prompt = ev_prompt && lv_newline && '程序名：' && lv_program.
-    ENDIF.
-    IF lv_has_detail = abap_true.
-      IF iv_action = 'Q3'.
-        ev_prompt = ev_prompt && lv_newline && '错误描述：'.
-      ELSE.
-        ev_prompt = ev_prompt && lv_newline && '补充说明：'.
-      ENDIF.
-      ev_prompt = ev_prompt && lv_newline && iv_detail.
+    IF sy-subrc = 0.
+      ev_prompt = ev_prompt && newline && '补充说明：' && newline && iv_detail.
     ENDIF.
   ENDMETHOD.
 

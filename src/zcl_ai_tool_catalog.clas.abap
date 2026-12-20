@@ -2,9 +2,18 @@ CLASS zcl_ai_tool_catalog DEFINITION PUBLIC FINAL CREATE PRIVATE.
   PUBLIC SECTION.
     INTERFACES zif_llm_tool.
     CONSTANTS gc_request_tool TYPE string VALUE 'REQUEST_TOOLS'.
+    TYPES: BEGIN OF ty_managed,
+             name TYPE zai_reuse_appr-tool_name,
+             revision TYPE zai_reuse_appr-revision,
+             tool TYPE REF TO zif_llm_tool,
+           END OF ty_managed,
+           ty_managed_list TYPE SORTED TABLE OF ty_managed WITH UNIQUE KEY name.
     CLASS-METHODS is_admin RETURNING VALUE(result) TYPE abap_bool.
     CLASS-METHODS create RETURNING VALUE(result) TYPE zllm_tools.
     CLASS-METHODS names RETURNING VALUE(result) TYPE string_table.
+    CLASS-METHODS managed RETURNING VALUE(result) TYPE ty_managed_list.
+    CLASS-METHODS available IMPORTING name TYPE string RETURNING VALUE(allowed) TYPE abap_bool.
+    CLASS-METHODS for_trial IMPORTING name TYPE string RETURNING VALUE(tool) TYPE REF TO zif_llm_tool.
     CLASS-METHODS create_request_tool RETURNING VALUE(result) TYPE REF TO zcl_ai_tool_catalog.
     METHODS configure_request_tool IMPORTING available TYPE zllm_tools.
     METHODS requested_tools IMPORTING call_id TYPE string RETURNING VALUE(result) TYPE string_table.
@@ -34,6 +43,7 @@ CLASS zcl_ai_tool_catalog IMPLEMENTATION.
       ( NEW zcl_ai_tool_search_source( ) )
       ( NEW zcl_ai_tool_read_ddic( ) )
       ( NEW zcl_ai_tool_read_table_data( ) )
+      ( NEW zcl_ai_tool_generate_file( ) )
       ( NEW zcl_ai_tool_read_bus_text( ) )
       ( NEW zcl_ai_tool_get_enh_info( ) )
       ( NEW zcl_ai_tool_find_refs( ) )
@@ -52,7 +62,44 @@ CLASS zcl_ai_tool_catalog IMPLEMENTATION.
       ( NEW zcl_ai_tool_read_user_auth( ) )
       ( NEW zcl_ai_tool_find_enhancement( ) )
       ( NEW zcl_ai_tool_fenginfo( ) )
+      ( NEW zcl_ai_tool_sap_help( ) )
       ( NEW zcl_ai_tool_read_po_iv( ) ) ).
+    LOOP AT managed( ) INTO DATA(candidate).
+      IF available( CONV string( candidate-name ) ) = abap_true.
+        APPEND candidate-tool TO result.
+      ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD managed.
+    " 新业务工具由 ABAP 开发者在这里登记实际实例和已交付修订号。
+    " 现有标准工具继续走 create。审批表不能引入类名或实例。
+  ENDMETHOD.
+
+  METHOD available.
+    DATA(candidates) = managed( ).
+    READ TABLE candidates WITH TABLE KEY name = CONV zai_reuse_appr-tool_name( name ) INTO DATA(candidate).
+    IF sy-subrc <> 0. allowed = abap_true. RETURN. ENDIF.
+    CHECK candidate-tool IS BOUND AND candidate-revision IS NOT INITIAL.
+    DATA(details) = candidate-tool->get_tool_details( ).
+    CHECK details-name = name.
+    DATA phase TYPE zai_reuse_appr-phase.
+    SELECT SINGLE phase FROM zai_reuse_appr INTO phase
+      WHERE tool_name = candidate-name AND revision = candidate-revision AND phase = 'PUBLISHED'.
+    allowed = boolc( sy-subrc = 0 ).
+  ENDMETHOD.
+
+  METHOD for_trial.
+    DATA(candidates) = managed( ).
+    READ TABLE candidates WITH TABLE KEY name = CONV zai_reuse_appr-tool_name( name ) INTO DATA(candidate).
+    CHECK sy-subrc = 0 AND candidate-tool IS BOUND AND candidate-revision IS NOT INITIAL.
+    DATA(details) = candidate-tool->get_tool_details( ).
+    CHECK details-name = name.
+    DATA phase TYPE zai_reuse_appr-phase.
+    SELECT SINGLE phase FROM zai_reuse_appr INTO phase
+      WHERE tool_name = candidate-name AND revision = candidate-revision AND phase = 'TEST'
+        AND test_user = sy-uname.
+    IF sy-subrc = 0. tool = candidate-tool. ENDIF.
   ENDMETHOD.
 
   METHOD names.

@@ -36,6 +36,7 @@ CLASS lcl_event_receiver IMPLEMENTATION.
     DATA lv_action TYPE string.
     DATA lv_draft_action TYPE string.
     DATA lv_session_id TYPE string.
+    DATA lv_file_id TYPE string.
     DATA lv_skill_payload TYPE string.
     DATA lv_skill_etag TYPE string.
     DATA lv_encoded TYPE string.
@@ -48,14 +49,16 @@ CLASS lcl_event_receiver IMPLEMENTATION.
     DATA lv_mode_revision TYPE i.
     lv_action = action.
     " 先解码完整的 POST 数据，再将动作和正文交给应用层。
-    IF lv_action = 'SEND'.
+    IF lv_action = 'FILE_DOWNLOAD'.
+      PERFORM get_post_value USING postdata `file_id` CHANGING lv_file_id.
+    ELSEIF lv_action = 'SEND'.
       PERFORM read_submission USING postdata CHANGING lv_action lv_program lv_prompt lv_error.
     ELSEIF lv_action = 'HISTORY_OLDER' OR lv_action = 'HISTORY_NEWER'
-      OR lv_action = 'IMAGE_ATTACH' OR lv_action = 'IMAGE_REMOVE'
+      OR lv_action = 'IMAGE_ATTACH'
       OR lv_action = 'NEW'
       OR lv_action = 'SESSION_RETRY' OR lv_action = 'SESSION_COPY' OR lv_action = 'SESSION_DISCARD'.
       PERFORM read_submission USING postdata CHANGING lv_draft_action lv_program lv_prompt lv_error.
-    ELSEIF lv_action = 'CLEAR' OR lv_action = 'SESSION_OPEN' OR lv_action = 'SESSION_PIN'
+    ELSEIF lv_action = 'IMAGE_REMOVE' OR lv_action = 'CLEAR' OR lv_action = 'SESSION_OPEN' OR lv_action = 'SESSION_PIN'
       OR lv_action = 'SESSION_UNPIN' OR lv_action = 'SESSION_DELETE'.
       PERFORM get_post_value USING postdata `conversation_id` CHANGING lv_session_id.
       PERFORM read_submission USING postdata CHANGING lv_draft_action lv_program lv_prompt lv_error.
@@ -63,10 +66,11 @@ CLASS lcl_event_receiver IMPLEMENTATION.
       OR lv_action = 'SKILL_UPLOAD' OR lv_action = 'SKILL_CANCEL' OR lv_action = 'SKILL_INSTALL'
       OR lv_action = 'SKILL_ENABLE' OR lv_action = 'SKILL_DISABLE' OR lv_action = 'SKILL_DELETE'
       OR lv_action = 'SKILL_APPLY' OR lv_action = 'SKILL_CLEAR' OR lv_action = 'SKILL_FILTER'
-      OR lv_action = 'SKILL_NEXT' OR lv_action = 'SKILL_FIRST' OR lv_action = 'SKILL_GENERATE'
+      OR lv_action = 'SKILL_NEXT' OR lv_action = 'SKILL_FIRST'
+      OR lv_action = 'SKILL_APPLY_DEPLOYED' OR lv_action = 'SKILL_MUTE_DEPLOYED'
       OR lv_action = 'SKILL_REVIEW' OR lv_action = 'SKILL_EDIT' OR lv_action = 'SKILL_PUBLISH_PREVIEW'
       OR lv_action = 'SKILL_PUBLISH' OR lv_action = 'SKILL_DEPLOY_A' OR lv_action = 'SKILL_DEPLOY_M'
-      OR lv_action = 'SKILL_REVOKE'.
+      OR lv_action = 'SKILL_REVOKE' OR lv_action CP 'REUSE_*'.
       PERFORM read_submission USING postdata CHANGING lv_draft_action lv_program lv_prompt lv_error.
       IF lv_error IS INITIAL.
         PERFORM get_post_value USING postdata `skill_value_b64` CHANGING lv_encoded.
@@ -89,7 +93,7 @@ CLASS lcl_event_receiver IMPLEMENTATION.
     IF lv_action = 'NEW'.
       PERFORM get_post_value USING postdata `zai_entry_new` CHANGING lv_entry_new.
     ENDIF.
-    IF lv_action = 'SEND' OR lv_action = 'Q1' OR lv_action = 'Q2' OR lv_action = 'Q3'
+    IF lv_action = 'SEND' OR lv_action = 'Q2'
        OR lv_action = 'RUN_POLL' OR lv_action = 'RUN_RETRY' OR lv_action = 'RUN_CONTINUE'
        OR lv_action = 'RUN_FINISH'.
       PERFORM get_post_value USING postdata `send_ticket` CHANGING lv_ticket.
@@ -100,7 +104,7 @@ CLASS lcl_event_receiver IMPLEMENTATION.
         lv_font_scale = lv_font_value.
       ENDIF.
     ENDIF.
-    IF lv_action = 'CHAT_MODE' OR lv_action = 'SEND' OR lv_action = 'Q1' OR lv_action = 'Q2' OR lv_action = 'Q3'.
+    IF lv_action = 'CHAT_MODE' OR lv_action = 'SEND' OR lv_action = 'Q2'.
       PERFORM get_post_value USING postdata `chat_mode` CHANGING lv_chat_mode.
       DATA(lv_mode_revision_text) = CONV string( '' ).
       PERFORM get_post_value USING postdata `mode_revision` CHANGING lv_mode_revision_text.
@@ -109,7 +113,8 @@ CLASS lcl_event_receiver IMPLEMENTATION.
       ENDIF.
     ENDIF.
     go_app->on_action( iv_action = lv_action iv_program = lv_program iv_prompt = lv_prompt iv_error = lv_error
-      iv_draft_action = lv_draft_action iv_session_id = lv_session_id iv_skill_payload = lv_skill_payload iv_skill_etag = lv_skill_etag
+      iv_draft_action = lv_draft_action iv_session_id = lv_session_id iv_file_id = lv_file_id
+      iv_skill_payload = lv_skill_payload iv_skill_etag = lv_skill_etag
       iv_view_token = lv_view_token iv_entry_new = CONV abap_bool( boolc( lv_entry_new = '1' ) )
       iv_ticket = lv_ticket iv_font_scale = lv_font_scale iv_chat_mode = lv_chat_mode iv_mode_revision = lv_mode_revision ).
   ENDMETHOD.
@@ -324,7 +329,7 @@ FORM read_submission USING it_post TYPE cnht_post_data_tab
   cv_action = 'SEND'.
   PERFORM get_post_value USING it_post `quick_mode` CHANGING lv_mode.
   CASE lv_mode.
-    WHEN 'Q1' OR 'Q2' OR 'Q3'.
+    WHEN 'Q2'.
       cv_action = lv_mode.
     WHEN space.
       " 普通消息和原来的单字段表单都走 SEND。

@@ -59,6 +59,7 @@ CLASS zcl_ai_tool_executor IMPLEMENTATION.
 
   METHOD route_allowed.
     CHECK approved IS BOUND AND ( direct IS NOT BOUND OR direct = approved ).
+    CHECK zcl_ai_tool_catalog=>available( CONV string( call-function-name ) ) = abap_true.
     IF user_sql IS NOT INITIAL.
       CHECK call-function-name = zcl_ai_tool_read_table_data=>gc_name AND table_tool IS BOUND AND direct = table_tool.
     ENDIF.

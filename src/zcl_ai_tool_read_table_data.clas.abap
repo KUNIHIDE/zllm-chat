@@ -611,6 +611,9 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
     IF name = 'ZAI_SKILL' OR name = 'ZAI_SKILL_PERSON'.
       result-status = 'PROTECTED_TABLE'. result-message = '技能配置只通过技能管理和会话技能入口访问。'. RETURN.
     ENDIF.
+    IF name = 'ZAI_REUSE_REQ' OR name = 'ZAI_REUSE_EVT' OR name = 'ZAI_REUSE_APPR'.
+      result-status = 'PROTECTED_TABLE'. result-message = '复用需求及投递记录只通过需求管理访问。'. RETURN.
+    ENDIF.
     IF name = 'ZAI_TOOL_AUDIT' OR name = 'USREFUS' OR name = 'UST04' OR name = 'USR04' OR name = 'USH04'
         OR name = 'USR10' OR name = 'UST10C' OR name = 'UST10S' OR name = 'UST12'
         OR name = 'AGR_USERS' OR name = 'AGR_PROF' OR name = 'AGR_1251' OR name = 'AGR_1252'.

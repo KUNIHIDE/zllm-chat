@@ -1,0 +1,23 @@
+--- a/core/external_api.py
++++ b/core/external_api.py
+@@ -847,12 +847,17 @@
+         memory = await self.memory_engine.get_memory(parsed_id)
+         if not memory:
+             raise ExternalApiError(404, "not_found", "Memory not found")
+-        metadata = memory.get("metadata") or {}
+-        if not self._memory_visible(key, metadata):
++        metadata = memory.get("metadata")
++        if isinstance(metadata, str):
++            try:
++                metadata = json.loads(metadata)
++            except ValueError:
++                metadata = None
++        if not isinstance(metadata, dict) or not self._memory_visible(key, metadata):
+             raise ExternalApiError(
+                 403, "forbidden", "Memory is outside this key's allowed scope"
+             )
+-        return parsed_id, memory
++        return parsed_id, {**memory, "metadata": metadata}
+
+     async def _get_payload(
+         self, key: ExternalApiKey, memory_id: int | None
