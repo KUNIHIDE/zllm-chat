@@ -2,7 +2,7 @@ CLASS zcl_ai_syntax_check DEFINITION PUBLIC FINAL CREATE PUBLIC.
   PUBLIC SECTION.
     TYPES: BEGIN OF ty_input,
              object_type TYPE string, object_name TYPE string, package_name TYPE string,
-             main_program TYPE string, max_messages TYPE i,
+             main_program TYPE string, max_messages TYPE i, mode TYPE string, draft_source TYPE string,
            END OF ty_input,
            BEGIN OF ty_diagnostic,
              severity TYPE string, text TYPE string, physical_include TYPE string,
@@ -13,11 +13,14 @@ CLASS zcl_ai_syntax_check DEFINITION PUBLIC FINAL CREATE PUBLIC.
            BEGIN OF ty_result,
              status TYPE string, message TYPE string, check_scope TYPE string,
              checked_object_type TYPE string, checked_object_name TYPE string, main_program TYPE string,
-             source_version TYPE string, root TYPE zcl_ai_repository=>ty_object_info,
+             source_version TYPE string, system_id TYPE string, client TYPE mandt, root TYPE zcl_ai_repository=>ty_object_info,
              candidates TYPE string_table, diagnostics TYPE ty_diagnostics, processed TYPE abap_bool,
-             error_count TYPE i, warning_count TYPE i, info_count TYPE i, total_messages TYPE i, truncated TYPE abap_bool,
+             error_count TYPE i, warning_count TYPE i, warnings_evaluated TYPE abap_bool,
+             info_count TYPE i, total_messages TYPE i, truncated TYPE abap_bool,
            END OF ty_result.
     METHODS check_syntax IMPORTING input TYPE ty_input RETURNING VALUE(result) TYPE ty_result.
+    METHODS check_static_atc IMPORTING input TYPE ty_input
+      RETURNING VALUE(result) TYPE zcl_ai_adt_reader=>ty_atc_result.
   PRIVATE SECTION.
     DATA repo TYPE REF TO zcl_ai_repository.
     DATA scope_package TYPE string.
@@ -29,8 +32,9 @@ CLASS zcl_ai_syntax_check DEFINITION PUBLIC FINAL CREATE PUBLIC.
            END OF ty_location.
     DATA locations TYPE HASHED TABLE OF ty_location WITH UNIQUE KEY kind name.
     METHODS choose_context IMPORTING suggested TYPE string CHANGING result TYPE ty_result.
+    METHODS check_draft IMPORTING input TYPE ty_input RETURNING VALUE(result) TYPE ty_result.
     METHODS context_info IMPORTING name TYPE progname RETURNING VALUE(info) TYPE zcl_ai_repository=>ty_object_info.
-    METHODS mixed_versions RETURNING VALUE(found) TYPE abap_bool.
+    METHODS mixed_versions IMPORTING include_report_draft TYPE abap_bool DEFAULT abap_false RETURNING VALUE(found) TYPE abap_bool.
     METHODS object_uri IMPORTING kind TYPE string name TYPE string RETURNING VALUE(uri) TYPE string.
     METHODS bind_diagnostic IMPORTING uri TYPE string CHANGING diagnostic TYPE ty_diagnostic.
     METHODS locate IMPORTING kind TYPE string name TYPE string RETURNING VALUE(location) TYPE ty_location.
@@ -43,8 +47,58 @@ CLASS zcl_ai_syntax_check DEFINITION PUBLIC FINAL CREATE PUBLIC.
 ENDCLASS.
 
 CLASS zcl_ai_syntax_check IMPLEMENTATION.
+  METHOD check_static_atc.
+    CLEAR: root, current_master, checked_class, locations.
+    DATA(kind) = to_upper( condense( input-object_type ) ).
+    DATA(name) = to_upper( condense( input-object_name ) ).
+    DATA(limit) = COND i( WHEN input-max_messages = 0 THEN 10 ELSE input-max_messages ).
+    scope_package = to_upper( condense( input-package_name ) ).
+    result-status = 'INVALID_INPUT'.
+    result-message = 'Use one exact Z/Y class or executable report, and at most 25 findings.'.
+    FIND REGEX '^[ZY][A-Z0-9_]{1,39}$' IN name.
+    CHECK sy-subrc = 0 AND ( kind = 'PROG' OR kind = 'CLAS' ) AND limit >= 1 AND limit <= 25
+      AND ( kind = 'PROG' OR strlen( name ) <= 30 )
+      AND input-mode IS INITIAL AND input-draft_source IS INITIAL AND input-main_program IS INITIAL.
+    repo = NEW #( ).
+    DATA(object) = repo->get_object_info( VALUE #( object_type = kind object_name = name package_name = scope_package ) ).
+    IF object-status <> 'OK' OR lines( object-objects ) <> 1 OR object-objects[ 1 ]-source_status <> 'READABLE'.
+      result-status = 'NOT_FOUND'. result-message = 'No visible active object in the requested scope.'. RETURN.
+    ENDIF.
+    root = object-objects[ 1 ].
+    IF kind = 'PROG'.
+      DATA report_type TYPE trdir-subc.
+      SELECT SINGLE subc INTO report_type FROM trdir WHERE name = root-object_name.
+      CHECK sy-subrc = 0 AND report_type = '1'.
+    ENDIF.
+    DATA context TYPE ty_result.
+    choose_context( EXPORTING suggested = `` CHANGING result = context ).
+    IF context-status IS NOT INITIAL.
+      result-status = context-status. result-message = context-message. RETURN.
+    ENDIF.
+    IF mixed_versions( abap_true ) = abap_false.
+      result = zcl_ai_adt_reader=>run_static_atc( name = name kind = kind package_name = root-package_name limit = limit ).
+      IF result-status <> 'OK'. RETURN. ENDIF.
+      IF mixed_versions( abap_true ) = abap_false.
+        result-source_version = 'ACTIVE'. RETURN.
+      ENDIF.
+    ENDIF.
+    CLEAR result.
+    result-status = 'VERSION_UNCONFIRMED'.
+    result-message = 'Inactive source exists in the check context. No active-version ATC conclusion can be reported.'.
+  ENDMETHOD.
+
   METHOD check_syntax.
     CLEAR: root, current_master, checked_class, locations.
+    DATA(mode) = to_upper( condense( input-mode ) ).
+    IF mode = 'DRAFT'.
+      result = check_draft( input ).
+      result-system_id = sy-sysid. result-client = sy-mandt. RETURN.
+    ENDIF.
+    result-system_id = sy-sysid. result-client = sy-mandt.
+    IF ( mode IS NOT INITIAL AND mode <> 'ACTIVE' ) OR input-draft_source IS NOT INITIAL.
+      result-status = 'INVALID_INPUT'.
+      result-message = 'Use ACTIVE for repository objects or DRAFT for standalone source.'. RETURN.
+    ENDIF.
     repo = NEW #( ).
     DATA(kind) = to_upper( condense( input-object_type ) ).
     scope_package = to_upper( condense( input-package_name ) ).
@@ -108,8 +162,71 @@ CLASS zcl_ai_syntax_check IMPLEMENTATION.
         result-status = 'VERSION_UNCONFIRMED'. result-message = 'The compiler context changed during the check.'.
       ELSE.
         result-source_version = 'ACTIVE'.
+        result-warnings_evaluated = abap_true.
       ENDIF.
     ENDIF.
+  ENDMETHOD.
+
+  METHOD check_draft.
+    result-status = 'INVALID_INPUT'.
+    result-check_scope = 'STANDALONE_DRAFT'.
+    result-source_version = 'IN_MEMORY'.
+    IF input-object_type IS NOT INITIAL OR input-object_name IS NOT INITIAL
+       OR input-package_name IS NOT INITIAL OR input-main_program IS NOT INITIAL
+       OR input-max_messages < 0 OR input-max_messages > 50.
+      result-message = 'DRAFT takes only standalone draft_source and optional max_messages.'. RETURN.
+    ENDIF.
+    IF condense( input-draft_source ) = '' OR strlen( input-draft_source ) > 32768.
+      result-message = 'Supply complete standalone report source, at most 32768 characters.'. RETURN.
+    ENDIF.
+    DATA(source) = input-draft_source.
+    REPLACE ALL OCCURRENCES OF cl_abap_char_utilities=>cr_lf IN source WITH cl_abap_char_utilities=>newline.
+    DATA source_lines TYPE string_table.
+    SPLIT source AT cl_abap_char_utilities=>newline INTO TABLE source_lines.
+    IF lines( source_lines ) > 1000.
+      result-status = 'SOURCE_LIMIT'. result-message = 'Draft exceeds 1000 lines.'. RETURN.
+    ENDIF.
+
+    " 先扫描编译单元。草稿只能独立检查，禁止加载仓库 Include 或依赖自定义宏展开。
+    DATA tokens TYPE STANDARD TABLE OF stokes WITH EMPTY KEY.
+    DATA statements TYPE STANDARD TABLE OF sstmnt WITH EMPTY KEY.
+    SCAN ABAP-SOURCE source_lines TOKENS INTO tokens STATEMENTS INTO statements WITHOUT TRMAC.
+    IF tokens IS INITIAL OR ( tokens[ 1 ]-str <> 'REPORT' AND tokens[ 1 ]-str <> 'PROGRAM' ).
+      result-status = 'DRAFT_CONTEXT_REQUIRED'.
+      result-message = 'Start with REPORT or PROGRAM and supply the full standalone compilation unit.'. RETURN.
+    ENDIF.
+    LOOP AT statements INTO DATA(statement).
+      ASSIGN tokens[ statement-from ] TO FIELD-SYMBOL(<token>).
+      IF sy-subrc <> 0. CONTINUE. ENDIF.
+      IF <token>-str = 'DEFINE'.
+        result-status = 'DRAFT_CONTEXT_REQUIRED'. result-message = 'Draft macros are outside standalone checking.'. RETURN.
+      ENDIF.
+      IF <token>-str = 'INCLUDE'.
+        DATA(next) = statement-from + 1.
+        IF next > statement-to OR ( tokens[ next ]-str <> 'TYPE' AND tokens[ next ]-str <> 'STRUCTURE' ).
+          result-status = 'DRAFT_CONTEXT_REQUIRED'.
+          result-message = 'A repository INCLUDE requires its original compilation context.'. RETURN.
+        ENDIF.
+      ENDIF.
+    ENDLOOP.
+
+    " SAP 内核检查内表中的文本。这里不创建仓库对象，也不执行草稿。
+    DATA attributes TYPE trdir.
+    DATA: message TYPE string, bad_word TYPE string, draft_line TYPE i.
+    attributes-subc = '1'. attributes-uccheck = abap_true.
+    SYNTAX-CHECK FOR source_lines MESSAGE message LINE draft_line WORD bad_word DIRECTORY ENTRY attributes.
+    CASE sy-subrc.
+      WHEN 0.
+        result-status = 'PASS'. result-processed = abap_true.
+        result-message = 'SAP checked the supplied standalone draft in memory. Warnings and runtime behavior were not evaluated.'.
+      WHEN 4.
+        result-status = 'SYNTAX_ERROR'. result-processed = abap_true.
+        result-error_count = 1. result-total_messages = 1.
+        result-message = 'SAP reports the first syntax error in the supplied standalone draft.'.
+        APPEND VALUE #( severity = 'E' text = message line = draft_line location_status = 'IN_MEMORY' ) TO result-diagnostics.
+      WHEN OTHERS.
+        result-status = 'NOT_PROCESSED'. result-message = 'SAP could not complete the in-memory syntax check.'.
+    ENDCASE.
   ENDMETHOD.
 
   METHOD context_info.
@@ -171,7 +288,7 @@ CLASS zcl_ai_syntax_check IMPLEMENTATION.
   METHOD mixed_versions.
     DATA inactive TYPE progname.
     " 根报表的活动全文由调用方显式提交，其自身草稿不参与检查。其他编译单元仍由 SAP 展开。
-    IF root-object_type <> 'PROG' OR checked_class IS NOT INITIAL.
+    IF include_report_draft = abap_true OR root-object_type <> 'PROG' OR checked_class IS NOT INITIAL.
       SELECT SINGLE progname INTO inactive FROM reposrc WHERE progname = current_master AND r3state = 'I'.
     ENDIF.
     IF inactive IS INITIAL.

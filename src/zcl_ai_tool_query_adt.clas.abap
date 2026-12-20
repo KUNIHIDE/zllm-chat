@@ -47,6 +47,7 @@ CLASS zcl_ai_tool_query_adt DEFINITION PUBLIC FINAL CREATE PUBLIC.
              objects TYPE zcl_ai_repository=>ty_object_infos,
              source_page TYPE zcl_ai_adt_reader=>ty_source_page,
              syntax TYPE zcl_ai_syntax_check=>ty_result,
+             atc TYPE zcl_ai_adt_reader=>ty_atc_result,
              components TYPE zcl_ai_adt_reader=>ty_components,
              structure TYPE zcl_ai_repo_structure=>ty_result,
              next_request TYPE ty_input,
@@ -89,6 +90,8 @@ CLASS zcl_ai_tool_query_adt IMPLEMENTATION.
         query_purpose = 'Read active classic screen elements, flow logic and verified ABAP module locations' evidence_source = 'ACTIVE_DYNPRO' )
       ( operation = 'GUI_STATUS' object_types = 'PROG'
         query_purpose = 'Read the active function codes and assigned keys for one exact GUI status' evidence_source = 'ACTIVE_GUI_STATUS' )
+      ( operation = 'ATC_STATIC' object_types = 'Z/Y CLAS or executable PROG'
+        query_purpose = 'Run the fixed static complexity checks on one active custom object when ATC is explicitly requested' evidence_source = 'SAP_ATC_STATIC_COMPLEXITY' )
       ( operation = 'CHECK_SYNTAX' object_types = 'PROG INCL CLAS METH'
         query_purpose = 'Check the syntax of the saved active object' evidence_source = 'ADT_ACTIVE_SYNTAX_CHECK' ) ).
   ENDMETHOD.
@@ -125,7 +128,7 @@ CLASS zcl_ai_tool_query_adt IMPLEMENTATION.
     APPEND desc TO result-parameters-descriptions.
     desc-fieldname = 'max_results'.
     desc-description = `0 selects the defaults. Up to 200 lines for ACTIVE_SOURCE or PROGRAM_TEXT, 40 entries for PACKAGE_CONTENTS, OBJECT_STRUCTURE and INCLUDE_CONTEXT. ` &&
-      `For SCREEN_DETAILS or GUI_STATUS bounds the returned lists. For PACKAGE_CONTENTS use the requested count and stop once it is met.`.
+      `For ATC_STATIC use 1 to 25 findings (default 10). For SCREEN_DETAILS or GUI_STATUS bounds the returned lists. For PACKAGE_CONTENTS use the requested count and stop once it is met.`.
     APPEND desc TO result-parameters-descriptions.
     desc-fieldname = 'message_number'. desc-description = 'Only for MESSAGE_TEXT. Use exactly three digits, e.g. 001. Leave empty for other operations.'.
     APPEND desc TO result-parameters-descriptions.
@@ -267,6 +270,15 @@ CLASS zcl_ai_tool_query_adt IMPLEMENTATION.
           object_type = kind object_name = name package_name = package_name max_messages = input-max_results ) ).
         result-status = result-syntax-status. result-message = result-syntax-message.
         result-evidence_basis = 'ADT_ACTIVE_SYNTAX_CHECK'. RETURN.
+      WHEN 'ATC_STATIC'.
+        result-atc = NEW zcl_ai_syntax_check( )->check_static_atc( VALUE #(
+          object_type = kind object_name = name package_name = package_name max_messages = input-max_results ) ).
+        result-status = result-atc-status. result-message = result-atc-message. result-limited = result-atc-truncated.
+        IF result-atc-source_version = 'ACTIVE'.
+          result-evidence_basis = 'SAP_ATC_STATIC_COMPLEXITY'.
+          result-package_name = result-atc-package_name.
+        ENDIF.
+        RETURN.
     ENDCASE.
     IF result-evidence_basis IS NOT INITIAL.
       result-status = requested_objects-status. result-message = requested_objects-message.

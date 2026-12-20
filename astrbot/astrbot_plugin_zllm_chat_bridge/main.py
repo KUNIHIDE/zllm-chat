@@ -1,6 +1,7 @@
 import asyncio
 import json
 import re
+from ipaddress import ip_address, ip_network
 
 import httpx
 from astrbot.api.star import Context, Star
@@ -85,8 +86,14 @@ class SapWebhook(Platform):
     async def webhook_callback(self, request):
         if request.method != "POST":
             return error("METHOD_NOT_ALLOWED", 405)
-        # 内网来源限制不依赖 SAP 用户名、模型凭据或转发头。
-        if request.remote_addr not in self.bridge.config.get("allowed_clients", []):
+        # 使用 AstrBot 收到的来源地址，不从请求头取地址。
+        try:
+            source = ip_address(request.remote_addr)
+        except ValueError:
+            source = None
+        if source is None or not any(source in network for network in self.bridge.allowed_networks):
+            self.bridge.logger.warning("ZAI_SOURCE_DENIED endpoint=%s source=%s",
+                                       self.webhook_id, source or "unknown")
             return error("NOT_AN_INTERNAL_CLIENT", 403)
         return await self.callback(request)
 
@@ -98,11 +105,24 @@ class ZllmChatBridge(Star):
         self.slots = asyncio.Semaphore(8)
         self.knowledge_slots = asyncio.Semaphore(4)
         self.webhooks = []
+        self.allowed_networks = []
 
     async def initialize(self):
         manager = self.context.platform_manager
         if any(p.config.get("webhook_uuid") in {WEBHOOK_ID, KNOWLEDGE_ID} for p in manager.platform_insts):
             raise RuntimeError("Duplicate ZLLM_CHAT webhook ID")
+        self.allowed_networks.clear()
+        entries = self.config.get("allowed_clients", [])
+        if not isinstance(entries, list):
+            self.logger.warning("ZAI allowed_clients must be a list")
+            entries = []
+        for position, entry in enumerate(entries, 1):
+            try:
+                if not isinstance(entry, str):
+                    raise ValueError
+                self.allowed_networks.append(ip_network(entry.strip()))
+            except ValueError:
+                self.logger.warning("ZAI ignored invalid allowed_clients entry %d", position)
         self.webhooks = [
             SapWebhook(self, manager.event_queue, WEBHOOK_ID, self.complete),
             SapWebhook(self, manager.event_queue, KNOWLEDGE_ID, self.knowledge),

@@ -16,6 +16,16 @@ CLASS zcl_ai_astrbot_client DEFINITION
     CLASS-METHODS fetch_knowledge IMPORTING body TYPE string
       RETURNING VALUE(result) TYPE zif_llm_http_client_wrapper=>response
       RAISING zcx_llm_validation zcx_llm_authorization zcx_llm_http_error.
+    TYPES: BEGIN OF ty_deep_task,
+             id TYPE sysuuid_c32, rounds TYPE i, calls TYPE i, resume TYPE abap_bool,
+           END OF ty_deep_task.
+    CLASS-METHODS set_deep_task IMPORTING id TYPE sysuuid_c32 OPTIONAL rounds TYPE i DEFAULT 0
+      calls TYPE i DEFAULT 0 resume TYPE abap_bool DEFAULT abap_false.
+    CLASS-METHODS get_deep_task RETURNING VALUE(task) TYPE ty_deep_task.
+    CLASS-METHODS cancel_deep_task IMPORTING id TYPE sysuuid_c32 RETURNING VALUE(canceled) TYPE abap_bool
+      RAISING zcx_llm_validation zcx_llm_authorization.
+    CLASS-METHODS recover_deep_task IMPORTING id TYPE sysuuid_c32 RETURNING VALUE(answer) TYPE string
+      RAISING zcx_llm_validation zcx_llm_authorization.
     METHODS constructor
       IMPORTING client_config TYPE zllm_clnt_config provider_config TYPE zllm_providers
       RAISING zcx_llm_validation zcx_llm_authorization.
@@ -25,6 +35,7 @@ CLASS zcl_ai_astrbot_client DEFINITION
     METHODS set_auth REDEFINITION.
     METHODS create_structured_output REDEFINITION.
   PRIVATE SECTION.
+    CLASS-DATA ms_deep_task TYPE ty_deep_task.
     CLASS-METHODS check_route RAISING zcx_llm_validation.
 ENDCLASS.
 
@@ -93,5 +104,31 @@ CLASS zcl_ai_astrbot_client IMPLEMENTATION.
       EXPORTING destination = configured->provider_config-rfc_destination.
     http->set_url( '/api/v1/webhooks/platforms/zllm-chat-knowledge' ).
     result = http->communicate( request = body session_id = configured->id msg = 1 ).
+  ENDMETHOD.
+
+  METHOD set_deep_task.
+    ms_deep_task = VALUE #( id = id rounds = rounds calls = calls resume = resume ).
+  ENDMETHOD.
+
+  METHOD get_deep_task.
+    task = ms_deep_task.
+  ENDMETHOD.
+
+  METHOD cancel_deep_task.
+    check_route( ).
+    DATA configured TYPE REF TO zcl_ai_astrbot_client.
+    configured ?= zcl_llm_factory=>get_client_int( model_id ).
+    DATA transport TYPE REF TO lcl_astrbot_http.
+    transport ?= configured->client.
+    canceled = transport->cancel_task( id ).
+  ENDMETHOD.
+
+  METHOD recover_deep_task.
+    check_route( ).
+    DATA configured TYPE REF TO zcl_ai_astrbot_client.
+    configured ?= zcl_llm_factory=>get_client_int( model_id ).
+    DATA transport TYPE REF TO lcl_astrbot_http.
+    transport ?= configured->client.
+    answer = transport->recover_task( id ).
   ENDMETHOD.
 ENDCLASS.

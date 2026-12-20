@@ -64,6 +64,10 @@ CLASS lcl_chat_view DEFINITION FINAL CREATE PRIVATE.
              paused TYPE abap_bool,
              retry_available TYPE abap_bool,
              font_scale TYPE i,
+             deep_mode TYPE abap_bool,
+             show_live_run TYPE abap_bool,
+             live_run TYPE zcl_ai_chat_async_pipe=>ty_run_log,
+             run_logs TYPE zcl_ai_chat_async_pipe=>ty_run_logs,
            END OF ty_history_options,
            BEGIN OF ty_history_range,
              page TYPE i,
@@ -101,7 +105,8 @@ CLASS lcl_chat_view DEFINITION FINAL CREATE PRIVATE.
     CLASS-METHODS reply_markdown_script RETURNING VALUE(rv_html) TYPE string.
     CLASS-METHODS reply_inline_script RETURNING VALUE(rv_html) TYPE string.
     CLASS-METHODS reply_table_script RETURNING VALUE(rv_html) TYPE string.
-    CLASS-METHODS page_header IMPORTING iv_font_scale TYPE i RETURNING VALUE(rv_html) TYPE string.
+    CLASS-METHODS page_header IMPORTING iv_font_scale TYPE i iv_deep_mode TYPE abap_bool
+      RETURNING VALUE(rv_html) TYPE string.
 
     CLASS-METHODS navigation
       IMPORTING is_history TYPE ty_history_options
@@ -123,6 +128,10 @@ CLASS lcl_chat_view DEFINITION FINAL CREATE PRIVATE.
 
     CLASS-METHODS history
       IMPORTING it_messages TYPE zllm_msgs is_range TYPE ty_history_range
+        it_run_logs TYPE zcl_ai_chat_async_pipe=>ty_run_logs
+      RETURNING VALUE(rv_html) TYPE string.
+    CLASS-METHODS execution_panel IMPORTING is_run TYPE zcl_ai_chat_async_pipe=>ty_run_log
+        iv_live TYPE abap_bool DEFAULT abap_false iv_status TYPE string OPTIONAL
       RETURNING VALUE(rv_html) TYPE string.
     CLASS-METHODS history_navigation
       IMPORTING is_range TYPE ty_history_range
@@ -183,7 +192,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
     IF NOT line_exists( steps[ table_line = scale ] ). scale = 100. ENDIF.
     IF is_history-skills-mode IS INITIAL.
       lv_pager = history_navigation( ls_range ).
-      lv_chat_body = history( it_messages = it_messages is_range = ls_range ).
+      lv_chat_body = history( it_messages = it_messages is_range = ls_range it_run_logs = is_history-run_logs ).
     ELSE.
       lv_chat_body = skill_content( is_history-skills ).
       lv_scroll_page = 1.
@@ -205,7 +214,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && navigation( is_history )
       && '<div class="middle" id="chatMain" role="main">'
       && '<table class="mainTable" width="100%" cellspacing="0" cellpadding="0" border="0">'
-      && page_header( scale )
+      && page_header( iv_font_scale = scale iv_deep_mode = is_history-deep_mode )
       && '<tr><td class="chatCell" valign="top">'
       && '<div id="chatPager">' && lv_pager && '</div>'
       && |<div class="chat" id="chatHistory" data-history-page="{ lv_scroll_page }"><div class="chatInner">|
@@ -220,6 +229,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '</div>'
       && '<iframe id="chatEventFrame" name="chatEventFrame" title="" class="chatBridge" tabindex="-1" aria-hidden="true"></iframe>'
       && '<iframe id="chatFontFrame" name="chatFontFrame" title="" class="chatBridge" tabindex="-1" aria-hidden="true"></iframe>'
+      && '<iframe id="chatModeFrame" name="chatModeFrame" title="" class="chatBridge" tabindex="-1" aria-hidden="true"></iframe>'
       && '<iframe id="chatUpdateFrame" name="chatUpdateFrame" title="" class="chatBridge" tabindex="-1" aria-hidden="true"></iframe>'
       && '</body></html>'.
   ENDMETHOD.
@@ -243,12 +253,19 @@ CLASS lcl_chat_view IMPLEMENTATION.
       ( |{ busy }| ) ( |{ paused }| ) ( |{ retry }| ) ( CONV string( is_history-send_ticket ) ) ( encode_patch( status ) )
       ( |{ is_history-font_scale }| ) ) TO packet.
     IF iv_patch = 'RESULT'.
-      DATA(messages) = history( it_messages = it_messages is_range = range ).
+      DATA(messages) = history( it_messages = it_messages is_range = range it_run_logs = is_history-run_logs ).
       DATA(panel) = context_panel( iv_session_no = iv_session_no iv_count = lines( it_messages )
         iv_status_html = escape_text( status ) iv_registered_tools = iv_registered_tools ).
       APPEND LINES OF VALUE string_table( ( |{ range-page }| ) ( encode_patch( history_navigation( range ) ) )
         ( encode_patch( messages ) ) ( encode_patch( navigation( is_history ) ) ) ( encode_patch( panel ) )
         ( encode_patch( attachment( is_history ) ) ) ( |{ lines( is_history-skills-selection ) }| ) ) TO packet.
+    ELSEIF iv_patch = 'STATUS'.
+      DO 7 TIMES. APPEND INITIAL LINE TO packet. ENDDO.
+    ENDIF.
+    IF iv_patch <> 'FONT'.
+      DATA(live_run) = COND string( WHEN is_history-show_live_run = abap_true
+        THEN execution_panel( is_run = is_history-live_run iv_live = abap_true iv_status = status ) ).
+      APPEND encode_patch( live_run ) TO packet.
     ENDIF.
     DATA(payload) = concat_lines_of( table = packet sep = '|' ).
     rv_html = '<!DOCTYPE html><html><head><meta http-equiv="Content-Type" content="text/html; charset=utf-8"></head><body>'
@@ -572,14 +589,23 @@ CLASS lcl_chat_view IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD page_header.
+    DATA(normal_pressed) = COND string( WHEN iv_deep_mode = abap_true THEN 'false' ELSE 'true' ).
+    DATA(deep_pressed) = COND string( WHEN iv_deep_mode = abap_true THEN 'true' ELSE 'false' ).
     rv_html =
       '<tr>'
       && '<td class="header" id="chatHeader">'
-      && '<table width="100%" cellspacing="0" cellpadding="0" border="0">'
+      && '<table class="headerBar" width="100%" cellspacing="0" cellpadding="0" border="0">'
       && '<tr>'
       && '<td class="headerInfo" valign="middle">'
       && '<div class="headerTitle">SAP AI Assistant</div>'
       && '<div class="headerSub">ABAP Developer Assistant</div>'
+      && '</td>'
+      && '<td class="headerModes" valign="middle">'
+      && '<span class="chatModes" role="group" aria-label="问答模式">'
+      && |<button id="chatNormal" type="button" aria-pressed="{ normal_pressed }"|
+      && ' onmousedown="return keepDraftFocus();" onclick="return selectChatMode(&quot;normal&quot;)">普通问答</button> '
+      && |<button id="chatDeep" type="button" aria-pressed="{ deep_pressed }"|
+      && ' onmousedown="return keepDraftFocus();" onclick="return selectChatMode(&quot;deep&quot;)">深度查证</button></span>'
       && '</td>'
       && '<td class="headerModel" valign="middle">'
       && '<span class="modelName">AstrBot</span>'
@@ -641,15 +667,25 @@ CLASS lcl_chat_view IMPLEMENTATION.
     DATA lv_detail_key TYPE string.
     DATA lt_rounds TYPE string_table.
     FIELD-SYMBOLS <message> LIKE LINE OF it_messages.
+    DATA(question) = 0.
+    DATA(before_page) = is_range-first - 1.
+    IF before_page > 0.
+      LOOP AT it_messages TRANSPORTING NO FIELDS TO before_page WHERE role = zif_llm_client=>role_user.
+        ADD 1 TO question.
+      ENDLOOP.
+    ENDIF.
 
     LOOP AT it_messages ASSIGNING <message> FROM is_range-first TO is_range-last.
       CASE <message>-role.
         WHEN zif_llm_client=>role_user.
           rv_html = rv_html && tool_chain( it_rounds = lt_rounds iv_requests = lv_requests iv_detail_key = lv_detail_key ) && lv_turn_html.
           CLEAR: lv_requests, lt_rounds, lv_turn_html, lv_detail_key.
+          ADD 1 TO question.
           lv_content = escape_text( iv_text = <message>-content ).
-          lv_bubble = '<div class="msg msgUser"><div class="role">YOU</div><div class="bubble bubbleUser">'.
+          lv_bubble = '<div class="msg msgUser" data-question="1"><div class="role">YOU</div><div class="bubble bubbleUser">'.
           rv_html = rv_html && lv_bubble && lv_content && '</div></div>'.
+          READ TABLE it_run_logs WITH TABLE KEY question = question INTO DATA(run_log).
+          IF sy-subrc = 0. rv_html = rv_html && execution_panel( run_log ). ENDIF.
           CONTINUE.
 
         WHEN zif_llm_client=>role_assistant.
@@ -696,6 +732,53 @@ CLASS lcl_chat_view IMPLEMENTATION.
       rv_html = '<div class="empty" id="chatEmpty"><div>请输入问题开始对话。</div>'
         && '<div>也可以从导航选择快捷操作，填写程序名或错误描述。</div></div>'.
     ENDIF.
+  ENDMETHOD.
+
+  METHOD execution_panel.
+    DATA steps TYPE string_table.
+    DATA rows TYPE i.
+    IF is_run-progress-image_started = abap_true. APPEND '已发起图片识别' TO steps. ENDIF.
+    IF is_run-progress-model_started = abap_true. APPEND '已请求模型回复' TO steps. ENDIF.
+    IF is_run-deep = abap_true.
+      DATA round TYPE i.
+      DATA names TYPE string_table.
+      LOOP AT is_run-progress-tools INTO DATA(tool).
+        IF round <> tool-round_number AND names IS NOT INITIAL.
+          APPEND |第 { round } 轮 · { concat_lines_of( table = names sep = '、' ) }| TO steps.
+          ADD 1 TO rows.
+          CLEAR names.
+        ENDIF.
+        round = tool-round_number.
+        APPEND tool-tool_name TO names.
+      ENDLOOP.
+      IF names IS NOT INITIAL.
+        APPEND |第 { round } 轮 · { concat_lines_of( table = names sep = '、' ) }| TO steps.
+        ADD 1 TO rows.
+      ENDIF.
+    ELSEIF is_run-progress-tools IS NOT INITIAL.
+      APPEND '已发起 SAP 只读工具调用' TO steps.
+    ENDIF.
+    IF is_run-reconnected = abap_true. APPEND '连接中断后尝试接回原任务' TO steps. ENDIF.
+    IF is_run-progress-summary_started = abap_true. APPEND '已进入结果整理' TO steps. ENDIF.
+    DATA(title) = COND string( WHEN rows > 0 THEN |执行记录（{ rows } 轮）| ELSE '执行记录' ).
+    rv_html = '<div class="executionRecord">'.
+    IF iv_live = abap_true.
+      rv_html = rv_html && |<div class="executionStatus">{ escape_text( iv_text = iv_status ) }</div>|.
+    ELSE.
+      rv_html = rv_html && |<button type="button" class="executionToggle" data-detail-key="execution-{ is_run-question }"|
+        && | aria-expanded="false" onclick="return toggleToolDetails(this)">{ title }</button>|
+        && '<div class="executionDetails" style="display:none" aria-hidden="true">'.
+      IF steps IS INITIAL. APPEND '后台请求已结束' TO steps. ENDIF.
+    ENDIF.
+    IF steps IS NOT INITIAL.
+      rv_html = rv_html && '<ol class="executionSteps">'.
+      LOOP AT steps INTO DATA(step).
+        rv_html = rv_html && |<li>{ escape_text( iv_text = step ) }</li>|.
+      ENDLOOP.
+      rv_html = rv_html && '</ol>'.
+    ENDIF.
+    IF iv_live = abap_false. rv_html = rv_html && '</div>'. ENDIF.
+    rv_html = rv_html && '</div>'.
   ENDMETHOD.
 
   METHOD table_data_result.
@@ -786,6 +869,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
     DATA(lv_image_label) = CONV string( '附加图片' ).
     DATA(lv_send_disabled) = COND string( WHEN is_history-skills-mode IS NOT INITIAL OR is_history-busy = abap_true
       OR is_history-paused = abap_true OR is_history-retry_available = abap_true THEN ` disabled="disabled"` ).
+    DATA(chat_mode) = COND string( WHEN is_history-deep_mode = abap_true THEN 'deep' ELSE 'normal' ).
     IF is_history-draft_prompt IS NOT INITIAL.
       " 用占位字符保护开头的换行，页面初始化时移除。
       lv_draft = ` ` && escape_text( iv_text = is_history-draft_prompt iv_line_break = '&#10;' ).
@@ -798,6 +882,8 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '<form id="chatForm" method="post" action="SAPEVENT:SEND" onsubmit="return prepareSubmit();">'
       && |<input type="hidden" name="view_token" value="{ escape_text( iv_text = CONV string( is_history-view_token ) ) }">|
       && '<input type="hidden" id="quick_mode" name="quick_mode" value="' && lv_mode && '">'
+      && |<input type="hidden" id="chatMode" name="chat_mode" value="{ chat_mode }">|
+      && '<input type="hidden" id="chatModeRevision" name="mode_revision" value="0">'
       && '<input type="hidden" id="program_b64" name="program_b64" value="">'
       && '<input type="hidden" id="conversation_id" name="conversation_id" value="">'
       && '<input type="hidden" id="skill_value_b64" name="skill_value_b64" value="">'
@@ -991,6 +1077,9 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '.skillMarkdown{margin:8px 0;padding:8px;background:#f3f6fa;white-space:pre-wrap;word-wrap:break-word;overflow:auto;}'
       && '.mainTable{width:100%;table-layout:fixed;}'
       && '.header{background:#fff;border-bottom:1px solid #dce2e9;vertical-align:middle;}'
+      && '.headerBar{table-layout:fixed;}'
+      && '.headerInfo,.headerModel{width:30%;box-sizing:border-box;}'
+      && '.headerModes{width:40%;text-align:center;}'
       && '.headerInfo{padding:1em 0 1em 1.5em;}'
       && '.headerTitle{font-size:18px;font-weight:bold;color:#202733;}'
       && '.headerSub{font-size:11px;color:#778397;margin-top:3px;}'
@@ -1003,6 +1092,8 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '.slim .headerTitle{font-size:15px;}'
       && '.slim .headerInfo,.shortView .headerInfo{padding:.5em 0 .5em .7em;}'
       && '.slim .headerModel,.shortView .headerModel{padding-right:.7em;}'
+      && '.slim .headerBar,.slim .headerBar tbody,.slim .headerBar tr,.slim .headerBar td{display:block;width:auto;}'
+      && '.slim .headerInfo,.slim .headerModel{text-align:center;padding:3px 6px;}'
       && '.chatCell{vertical-align:top;padding:0;}'
       " 外层只负责滚动和高度，内边距单独放在内层，避免重复计算。
       && '.chat{overflow:auto;background:#f5f7fa;}'
@@ -1071,12 +1162,22 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '.shortView .empty,.slim .chatInner{padding:.8em;}'
       && '.sendButton{background:#2563eb;color:#fff;border:0;'
       && 'padding:8px 18px;font-weight:bold;}'
+      && '.chatModes{display:inline-block;margin:2px 0;border:1px solid #a9b9cd;background:#f5f7fa;}'
+      && '.chatModes button{padding:3px 7px;border:0;font:inherit;font-size:12px;white-space:nowrap;'
+      && 'color:#344154;background:#f5f7fa;cursor:pointer;}'
+      && '.chatModes button[aria-pressed="true"]{background:#174687;color:#fff;font-weight:bold;}'
+      && '.chatModes button:focus{outline:2px solid #4e83d6;outline-offset:-2px;}'
       && '.smallButton{display:inline-block;background:#e9edf3;'
       && 'color:#344154;padding:8px 14px;margin-left:6px;'
       && 'border:0;font:inherit;cursor:pointer;text-decoration:none;}'
       && '.imageAttachment{margin:4px 0 0;color:#344154;font-size:12px;word-wrap:break-word;}'
       && '.imageAttachment button{margin-left:8px;background:transparent;border:0;color:#2457b8;cursor:pointer;}'
       && '.status{margin-left:12px;color:#6d788a;font-size:11px;}'
+      && '.executionRecord{margin:4px 0 12px 18%;padding:6px 10px;border-left:2px solid #cbd5e1;color:#465773;'
+      && 'background:#f4f7fb;font-size:12px;overflow-wrap:break-word;}'
+      && '.executionStatus{font-weight:bold;}.executionSteps{margin:4px 0 0;padding-left:20px;line-height:1.5;}'
+      && '.executionToggle{padding:2px 5px;border:0;background:transparent;color:#284d7e;font:inherit;cursor:pointer;}'
+      && '.executionToggle:focus{outline:1px solid #2563eb;}.executionDetails{margin-top:3px;}'
       && '.quickButton{width:100%;text-align:left;border:0;background:transparent;font:inherit;cursor:pointer;}'
       && '.quickOptions{margin-bottom:6px;}.quickHeading{margin-bottom:5px;color:#203b63;}'
       && '.quickCancel{margin-left:12px;border:0;background:transparent;color:#2457b8;cursor:pointer;}'
@@ -1410,12 +1511,13 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '    {return inputError(p,mode?"请输入错误描述，或附加一张图片。":"请输入消息，或附加一张图片。");}'
       && '  if(mode){field("program_b64").value=utf8ToBase64Url(name);}'
       && '  hidden.value=utf8ToBase64Url(p.value);'
-      && '  if(!liveViewToken){return true;}return beginChat("SEND",{quick_mode:mode,program_b64:field("program_b64").value,prompt_b64:hidden.value});'
+      && '  if(!liveViewToken){return true;}return beginChat("SEND",{quick_mode:mode,program_b64:field("program_b64").value,'
+      && '    prompt_b64:hidden.value,chat_mode:field("chatMode").value,mode_revision:field("chatModeRevision").value});'
       && '}'.
   ENDMETHOD.
 
   METHOD font_steps.
-    rt_steps = VALUE #( ( 85 ) ( 100 ) ( 115 ) ( 130 ) ( 150 ) ( 175 ) ( 200 ) ).
+    rt_steps = VALUE #( ( 85 ) ( 100 ) ( 115 ) ( 130 ) ( 150 ) ( 175 ) ( 200 ) ( 250 ) ).
   ENDMETHOD.
 
   METHOD font_styles.
@@ -1538,14 +1640,26 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && 'function postLive(action,data){'
       && '  if(!liveViewToken){return false;}'
       && '  var form=document.createElement("form");form.method="post";form.action="SAPEVENT:"+action;'
-      && '  form.target=action==="FONT_SCALE"?"chatFontFrame":"chatEventFrame";form.className="chatBridge";'
+      && '  form.target=action==="FONT_SCALE"?"chatFontFrame":action==="CHAT_MODE"?"chatModeFrame":"chatEventFrame";form.className="chatBridge";'
       && '  data=data||{};data.view_token=liveViewToken;data.send_ticket=liveTicket;'
       && '  for(var name in data){if(Object.prototype.hasOwnProperty.call(data,name)){'
       && '    var input=document.createElement("input");input.type="hidden";input.name=name;input.value=data[name];form.appendChild(input);'
       && '  }}document.body.appendChild(form);'
-      && '  if(action!=="FONT_SCALE"){watchHostFontScale();}'
+      && '  if(action!=="FONT_SCALE"&&action!=="CHAT_MODE"){watchHostFontScale();}'
       && '  var posted=false;try{form.submit();posted=true;}catch(e){}'
       && '  window.setTimeout(function(){if(form.parentNode){form.parentNode.removeChild(form);}},0);return posted;'
+      && '}'
+      && 'function selectChatMode(mode){'
+      && '  var choice=field("chatMode"),revision=field("chatModeRevision");'
+      && '  if(!choice||mode===choice.value){return false;}'
+      && '  var next=String(Number(revision.value)+1);'
+      && '  if(liveViewToken&&!postLive("CHAT_MODE",{chat_mode:mode,mode_revision:next})){'
+      && '    labelText(field("quickError"),"无法保存问答模式，请重试。");return false;'
+      && '  }'
+      && '  choice.value=mode;revision.value=next;'
+      && '  field("chatNormal").setAttribute("aria-pressed",mode==="normal"?"true":"false");'
+      && '  field("chatDeep").setAttribute("aria-pressed",mode==="deep"?"true":"false");'
+      && '  fitChat();return false;'
       && '}'
       && 'function updateRunControls(){'
       && '  field("chatSend").disabled=liveBusy||livePaused||liveRetry||!!field("skillHeading");'
@@ -1570,6 +1684,22 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '  pendingQuestion="";var message=field("chatPendingQuestion"),empty=field("chatEmpty");'
       && '  if(message){message.parentNode.removeChild(message);}if(empty){empty.style.display="";}'
       && '}'
+      && 'function updateRunProgress(html){'
+      && '  var box=field("chatLiveRun"),history=field("chatHistory");'
+      && '  if(!html){if(box){box.parentNode.removeChild(box);}return;}'
+      && '  if(!history){return;}'
+      && '  var bottom=history.scrollHeight-history.scrollTop-history.clientHeight<20;'
+      && '  if(!box){'
+      && '    var question=field("chatPendingQuestion");'
+      && '    if(!question){var nodes=history.getElementsByTagName("div");'
+      && '      for(var i=nodes.length-1;i>=0;i--){if(nodes[i].getAttribute("data-question")==="1"){question=nodes[i];break;}}}'
+      && '    if(!question){return;}'
+      && '    box=document.createElement("div");box.id="chatLiveRun";question.parentNode.insertBefore(box,question.nextSibling);'
+      && '  }'
+      && '  if(box.zaiProgressHtml===html){return;}'
+      && '  box.innerHTML=html;box.zaiProgressHtml=html;'
+      && '  if(bottom){history.scrollTop=history.scrollHeight;}'
+      && '}'
       && 'function beginChat(action,data){'
       && '  if(liveBusy||!liveTicket){return false;}var prompt=field("prompt");'
       && '  if(action==="SEND"){'
@@ -1585,7 +1715,8 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '    pendingQuestion=parts.join("\n");'
       && '    prompt.value="";field("programName").value="";chooseQuick("",false);'
       && '    field("prompt_b64").value="";field("program_b64").value="";prompt.focus();'
-      && '    showPendingQuestion();var history=field("chatHistory");history.scrollTop=history.scrollHeight;'
+      && '    showPendingQuestion();updateRunProgress("<div class=executionRecord>正在提交问题……</div>");'
+      && '    var history=field("chatHistory");history.scrollTop=history.scrollHeight;'
       && '  }updateRunControls();return false;'
       && '}'
       && 'function resumeChat(action){'
@@ -1633,6 +1764,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '  if(kind==="FONT"){if(!liveBusy){labelText(field("chatRunStatus"),decodeLive(packet[8]));}return;}'
       && '  if(!(revision>liveRevision)||(kind!=="STATUS"&&kind!=="RESULT")){return;}'
       && '  if(pendingRunPatch&&revision<=Number(pendingRunPatch[2])){return;}'
+      && '  if(kind==="STATUS"&&liveBusy&&packet[4]==="1"){updateRunProgress(decodeLive(packet[17]));}'
       && '  var delay=composerDelay();'
       && '  if(delay>0){pendingRunPatch=packet;scheduleLivePoll(delay);return;}'
       && '  pendingRunPatch=null;applyRunPatch(packet);'
@@ -1654,6 +1786,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '      field("prompt").value=pendingDraft.prompt;field("programName").value=pendingDraft.program;chooseQuick(pendingDraft.mode,false);'
       && '    }'
       && '    if(!liveBusy&&!livePaused&&!liveRetry){clearPendingQuestion();}'
+      && '    updateRunProgress(decodeLive(packet[17]));'
       && '    pendingDraft=null;labelText(field("chatRunStatus"),status);updateRunControls();fitChat();'
       && '  }catch(e){labelText(field("chatRunStatus"),"页面更新失败。请在会话记录中查看结果。");}'
       && '}'

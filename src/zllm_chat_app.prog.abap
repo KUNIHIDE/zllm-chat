@@ -14,13 +14,16 @@ CLASS lcl_chat_app DEFINITION FINAL.
                                 iv_view_token TYPE string OPTIONAL
                                 iv_entry_new TYPE abap_bool OPTIONAL
                                 iv_ticket TYPE string OPTIONAL
-                                iv_font_scale TYPE i OPTIONAL.
+                                iv_font_scale TYPE i OPTIONAL
+                                iv_chat_mode TYPE string OPTIONAL
+                                iv_mode_revision TYPE i OPTIONAL.
     " aRFC 只允许公开的回调方法。该方法只接收和暂存结果。
     METHODS receive_run IMPORTING p_task TYPE clike.
 
   PRIVATE SECTION.
     CONSTANTS gc_max_image_bytes TYPE i VALUE 2097152.
     CONSTANTS gc_dispatch_wait TYPE p LENGTH 3 DECIMALS 2 VALUE '0.05'.
+    CONSTANTS gc_deep_reconnect_limit TYPE i VALUE 2.
     DATA mv_open TYPE abap_bool.
     DATA mv_session_no TYPE i VALUE 1.
     DATA mv_status     TYPE string.
@@ -55,6 +58,8 @@ CLASS lcl_chat_app DEFINITION FINAL.
     DATA mv_send_ticket TYPE sysuuid_c32.
     DATA mv_ticket_used TYPE abap_bool.
     DATA mv_font_scale TYPE i VALUE 100.
+    DATA mv_deep_mode TYPE abap_bool.
+    DATA mv_mode_revision TYPE i.
     DATA mv_paused TYPE abap_bool.
     DATA mv_retry_available TYPE abap_bool.
     DATA mv_worker_task TYPE sysuuid_c32.
@@ -63,6 +68,13 @@ CLASS lcl_chat_app DEFINITION FINAL.
     DATA mv_request_ready TYPE abap_bool.
     DATA mv_worker_response TYPE xstring.
     DATA mv_worker_error TYPE string.
+    DATA mv_worker_interrupted TYPE abap_bool.
+    DATA mv_deep_task_id TYPE sysuuid_c32.
+    DATA mv_progress_id TYPE sysuuid_c32.
+    DATA ms_run_log TYPE zcl_ai_chat_async_pipe=>ty_run_log.
+    DATA mt_run_logs TYPE zcl_ai_chat_async_pipe=>ty_run_logs.
+    DATA mv_deep_reconnects TYPE i.
+    DATA mv_reconnect_pending TYPE abap_bool.
     DATA mv_run_prompt TYPE string.
     DATA mt_run_skills TYPE lcl_chat_session=>ty_skill_names.
     DATA mv_run_skill_snapshot_json TYPE string.
@@ -98,13 +110,20 @@ CLASS lcl_chat_app DEFINITION FINAL.
     METHODS preview_skill IMPORTING iv_content TYPE xstring.
     METHODS skill_page RETURNING VALUE(rs_page) TYPE zcl_ai_skill_manager=>ty_result.
     METHODS skill_panel RETURNING VALUE(rs_panel) TYPE lcl_chat_view=>ty_skill_panel.
-    METHODS send_prompt IMPORTING iv_prompt TYPE string.
+    METHODS send_prompt IMPORTING iv_prompt TYPE string iv_deep TYPE abap_bool.
+    METHODS apply_chat_mode IMPORTING iv_deep TYPE abap_bool iv_revision TYPE i
+      RETURNING VALUE(rv_error) TYPE string.
     METHODS run_action IMPORTING iv_action TYPE string.
     METHODS launch_run IMPORTING iv_prompt TYPE string
                                  iv_new_turn TYPE abap_bool DEFAULT abap_true
+                                 iv_recover TYPE abap_bool DEFAULT abap_false
       RETURNING VALUE(rv_error) TYPE string.
     METHODS poll_run.
+    METHODS collect_run_progress RETURNING VALUE(changed) TYPE abap_bool.
+    METHODS archive_run_log.
     METHODS apply_run_result.
+    METHODS launch_deep_recovery RETURNING VALUE(rv_error) TYPE string.
+    METHODS finish_deep_failure IMPORTING iv_error TYPE string.
     METHODS close_worker.
     METHODS finish_ticket.
     METHODS finish_failed_resume IMPORTING iv_error TYPE string OPTIONAL.
@@ -152,22 +171,28 @@ CLASS lcl_chat_app IMPLEMENTATION.
 
   METHOD open_saved_session.
     lcl_chat_store=>load( EXPORTING iv_id = iv_id
-      IMPORTING es_entry = DATA(entry) es_snapshot = DATA(snapshot) ev_error = rv_error ).
+      IMPORTING es_entry = DATA(entry) es_snapshot = DATA(snapshot) ev_error = rv_error
+        et_run_logs = DATA(run_logs) ).
     IF rv_error IS INITIAL.
       reset_session( ).
       ms_entry = entry.
       ms_saved = snapshot.
       ms_live_snapshot = snapshot.
+      mv_deep_mode = entry-deep_mode.
+      mt_run_logs = run_logs.
     ENDIF.
   ENDMETHOD.
 
   METHOD reset_session.
+    IF mv_busy = abap_false. zcl_ai_chat_async_pipe=>clear_progress( mv_progress_id ). ENDIF.
     close_worker( ).
-    CLEAR: ms_entry, ms_saved, mv_history_page, mv_save_error, mv_skill_panel,
+    CLEAR: ms_entry, ms_saved, mv_history_page, mv_save_error, mv_skill_panel, mv_deep_mode,
       mv_skill_owner, mv_skill_keyword, mv_skill_state, mv_skill_after.
     mv_skill_scope = 'P'.
     CLEAR: mt_live_messages, ms_live_snapshot, mv_registered_tools,
       mv_paused, mv_paused_request_id, mv_retry_available,
+      mv_deep_task_id, mv_deep_reconnects, mv_reconnect_pending,
+      mv_progress_id, ms_run_log, mt_run_logs,
       mv_run_prompt, mt_run_skills, mv_run_skill_snapshot_json, mv_run_skill_notice, ms_run_base, mt_run_base_messages.
     clear_skill_preview( ).
   ENDMETHOD.
@@ -184,7 +209,8 @@ CLASS lcl_chat_app IMPLEMENTATION.
     IF iv_copy = abap_true.
       CLEAR entry.
     ENDIF.
-    lcl_chat_store=>save( EXPORTING is_snapshot = snapshot IMPORTING ev_error = mv_save_error
+    IF entry-conv_id IS INITIAL. entry-deep_mode = mv_deep_mode. ENDIF.
+    lcl_chat_store=>save( EXPORTING is_snapshot = snapshot it_run_logs = mt_run_logs IMPORTING ev_error = mv_save_error
                           CHANGING cs_entry = entry ).
     IF mv_save_error IS NOT INITIAL.
       RETURN.
@@ -314,13 +340,20 @@ CLASS lcl_chat_app IMPLEMENTATION.
         AND iv_error IS INITIAL AND iv_prompt IS INITIAL AND iv_program IS INITIAL
         AND ( iv_draft_action IS INITIAL OR iv_draft_action = 'SEND' )
         AND mv_image_bytes = 0 AND ms_entry-conv_id IS INITIAL.
-    ELSEIF is_send = abap_true OR is_run = abap_true OR iv_action = 'FONT_SCALE' OR iv_action CP 'SKILL_*'.
+    ELSEIF is_send = abap_true OR is_run = abap_true OR iv_action = 'FONT_SCALE'
+      OR iv_action = 'CHAT_MODE' OR iv_action CP 'SKILL_*'.
       CHECK mv_open = abap_true AND mv_view_token IS NOT INITIAL AND iv_view_token = mv_view_token.
     ELSEIF iv_view_token IS NOT INITIAL.
       CHECK iv_view_token = mv_view_token.
     ENDIF.
     CLEAR mv_entry_new_pending.
 
+    IF iv_action = 'CHAT_MODE'.
+      CHECK iv_chat_mode = 'normal' OR iv_chat_mode = 'deep'.
+      DATA(mode_error) = apply_chat_mode( iv_deep = boolc( iv_chat_mode = 'deep' ) iv_revision = iv_mode_revision ).
+      IF mode_error IS NOT INITIAL. MESSAGE mode_error TYPE 'S' DISPLAY LIKE 'E'. ENDIF.
+      RETURN.
+    ENDIF.
     IF iv_action = 'FONT_SCALE'.
       DATA(font_error) = lcl_chat_store=>save_font_scale( iv_font_scale ).
       IF font_error IS INITIAL.
@@ -342,12 +375,27 @@ CLASS lcl_chat_app IMPLEMENTATION.
 
     " 查证期间只接受该请求的轮询、续跑和结束；会话、技能和附件不可切换。
     CHECK mv_busy = abap_false AND mv_paused = abap_false AND mv_retry_available = abap_false.
+    DATA(deep) = mv_deep_mode.
     IF is_send = abap_true.
       CHECK mv_send_ticket IS NOT INITIAL AND iv_ticket = mv_send_ticket AND mv_ticket_used = abap_false.
       IF mv_skill_panel IS NOT INITIAL.
         mv_status = '请关闭技能面板后再发送。'.
         refresh( iv_patch = 'STATUS' ).
         RETURN.
+      ENDIF.
+      IF iv_chat_mode IS NOT INITIAL.
+        IF iv_chat_mode <> 'normal' AND iv_chat_mode <> 'deep'.
+          mv_status = '无法识别查证模式，请重新选择。'.
+          refresh( iv_patch = 'STATUS' ).
+          RETURN.
+        ENDIF.
+        deep = boolc( iv_chat_mode = 'deep' ).
+        mode_error = apply_chat_mode( iv_deep = deep iv_revision = iv_mode_revision ).
+        IF mode_error IS NOT INITIAL.
+          mv_status = mode_error.
+          refresh( iv_patch = 'STATUS' ).
+          RETURN.
+        ENDIF.
       ENDIF.
     ENDIF.
     ls_draft-draft_prompt = iv_prompt.
@@ -383,13 +431,13 @@ CLASS lcl_chat_app IMPLEMENTATION.
           mv_status = '没有收到输入内容。'.
           refresh( iv_patch = 'STATUS' ).
         ELSE.
-          send_prompt( iv_prompt ).
+          send_prompt( iv_prompt = iv_prompt iv_deep = deep ).
         ENDIF.
       WHEN 'Q1' OR 'Q2' OR 'Q3'.
         quick_prompt( EXPORTING iv_action = iv_action iv_program = iv_program iv_detail = iv_prompt
                       IMPORTING ev_prompt = lv_prompt ev_error = mv_status ).
         IF mv_status IS INITIAL.
-          send_prompt( lv_prompt ).
+          send_prompt( iv_prompt = lv_prompt iv_deep = deep ).
         ELSE.
           refresh( iv_patch = 'STATUS' ).
         ENDIF.
@@ -802,11 +850,25 @@ CLASS lcl_chat_app IMPLEMENTATION.
     CLEAR: mv_image_mime, mv_image_name, mv_image_bytes.
   ENDMETHOD.
 
+  METHOD apply_chat_mode.
+    CHECK iv_revision >= mv_mode_revision.
+    mv_mode_revision = iv_revision.
+    CHECK mv_deep_mode <> iv_deep.
+    IF ms_entry-conv_id IS NOT INITIAL.
+      rv_error = lcl_chat_store=>set_deep_mode( iv_id = ms_entry-conv_id iv_deep = iv_deep ).
+    ENDIF.
+    IF rv_error IS INITIAL. mv_deep_mode = iv_deep. ENDIF.
+  ENDMETHOD.
+
   METHOD send_prompt.
     DATA(prompt) = iv_prompt.
     IF mv_image_bytes > 0.
       FIND REGEX '[^[:space:]]' IN prompt.
       IF sy-subrc <> 0. prompt = '请说明图片中可见的内容，并指出需要进一步确认的信息。'. ENDIF.
+    ENDIF.
+    IF iv_deep = abap_true.
+      FIND REGEX '^(/深度查证|/续查|/结束查证)([[:space:]]|$)' IN prompt.
+      IF sy-subrc <> 0. prompt = |/深度查证 { prompt }|. ENDIF.
     ENDIF.
     DATA(base) = COND lcl_chat_session=>ty_snapshot( WHEN ms_live_snapshot IS INITIAL THEN ms_saved ELSE ms_live_snapshot ).
     DATA selector TYPE REF TO lcl_chat_session.
@@ -833,6 +895,7 @@ CLASS lcl_chat_app IMPLEMENTATION.
 
     " 接受一次提交。技能正文和图片在启动后台前固定；浏览器里的下一份草稿不会进入这里。
     mv_ticket_used = abap_true.
+    CLEAR ms_run_log.
     CLEAR mv_history_page.
     mv_run_prompt = prompt.
     mv_run_skill_snapshot_json = skills_json.
@@ -895,7 +958,10 @@ CLASS lcl_chat_app IMPLEMENTATION.
     TRY.
         request-prompt = iv_prompt.
         action = 'TURN'.
-        IF iv_new_turn = abap_false.
+        IF iv_recover = abap_true.
+          action = 'RECOVER'.
+          request-resume_of_request = mv_deep_task_id.
+        ELSEIF iv_new_turn = abap_false.
           action = 'RESUME'.
           request-resume_of_request = mv_paused_request_id.
         ENDIF.
@@ -909,9 +975,11 @@ CLASS lcl_chat_app IMPLEMENTATION.
         IF iv_new_turn = abap_true.
           request-selected_skills = mt_run_skills.
           request-skill_snapshot_json = mv_run_skill_snapshot_json.
-          request-image_mime = mv_image_mime.
-          request-image_context = mv_image_context.
-          image = mv_image.
+          IF iv_recover = abap_false.
+            request-image_mime = mv_image_mime.
+            request-image_context = mv_image_context.
+            image = mv_image.
+          ENDIF.
         ENDIF.
         request_id = cl_system_uuid=>create_uuid_c32_static( ).
         payload = zcl_ai_chat_async_pipe=>encode_request( request ).
@@ -934,7 +1002,25 @@ CLASS lcl_chat_app IMPLEMENTATION.
     ENDIF.
     mv_worker_task = task.
     mv_request_id = request_id.
-    CLEAR: mv_request_ready, mv_worker_response, mv_worker_error, mv_paused, mv_retry_available.
+    IF action = 'TURN'.
+      IF iv_prompt CP '/深度查证 *'.
+        mv_deep_task_id = request_id.
+      ELSE.
+        DATA(command) = condense( iv_prompt ).
+        FIND REGEX '^/续查 ([0-9A-Fa-f]{32})$' IN command SUBMATCHES DATA(recovered_id).
+        IF sy-subrc = 0 AND image IS INITIAL AND request-image_context IS INITIAL.
+          mv_deep_task_id = to_upper( recovered_id ).
+        ENDIF.
+      ENDIF.
+      IF mv_deep_task_id IS INITIAL.
+        zcl_ai_chat_async_pipe=>clear_progress( mv_progress_id ).
+        mv_progress_id = request_id.
+      ELSE.
+        mv_progress_id = mv_deep_task_id.
+        ms_run_log-deep = abap_true.
+      ENDIF.
+    ENDIF.
+    CLEAR: mv_request_ready, mv_worker_response, mv_worker_error, mv_worker_interrupted, mv_paused, mv_retry_available.
     mv_busy = abap_true.
     mv_status = COND #( WHEN image IS NOT INITIAL THEN '正在识别图片……' ELSE '模型正在处理……' ).
   ENDMETHOD.
@@ -946,6 +1032,7 @@ CLASS lcl_chat_app IMPLEMENTATION.
         IMPORTING ev_result = mv_worker_response ev_error = mv_worker_error
         EXCEPTIONS system_failure = 1 communication_failure = 2 OTHERS = 3.
       IF sy-subrc <> 0.
+        mv_worker_interrupted = boolc( sy-subrc = 1 OR sy-subrc = 2 ).
         CLEAR mv_worker_response.
         mv_worker_error = '未能接收后台查证结果，请重试。'.
       ENDIF.
@@ -957,6 +1044,12 @@ CLASS lcl_chat_app IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD poll_run.
+    IF mv_reconnect_pending = abap_true.
+      CLEAR mv_reconnect_pending.
+      DATA(recovery_error) = launch_deep_recovery( ).
+      IF recovery_error IS NOT INITIAL. finish_deep_failure( recovery_error ). ENDIF.
+      RETURN.
+    ENDIF.
     CHECK mv_busy = abap_true AND mv_request_id IS NOT INITIAL.
     IF mv_request_ready = abap_false.
       " 短暂交还工作进程以接收已完成的 aRFC，轮询不会等待模型完成。
@@ -967,24 +1060,81 @@ CLASS lcl_chat_app IMPLEMENTATION.
       RETURN.
     ENDIF.
 
-    DATA(progress) = zcl_ai_chat_async_pipe=>read_progress( mv_request_id ).
-    DATA(status) = COND string( WHEN progress-phase = 'IMAGE' THEN '正在识别图片……'
-                                WHEN progress-phase = 'MODEL' THEN '模型正在处理……'
-                                WHEN progress-phase = 'TOOLS' AND progress-round_number > 0 AND progress-tool_name IS NOT INITIAL
-                                  THEN |第 { progress-round_number } 轮，正在执行 { progress-tool_name }……|
-                                WHEN progress-phase = 'TOOLS' THEN '正在调用 SAP 只读工具……'
-                                WHEN progress-phase = 'SUMMARY' THEN '正在整理查证结果……' ).
-    IF status IS NOT INITIAL AND status <> mv_status.
-      mv_status = status.
+    IF collect_run_progress( ) = abap_false. RETURN. ENDIF.
+    DATA(progress) = ms_run_log-progress.
+    CASE progress-phase.
+      WHEN 'PREPARE'. mv_status = '正在准备问题……'.
+      WHEN 'IMAGE'. mv_status = '正在识别图片……'.
+      WHEN 'MODEL'. mv_status = '正在等待模型回复……'.
+      WHEN 'TOOLS'.
+        mv_status = COND #( WHEN progress-tool_name IS INITIAL THEN '正在处理 SAP 工具请求……'
+          WHEN ms_run_log-deep = abap_true THEN |第 { progress-round_number } 轮，正在执行 { progress-tool_name }……|
+          ELSE '正在执行 SAP 只读工具……' ).
+      WHEN 'SUMMARY'. mv_status = '正在整理查证结果……'.
+    ENDCASE.
+    refresh( iv_patch = 'STATUS' ).
+  ENDMETHOD.
+
+  METHOD collect_run_progress.
+    DATA(progress) = zcl_ai_chat_async_pipe=>read_progress( mv_progress_id ).
+    CHECK progress-updated_at > ms_run_log-progress-updated_at.
+    " 恢复任务沿用原编号。即使共享缓冲被淘汰，当前界面已收到的轮次也会保留。
+    LOOP AT ms_run_log-progress-tools INTO DATA(tool).
+      IF lines( progress-tools ) >= 100. EXIT. ENDIF.
+      INSERT tool INTO TABLE progress-tools.
+    ENDLOOP.
+    progress-image_started = boolc( progress-image_started = abap_true OR ms_run_log-progress-image_started = abap_true ).
+    progress-model_started = boolc( progress-model_started = abap_true OR ms_run_log-progress-model_started = abap_true ).
+    progress-summary_started = boolc( progress-summary_started = abap_true OR ms_run_log-progress-summary_started = abap_true ).
+    ms_run_log-progress = progress.
+    changed = abap_true.
+  ENDMETHOD.
+
+  METHOD archive_run_log.
+    DATA(question) = 0.
+    DATA(previous) = 0.
+    LOOP AT ms_live_snapshot-messages TRANSPORTING NO FIELDS WHERE role = 'U'. ADD 1 TO question. ENDLOOP.
+    LOOP AT ms_run_base-messages TRANSPORTING NO FIELDS WHERE role = 'U'. ADD 1 TO previous. ENDLOOP.
+    CHECK question > previous.
+    ms_run_log-question = question.
+    MODIFY TABLE mt_run_logs FROM ms_run_log.
+    IF sy-subrc <> 0. INSERT ms_run_log INTO TABLE mt_run_logs. ENDIF.
+  ENDMETHOD.
+
+  METHOD launch_deep_recovery.
+    ms_run_log-reconnected = abap_true.
+    ADD 1 TO mv_deep_reconnects.
+    rv_error = launch_run( iv_prompt = mv_run_prompt iv_recover = abap_true ).
+    IF rv_error IS NOT INITIAL AND mv_deep_reconnects < gc_deep_reconnect_limit.
+      " 首次连接尚未建立，由当前页面的下一次轮询重试。
+      mv_busy = abap_true.
+      mv_reconnect_pending = abap_true.
+      CLEAR rv_error.
+    ENDIF.
+    IF rv_error IS INITIAL.
+      mv_status = '连接中断，正在接回原查证任务……'.
       refresh( iv_patch = 'STATUS' ).
     ENDIF.
   ENDMETHOD.
 
+  METHOD finish_deep_failure.
+    CLEAR mv_busy.
+    close_worker( ).
+    mv_status = |{ iv_error } 未能接回原任务。可稍后用 /续查 { mv_deep_task_id } 查看。|.
+    IF mv_run_skill_notice IS NOT INITIAL. mv_status = mv_status && ` ` && mv_run_skill_notice. ENDIF.
+    clear_attachment( ).
+    save_transcript( ).
+    finish_ticket( ).
+    refresh( iv_patch = 'RESULT' ).
+  ENDMETHOD.
+
   METHOD apply_run_result.
+    collect_run_progress( ).
     DATA(reply) = VALUE zcl_ai_chat_async_pipe=>ty_result( ).
     DATA snapshot TYPE lcl_chat_session=>ty_snapshot.
     DATA messages TYPE zllm_msgs.
     DATA(error) = mv_worker_error.
+    DATA(interrupted) = mv_worker_interrupted.
     DATA(request_id) = mv_request_id.
     DATA(frozen_notice) = mv_run_skill_notice.
     DATA(was_resume) = boolc( mv_paused_request_id IS NOT INITIAL ).
@@ -1003,14 +1153,35 @@ CLASS lcl_chat_app IMPLEMENTATION.
           error = '无法读取后台查证结果，请重试。'.
       ENDTRY.
     ENDIF.
-    CLEAR: mv_busy, mv_request_id, mv_worker_response, mv_worker_error, mv_request_ready.
-    zcl_ai_chat_async_pipe=>clear_progress( request_id ).
+    CLEAR: mv_busy, mv_request_id, mv_worker_response, mv_worker_error, mv_worker_interrupted, mv_request_ready.
     zcl_ai_chat_async_pipe=>clear_skill_snapshot( request_id ).
+    IF mv_open = abap_true AND mv_deep_task_id IS NOT INITIAL AND
+      ( interrupted = abap_true OR ( error IS INITIAL AND reply-deep_recoverable = abap_true ) ).
+      IF reply-deep_recoverable = abap_true AND error IS INITIAL.
+        ms_live_snapshot = snapshot.
+        mt_live_messages = messages.
+        mv_registered_tools = reply-registered_tools.
+      ENDIF.
+      IF mv_deep_reconnects < gc_deep_reconnect_limit.
+        IF interrupted = abap_true.
+          CLEAR mv_worker_task.
+        ELSE.
+          close_worker( ).
+        ENDIF.
+        error = launch_deep_recovery( ).
+        IF error IS INITIAL. RETURN. ENDIF.
+      ENDIF.
+    ENDIF.
     IF was_resume = abap_true
       AND ( error IS NOT INITIAL OR reply-error IS NOT INITIAL ).
       DATA(resume_error) = COND string( WHEN error IS INITIAL
         THEN reply-error ELSE error ).
       finish_failed_resume( resume_error ).
+      RETURN.
+    ENDIF.
+    IF mv_deep_task_id IS NOT INITIAL AND ( error IS NOT INITIAL OR reply-error IS NOT INITIAL ).
+      DATA(deep_error) = COND string( WHEN error IS NOT INITIAL THEN error ELSE reply-error ).
+      finish_deep_failure( deep_error ).
       RETURN.
     ENDIF.
     IF error IS NOT INITIAL.
@@ -1045,6 +1216,7 @@ CLASS lcl_chat_app IMPLEMENTATION.
     IF mv_paused = abap_false.
       IF reply-error IS INITIAL.
         clear_attachment( ).
+        archive_run_log( ).
         save_transcript( ).
         finish_ticket( ).
       ELSE.
@@ -1085,7 +1257,7 @@ CLASS lcl_chat_app IMPLEMENTATION.
   METHOD close_worker.
     DATA(task) = mv_worker_task.
     DATA(was_busy) = mv_busy.
-    CLEAR: mv_worker_task, mv_request_id, mv_request_ready, mv_worker_response, mv_worker_error.
+    CLEAR: mv_worker_task, mv_request_id, mv_request_ready, mv_worker_response, mv_worker_error, mv_worker_interrupted.
     " 正在运行的任务只在回调中释放。同一个任务句柄不可并行再发关闭请求。
     CHECK task IS NOT INITIAL AND was_busy = abap_false.
     DATA action TYPE char10 VALUE 'CLOSE'.
@@ -1102,8 +1274,11 @@ CLASS lcl_chat_app IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD finish_ticket.
+    zcl_ai_chat_async_pipe=>clear_progress( mv_progress_id ).
     CLEAR: mv_ticket_used, mv_paused, mv_paused_request_id,
       mv_retry_available, mv_run_prompt, mt_run_skills, mv_run_skill_snapshot_json,
+      mv_deep_task_id, mv_deep_reconnects, mv_reconnect_pending,
+      mv_progress_id, ms_run_log,
       mv_run_skill_notice, ms_run_base, mt_run_base_messages.
     TRY.
         mv_send_ticket = cl_system_uuid=>create_uuid_c32_static( ).
@@ -1130,7 +1305,7 @@ CLASS lcl_chat_app IMPLEMENTATION.
           DATA(send_ticket) = cl_system_uuid=>create_uuid_c32_static( ).
           mv_view_token = view_token.
           mv_send_ticket = send_ticket.
-          CLEAR mv_ticket_used.
+          CLEAR: mv_ticket_used, mv_mode_revision.
           mv_entry_new_pending = iv_entry_new.
         ENDIF.
         ls_history = is_draft.
@@ -1140,6 +1315,12 @@ CLASS lcl_chat_app IMPLEMENTATION.
         ls_history-paused = mv_paused.
         ls_history-retry_available = mv_retry_available.
         ls_history-font_scale = mv_font_scale.
+        ls_history-deep_mode = mv_deep_mode.
+        ls_history-run_logs = mt_run_logs.
+        IF mv_ticket_used = abap_true.
+          ls_history-show_live_run = abap_true.
+          ls_history-live_run = ms_run_log.
+        ENDIF.
         ls_history-page = mv_history_page.
         ls_history-image_name = mv_image_name.
         ls_history-image_bytes = mv_image_bytes.

@@ -12,6 +12,12 @@ AstrBot 接收完整的推理上下文，其中可能包括用户消息、SAP �
 4. 在 LLM Client 的 Provider 配置中登记 `ZCL_AI_ASTRBOT_CLIENT` 和该目的地。添加模型键 `ZAI_ASTRBOT`，服务端模型名填 `sap-main`。SAP 始终调用这一模型键。实际模型由 AstrBot 的 `provider_id` 决定，更换模型只需调整 AstrBot 配置。
 5. 先在后台验证纯文本回复、`READ_DDIC` 请求和结果的 ID 对应、继续查证及最终答案，再切换正式会话。另用受控 PNG 验图片和不支持图片时的报错。核对真实模型的有效上下文和输出限额是否覆盖 SAP 当前预算。
 
+## 来源网段和连接排错
+
+桥接插件 1.3.0 的 `allowed_clients` 可以混用单个 IP 和 CIDR 网段。例如，`["192.168.5.0/24", "127.0.0.1"]` 同时覆盖该网段和本机回环地址。保存后重载插件。填写 AstrBot 实际看到的连接来源，经过 NAT 时可能是出口地址。网段内的主机均可访问模型和知识入口。
+
+收到 HTTP 403 `NOT_AN_INTERNAL_CLIENT` 时，在 Docker 主机用 `docker logs --since 5m astrbot 2>&1 | grep ZAI_SOURCE_DENIED` 查看桥接日志。日志给出入口和来源 IP。
+
 ## FengInfo 知识检索
 
 桥接插件 1.2.0 提供 `POST /api/v1/webhooks/platforms/zllm-chat-knowledge`。安装并启用 FengInfo SAP 知识插件 0.5.0 后，入口按 `query` 或 `url` 直接调用 `FENGINFO_SEARCH` 或 `FENGINFO_READ`。SAP 只注册一个 `READ_FENGINFO`。模型从搜索回执选择文章并发出阅读请求。知识入口只接受同一来源白名单内的请求，搜索只发送标准事务码或已支持的公开主题，文章只接受 FengInfo 首页链接。

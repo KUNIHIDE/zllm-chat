@@ -1,8 +1,25 @@
 CLASS zcl_ai_tool_catalog DEFINITION PUBLIC FINAL CREATE PRIVATE.
   PUBLIC SECTION.
+    INTERFACES zif_llm_tool.
+    CONSTANTS gc_request_tool TYPE string VALUE 'REQUEST_TOOLS'.
     CLASS-METHODS is_admin RETURNING VALUE(result) TYPE abap_bool.
     CLASS-METHODS create RETURNING VALUE(result) TYPE zllm_tools.
     CLASS-METHODS names RETURNING VALUE(result) TYPE string_table.
+    CLASS-METHODS create_request_tool RETURNING VALUE(result) TYPE REF TO zcl_ai_tool_catalog.
+    METHODS configure_request_tool IMPORTING available TYPE zllm_tools.
+    METHODS requested_tools IMPORTING call_id TYPE string RETURNING VALUE(result) TYPE string_table.
+  PRIVATE SECTION.
+    TYPES: BEGIN OF ty_request,
+             tool_names TYPE string_table,
+           END OF ty_request,
+           BEGIN OF ty_response,
+             status TYPE string,
+             message TYPE string,
+             loaded_tools TYPE string_table,
+           END OF ty_response.
+    DATA available_names TYPE string_table.
+    DATA available_details TYPE string.
+    DATA last_result TYPE zif_llm_tool=>tool_result.
 ENDCLASS.
 
 CLASS zcl_ai_tool_catalog IMPLEMENTATION.
@@ -44,5 +61,67 @@ CLASS zcl_ai_tool_catalog IMPLEMENTATION.
       DATA(details) = tool->get_tool_details( ).
       APPEND details-name TO result.
     ENDLOOP.
+  ENDMETHOD.
+
+  METHOD create_request_tool.
+    result = NEW #( ).
+  ENDMETHOD.
+
+  METHOD configure_request_tool.
+    CLEAR: available_names, available_details, last_result.
+    LOOP AT available INTO DATA(tool).
+      DATA(details) = tool->get_tool_details( ).
+      APPEND details-name TO available_names.
+      DATA(description) = condense( details-description ).
+      IF strlen( description ) > 105. description = description(105). ENDIF.
+      available_details = available_details && | { details-name } ({ description });|.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD zif_llm_tool~get_tool_details.
+    DATA input TYPE ty_request.
+    result-name = gc_request_tool.
+    result-type = zif_llm_tool=>type_function.
+    result-description = 'Make one to four relevant SAP read-only tools available for the current question. '
+      && 'Request tools alone and wait for the result before calling them. This call does not execute the selected tools. '
+      && 'Catalog:' && available_details.
+    result-parameters-data_desc ?= cl_abap_typedescr=>describe_by_data( input ).
+    APPEND VALUE #( fieldname = 'tool_names' description = 'One to four exact names from the current catalog.' )
+      TO result-parameters-descriptions.
+  ENDMETHOD.
+
+  METHOD zif_llm_tool~execute.
+    DATA output TYPE REF TO ty_response.
+    CREATE DATA output.
+    result = VALUE #( name = gc_request_tool tool_call_id = tool_call_id data = output ).
+    last_result = result.
+    FIELD-SYMBOLS <request> TYPE ty_request.
+    IF data IS BOUND. ASSIGN data->* TO <request>. ENDIF.
+    IF <request> IS NOT ASSIGNED OR lines( <request>-tool_names ) NOT BETWEEN 1 AND 4.
+      output->status = 'INVALID_INPUT'.
+      output->message = 'Request one to four tools by exact catalog name.'. RETURN.
+    ENDIF.
+    DATA selected TYPE string_table.
+    LOOP AT <request>-tool_names INTO DATA(name).
+      IF NOT line_exists( available_names[ table_line = name ] ).
+        output->status = 'NOT_AVAILABLE'.
+        output->message = 'A requested tool is absent from the current catalog. No tools loaded.'. RETURN.
+      ENDIF.
+      IF NOT line_exists( selected[ table_line = name ] ). APPEND name TO selected. ENDIF.
+    ENDLOOP.
+    output->status = 'OK'. output->loaded_tools = selected.
+    output->message = 'Use the new tool definitions in the next model request.'.
+  ENDMETHOD.
+
+  METHOD zif_llm_tool~get_result.
+    result = last_result.
+  ENDMETHOD.
+
+  METHOD requested_tools.
+    CHECK last_result-tool_call_id = call_id AND last_result-data IS BOUND.
+    FIELD-SYMBOLS <result> TYPE ty_response.
+    ASSIGN last_result-data->* TO <result>.
+    CHECK sy-subrc = 0 AND <result>-status = 'OK'.
+    result = <result>-loaded_tools.
   ENDMETHOD.
 ENDCLASS.

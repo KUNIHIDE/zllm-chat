@@ -8,19 +8,24 @@ CLASS lcl_chat_store DEFINITION FINAL CREATE PRIVATE.
              title TYPE zllm_chat_hist-title,
              revision TYPE i,
              pinned TYPE abap_bool,
+             deep_mode TYPE abap_bool,
            END OF ty_entry,
            ty_entries TYPE STANDARD TABLE OF ty_entry WITH EMPTY KEY.
 
     CLASS-METHODS read_page EXPORTING et_entries TYPE ty_entries ev_error TYPE string.
     CLASS-METHODS load IMPORTING iv_id TYPE sysuuid_c32
-      EXPORTING es_entry TYPE ty_entry es_snapshot TYPE lcl_chat_session=>ty_snapshot ev_error TYPE string.
-    CLASS-METHODS save IMPORTING is_snapshot TYPE lcl_chat_session=>ty_snapshot EXPORTING ev_error TYPE string
+      EXPORTING es_entry TYPE ty_entry es_snapshot TYPE lcl_chat_session=>ty_snapshot ev_error TYPE string
+        et_run_logs TYPE zcl_ai_chat_async_pipe=>ty_run_logs.
+    CLASS-METHODS save IMPORTING is_snapshot TYPE lcl_chat_session=>ty_snapshot
+        it_run_logs TYPE zcl_ai_chat_async_pipe=>ty_run_logs OPTIONAL EXPORTING ev_error TYPE string
       CHANGING cs_entry TYPE ty_entry.
     CLASS-METHODS remove IMPORTING is_entry TYPE ty_entry RETURNING VALUE(rv_error) TYPE string.
     CLASS-METHODS set_pinned IMPORTING is_entry TYPE ty_entry iv_pinned TYPE abap_bool
       EXPORTING es_entry TYPE ty_entry ev_error TYPE string.
     CLASS-METHODS set_selected_skills IMPORTING is_entry TYPE ty_entry it_names TYPE lcl_chat_session=>ty_skill_names
       EXPORTING es_entry TYPE ty_entry ev_error TYPE string.
+    CLASS-METHODS set_deep_mode IMPORTING iv_id TYPE sysuuid_c32 iv_deep TYPE abap_bool
+      RETURNING VALUE(rv_error) TYPE string.
     CLASS-METHODS get_font_scale RETURNING VALUE(rv_scale) TYPE i.
     CLASS-METHODS save_font_scale IMPORTING iv_scale TYPE i RETURNING VALUE(rv_error) TYPE string.
 
@@ -76,7 +81,11 @@ CLASS lcl_chat_store DEFINITION FINAL CREATE PRIVATE.
       RAISING cx_sy_open_sql_db.
     CLASS-METHODS read_snapshot IMPORTING iv_id TYPE sysuuid_c32
       EXPORTING es_snapshot TYPE lcl_chat_session=>ty_snapshot ev_error TYPE string.
+    CLASS-METHODS read_deep_mode IMPORTING iv_id TYPE sysuuid_c32 RETURNING VALUE(rv_deep) TYPE abap_bool.
+    CLASS-METHODS read_run_logs IMPORTING iv_id TYPE sysuuid_c32
+      RETURNING VALUE(rt_logs) TYPE zcl_ai_chat_async_pipe=>ty_run_logs.
     CLASS-METHODS write_snapshot IMPORTING is_entry TYPE ty_entry is_snapshot TYPE lcl_chat_session=>ty_snapshot
+      it_run_logs TYPE zcl_ai_chat_async_pipe=>ty_run_logs OPTIONAL
       RETURNING VALUE(rv_error) TYPE string.
     CLASS-METHODS choose_victims EXPORTING et_victims TYPE ty_ids ev_error TYPE string
       RAISING cx_sy_open_sql_db.
@@ -137,7 +146,7 @@ CLASS lcl_chat_store IMPLEMENTATION.
     CLEAR: et_entries, ev_error.
     TRY.
         SELECT conv_id updated_at title revision pinned FROM zllm_chat_hist
-          INTO TABLE et_entries UP TO gc_max_saved ROWS
+          INTO CORRESPONDING FIELDS OF TABLE et_entries UP TO gc_max_saved ROWS
           WHERE relid = 'CH' AND owner = sy-uname AND srtf2 = 0
           ORDER BY updated_at DESCENDING conv_id DESCENDING.
       CATCH cx_sy_open_sql_db.
@@ -148,7 +157,20 @@ CLASS lcl_chat_store IMPLEMENTATION.
 
   METHOD read_header.
     SELECT SINGLE conv_id updated_at title revision pinned FROM zllm_chat_hist
-      INTO rs_entry WHERE relid = 'CH' AND owner = sy-uname AND conv_id = iv_id AND srtf2 = 0.
+      INTO CORRESPONDING FIELDS OF rs_entry WHERE relid = 'CH' AND owner = sy-uname AND conv_id = iv_id AND srtf2 = 0.
+    IF sy-subrc = 0. rs_entry-deep_mode = read_deep_mode( iv_id ). ENDIF.
+  ENDMETHOD.
+
+  METHOD read_deep_mode.
+    DATA(ls_key) = VALUE ty_key( owner = sy-uname conv_id = iv_id ).
+    " 旧存档没有这个独立字段，保持原存档结构及默认普通模式。
+    IMPORT deep_mode = rv_deep FROM DATABASE zllm_chat_hist(ch) ID ls_key.
+    rv_deep = boolc( rv_deep = abap_true ).
+  ENDMETHOD.
+
+  METHOD read_run_logs.
+    DATA(ls_key) = VALUE ty_key( owner = sy-uname conv_id = iv_id ).
+    IMPORT run_logs = rt_logs FROM DATABASE zllm_chat_hist(ch) ID ls_key.
   ENDMETHOD.
 
   METHOD read_snapshot.
@@ -200,12 +222,19 @@ CLASS lcl_chat_store IMPLEMENTATION.
     DATA ls_row TYPE zllm_chat_hist.
     MOVE-CORRESPONDING is_entry TO ls_row.
     DATA(ls_key) = VALUE ty_key( owner = sy-uname conv_id = is_entry-conv_id ).
-    EXPORT format = gc_format snapshot = ls_saved TO DATABASE zllm_chat_hist(ch) FROM ls_row ID ls_key COMPRESSION ON.
+    " 展示用的执行记录单独归档，模型快照的结构与上下文保持原样。
+    DATA(logs) = read_run_logs( is_entry-conv_id ).
+    LOOP AT it_run_logs INTO DATA(log).
+      MODIFY TABLE logs FROM log.
+      IF sy-subrc <> 0. INSERT log INTO TABLE logs. ENDIF.
+    ENDLOOP.
+    EXPORT format = gc_format snapshot = ls_saved deep_mode = is_entry-deep_mode run_logs = logs
+      TO DATABASE zllm_chat_hist(ch) FROM ls_row ID ls_key COMPRESSION ON.
     IF sy-subrc <> 0. rv_error = '会话存档写入失败，请重试。'. ENDIF.
   ENDMETHOD.
 
   METHOD load.
-    CLEAR: es_entry, es_snapshot, ev_error.
+    CLEAR: es_entry, es_snapshot, ev_error, et_run_logs.
     IF iv_id IS INITIAL.
       ev_error = '当前账号没有这条已保存会话。'.
       RETURN.
@@ -216,6 +245,7 @@ CLASS lcl_chat_store IMPLEMENTATION.
         es_entry = read_header( iv_id ).
         IF es_entry-revision > 0.
           read_snapshot( EXPORTING iv_id = iv_id IMPORTING es_snapshot = es_snapshot ev_error = ev_error ).
+          IF ev_error IS INITIAL AND et_run_logs IS REQUESTED. et_run_logs = read_run_logs( iv_id ). ENDIF.
         ELSE.
           ev_error = '当前账号没有这条已保存会话。'.
         ENDIF.
@@ -224,7 +254,7 @@ CLASS lcl_chat_store IMPLEMENTATION.
     ENDTRY.
     unlock_owner( 'S' ).
     IF ev_error IS NOT INITIAL.
-      CLEAR: es_entry, es_snapshot.
+      CLEAR: es_entry, es_snapshot, et_run_logs.
     ENDIF.
   ENDMETHOD.
 
@@ -258,7 +288,7 @@ CLASS lcl_chat_store IMPLEMENTATION.
     CHECK ev_error IS INITIAL.
     TRY.
         IF ls_next-conv_id IS INITIAL.
-          CLEAR ls_next.
+          CLEAR: ls_next-updated_at, ls_next-title, ls_next-revision, ls_next-pinned.
           choose_victims( IMPORTING et_victims = lt_victims ev_error = ev_error ).
           IF ev_error IS INITIAL.
             ls_next-conv_id = cl_system_uuid=>create_uuid_c32_static( ).
@@ -280,7 +310,7 @@ CLASS lcl_chat_store IMPLEMENTATION.
           " 同一账号的新增、淘汰与置顶共享短锁；写入和淘汰必须同进同退。
           GET TIME STAMP FIELD ls_next-updated_at.
           ADD 1 TO ls_next-revision.
-          ev_error = write_snapshot( is_entry = ls_next is_snapshot = is_snapshot ).
+          ev_error = write_snapshot( is_entry = ls_next is_snapshot = is_snapshot it_run_logs = it_run_logs ).
           IF ev_error IS INITIAL.
             DATA ls_key TYPE ty_key.
             ls_key-owner = sy-uname.
@@ -392,6 +422,27 @@ CLASS lcl_chat_store IMPLEMENTATION.
     ENDTRY.
     finish_write( ev_error ).
     IF ev_error IS INITIAL. es_entry = ls_current. ENDIF.
+  ENDMETHOD.
+
+  METHOD set_deep_mode.
+    rv_error = lock_owner( 'E' ).
+    CHECK rv_error IS INITIAL.
+    TRY.
+        DATA(entry) = read_header( iv_id ).
+        IF entry-revision <= 0.
+          rv_error = '当前会话已被删除，无法保存查证模式。'.
+        ELSEIF entry-deep_mode <> iv_deep.
+          read_snapshot( EXPORTING iv_id = iv_id IMPORTING es_snapshot = DATA(snapshot) ev_error = rv_error ).
+          IF rv_error IS INITIAL.
+            " 偏好变更不改聊天时间和版本，聊天与技能保存沿用数据库中的最新选择。
+            entry-deep_mode = iv_deep.
+            rv_error = write_snapshot( is_entry = entry is_snapshot = snapshot ).
+          ENDIF.
+        ENDIF.
+      CATCH cx_root.
+        rv_error = '无法保存当前会话的查证模式。'.
+    ENDTRY.
+    finish_write( rv_error ).
   ENDMETHOD.
 
   METHOD valid_snapshot.

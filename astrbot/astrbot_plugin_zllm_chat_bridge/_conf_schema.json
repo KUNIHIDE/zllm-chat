@@ -12,9 +12,10 @@
     "default": ""
   },
   "allowed_clients": {
-    "description": "内网 SAP 应用服务器来源地址",
+    "description": "内网 SAP 应用服务器来源地址或 CIDR 网段",
     "type": "list",
     "items": {"type": "string"},
+    "hint": "每项填写一个 IP 或网段，例如 192.168.5.188 或 192.168.5.0/24。保存后重载插件。",
     "default": []
   }
 }

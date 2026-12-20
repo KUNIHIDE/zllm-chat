@@ -106,8 +106,28 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.http.get(PATH)).status_code, 405)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app, client=("192.168.5.108", 8080)),
                                      base_url="http://astrbot.test") as other:
-            result = await other.post(PATH, json={}, headers={"X-Forwarded-For": "192.168.5.188"})
+            with self.assertLogs(self.bridge.logger, level="WARNING") as logs:
+                result = await other.post(PATH, json={}, headers={"X-Forwarded-For": "192.168.5.188"})
         self.assertEqual(result.status_code, 403)
+        self.assertIn("ZAI_SOURCE_DENIED endpoint=zllm-chat-model source=192.168.5.108", logs.output[0])
+        self.assertEqual(self.sent, [])
+
+    async def test_cidr_and_exact_entries_on_both_webhooks(self):
+        self.config["allowed_clients"] = ["192.168.5.0/24", "127.0.0.1", "192.168.6.108/24", "*"]
+        await self.bridge.terminate()
+        with self.assertLogs(self.bridge.logger, level="WARNING") as logs:
+            await self.bridge.initialize()
+        self.assertEqual(len(logs.output), 2)
+
+        for source, allowed in (("192.168.5.1", True), ("192.168.5.254", True),
+                                ("127.0.0.1", True), ("192.168.6.108", False), ("192.168.4.254", False)):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=self.app, client=(source, 8080)),
+                base_url="http://astrbot.test",
+            ) as peer:
+                for path in (PATH, KNOWLEDGE_PATH):
+                    reply = await peer.post(path, json={}, headers={"X-Forwarded-For": "192.168.5.188"})
+                    self.assertEqual(reply.status_code, 400 if allowed else 403, (source, path))
         self.assertEqual(self.sent, [])
 
     async def test_rejects_model_override_external_image_and_hosted_tools(self):

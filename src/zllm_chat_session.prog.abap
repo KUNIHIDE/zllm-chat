@@ -211,6 +211,8 @@ CLASS lcl_chat_session DEFINITION.
     METHODS send IMPORTING iv_prompt TYPE string iv_image_context TYPE string OPTIONAL
                            it_frozen_skills TYPE ty_turn_skills OPTIONAL iv_request_id TYPE sysuuid_c32 OPTIONAL
                  RETURNING VALUE(rv_error) TYPE string.
+    METHODS reconnect_deep IMPORTING iv_id TYPE sysuuid_c32 iv_prompt TYPE string
+      RETURNING VALUE(rv_error) TYPE string.
     METHODS prepare_frozen_skills IMPORTING iv_prompt TYPE string iv_has_image TYPE abap_bool DEFAULT abap_false
       EXPORTING et_skills TYPE ty_turn_skills ev_error TYPE string.
     METHODS get_messages RETURNING VALUE(rt_messages) TYPE zllm_msgs.
@@ -232,19 +234,33 @@ CLASS lcl_chat_session DEFINITION.
                           RETURNING VALUE(ro_client) TYPE REF TO zif_llm_client
                           RAISING zcx_llm_validation zcx_llm_authorization.
     METHODS get_time RETURNING VALUE(rv_time) TYPE timestampl.
+    METHODS deep_slice_due RETURNING VALUE(due) TYPE abap_bool.
+    METHODS request_model IMPORTING auto_append TYPE abap_bool RETURNING VALUE(response) TYPE zllm_response.
+    METHODS round_limit RETURNING VALUE(limit) TYPE i.
+    METHODS call_limit RETURNING VALUE(limit) TYPE i.
+    METHODS prepare_model_input IMPORTING history TYPE zllm_msgs
+      EXPORTING prepared TYPE zllm_msgs chars TYPE i estimate TYPE i.
     METHODS load_skill IMPORTING iv_id TYPE string RETURNING VALUE(rs_skill) TYPE zcl_ai_skill_manager=>ty_result.
 
   PRIVATE SECTION.
     CONSTANTS gc_initial_rounds TYPE i VALUE 10.
     CONSTANTS gc_round_ceiling TYPE i VALUE 20.
     CONSTANTS gc_max_calls TYPE i VALUE 50.
+    CONSTANTS gc_deep_round_ceiling TYPE i VALUE 40.
+    CONSTANTS gc_deep_max_calls TYPE i VALUE 100.
     CONSTANTS gc_calls_per_round TYPE i VALUE 5.
     CONSTANTS gc_same_call_limit TYPE i VALUE 2.
     CONSTANTS gc_tool_ms TYPE i VALUE 60000.
     CONSTANTS gc_total_ms TYPE i VALUE 240000.
+    CONSTANTS gc_deep_total_ms TYPE i VALUE 720000.
+    CONSTANTS gc_deep_slice_ms TYPE i VALUE 100000.
+    CONSTANTS gc_deep_max_segments TYPE i VALUE 8.
+    CONSTANTS gc_deep_prefix TYPE string VALUE `/深度查证 `.
     CONSTANTS gc_summary_ms TYPE i VALUE 15000.
+    CONSTANTS gc_model_request_ms TYPE i VALUE 90000.
     CONSTANTS gc_context_tokens TYPE i VALUE 1000000.
     CONSTANTS gc_output_reserve TYPE i VALUE 32000.
+    CONSTANTS gc_compact_at_percent TYPE i VALUE 85.
     CONSTANTS gc_source_receipt_chars TYPE i VALUE 32000.
     CONSTANTS gc_source_excerpt_chars TYPE i VALUE 16000.
     CONSTANTS gc_broad_receipt_chars TYPE i VALUE 48000.
@@ -263,7 +279,7 @@ CLASS lcl_chat_session DEFINITION.
     CONSTANTS gc_enhancement_types TYPE string VALUE
       `按常用的四代划分，第一代 User Exit 对应 USER_EXIT。第二代 SMOD/CMOD Customer Exit 对应 CUSTOMER_EXIT。第三代经典 BAdI 对应 CLASSIC_BADI。第四代增强框架分为 NEW_BADI 和 SOURCE_ENHANCEMENT，后者包括显式源码增强和已有的隐式源码增强实现。`.
     CONSTANTS gc_enhancement_reporting TYPE string VALUE
-      `报告找增强的结果时，先说实际查到的业务分支和候选证据，再按类别交代实际覆盖的源码范围。区分已核实、已扫但范围内无候选、部分覆盖、未扫描、调用目标未解析及运行时未验证。只按 coverage 和回读证据报告。尚无实现的隐式位置未枚举，菜单和屏幕出口没有专项扫描，涉及这些范围时明示。`.
+      `报告找增强的结果时，先说实际查到的业务分支和候选证据，再按类别交代实际覆盖的源码范围。区分已核实、已扫但范围内无候选、部分覆盖、未扫描、调用目标未解析及运行时未验证。只按 coverage 和回读证据报告。TCODE_ENTRY 的 COMPLETE 只说明入口解析完成。入口未查到增强登记时，只陈述本次入口查询结果；在未核实对应屏幕和增强类别前，结论也使用“入口屏幕尚未核实”。尚无实现的隐式位置未枚举，菜单和屏幕出口没有专项扫描，涉及这些范围时明示。`.
     CONSTANTS gc_sql_evidence TYPE string VALUE
       `SQL 诊断汇总有关源码分支、样例键、已读数据。写明表、活动行号、实际规范键和读库次数。只有观测证实差异时才写第一处差异。缺绑定或未查库不报告数据结论。源代码只说明条件；当前重查和历史运行分开。省略增强调查模板。`.
     CONSTANTS gc_sample_evidence TYPE string VALUE
@@ -308,10 +324,23 @@ CLASS lcl_chat_session DEFINITION.
     DATA mo_read_tool TYPE REF TO zif_llm_tool.
     DATA mo_table_data TYPE REF TO zcl_ai_tool_read_table_data.
     DATA mt_read_only_tools TYPE zllm_tools.
+    DATA mo_request_tool TYPE REF TO zcl_ai_tool_catalog.
+    DATA mt_requested_tools TYPE string_table.
+    DATA mv_tool_catalog_changed TYPE abap_bool.
     DATA mv_round_ceiling TYPE i.
     DATA mv_max_total_tokens TYPE i.
     DATA mv_first_message TYPE i.
+    DATA mv_checked_draft TYPE string.
     DATA mv_audit_turn TYPE sysuuid_c32.
+    DATA mv_deep_id TYPE sysuuid_c32.
+    DATA mv_deep_segments TYPE i.
+    DATA mv_deep_slice_started_ms TYPE i.
+    DATA mv_deep_saved_at_call TYPE i.
+    DATA mv_deep_saved_at_round TYPE i.
+    DATA mv_deep_paused TYPE abap_bool.
+    DATA mv_deep_remote TYPE abap_bool.
+    DATA mv_deep_resume_transport TYPE abap_bool.
+    DATA ms_deep_inflight TYPE ty_tool_trace.
     DATA mv_pause_message TYPE i.
     DATA mv_token_waived TYPE abap_bool.
     DATA mv_mixed_write TYPE abap_bool.
@@ -376,6 +405,40 @@ CLASS lcl_chat_session DEFINITION.
     DATA mv_skill_retry TYPE i.
     DATA mv_turn_skill_context TYPE string.
     DATA mv_skill_notice TYPE string.
+    TYPES: BEGIN OF ty_deep_state,
+             base TYPE ty_snapshot,
+             messages TYPE zcl_ai_chat_async_pipe=>ty_messages,
+             metrics TYPE ty_metrics,
+             trace TYPE ty_tool_traces,
+             route TYPE ty_action_intent,
+             requested_tools TYPE string_table,
+             round_limit TYPE i, token_limit TYPE i, segments TYPE i,
+             token_waived TYPE abap_bool, compact TYPE abap_bool,
+             mixed_write TYPE abap_bool, source_scope TYPE abap_bool, sql_scope TYPE abap_bool,
+             replay_scope_limited TYPE abap_bool, sql_plan_round TYPE i, sql_checked TYPE abap_bool,
+             verified_sql_call TYPE string, group_scope TYPE string, group_package TYPE string,
+             group_program TYPE string, group_nodes TYPE zcl_ai_repo_structure=>ty_nodes, text_checked TYPE abap_bool,
+             candidate_tcode TYPE string, candidate_status TYPE string, auto_scopes TYPE i, investigation_retried TYPE abap_bool,
+             lookup_table TYPE tabname, lookup_value TYPE string, lookup_ready TYPE abap_bool, lookup_retries TYPE i,
+             skill_candidates TYPE ty_turn_skills, used_skills TYPE ty_skill_names, skill_first TYPE ty_skill_firsts,
+             skill_completed TYPE ty_tool_traces, skill_allowed TYPE string_table, skill_receipts TYPE string_table,
+             skill_restricted TYPE abap_bool, skill_retry TYPE i, skill_context TYPE string,
+             checked_draft TYPE string,
+           END OF ty_deep_state.
+    METHODS deep_command IMPORTING iv_command TYPE string EXPORTING ev_handled TYPE abap_bool ev_error TYPE string.
+    METHODS run_deep_segment IMPORTING it_before_turn TYPE zllm_msgs iv_new_prompt TYPE string OPTIONAL
+      RETURNING VALUE(rv_error) TYPE string.
+    METHODS resume_deep IMPORTING iv_id TYPE sysuuid_c32 iv_wait TYPE abap_bool DEFAULT abap_false
+                                  iv_original_question TYPE string OPTIONAL
+      RETURNING VALUE(rv_error) TYPE string.
+    METHODS deep_target_matches IMPORTING state TYPE ty_deep_state RETURNING VALUE(matches) TYPE abap_bool.
+    METHODS deep_call_already_checked IMPORTING call TYPE zllm_tool_call RETURNING VALUE(found) TYPE abap_bool.
+    METHODS save_deep RETURNING VALUE(saved) TYPE abap_bool.
+    METHODS configure_deep_transport.
+    METHODS pause_deep IMPORTING iv_reason TYPE string iv_recoverable TYPE abap_bool DEFAULT abap_false.
+    METHODS deep_boundary.
+    METHODS hard_stop RETURNING VALUE(stopped) TYPE abap_bool.
+    METHODS total_time_limit RETURNING VALUE(limit) TYPE i.
     METHODS investigation_restriction IMPORTING is_call TYPE zllm_tool_call RETURNING VALUE(rv_reason) TYPE string.
     METHODS fenginfo_restriction IMPORTING is_call TYPE zllm_tool_call RETURNING VALUE(rv_reason) TYPE string.
     METHODS fenginfo_scope_blocked IMPORTING iv_text TYPE string RETURNING VALUE(rv_blocked) TYPE abap_bool.
@@ -414,6 +477,8 @@ CLASS lcl_chat_session DEFINITION.
     METHODS enhancement_evidence IMPORTING it_messages TYPE zllm_msgs
       RETURNING VALUE(rv_text) TYPE string.
     METHODS attach_verified_evidence.
+    METHODS bind_checked_draft.
+    METHODS expose_turn_tools.
     METHODS doc_note_requested IMPORTING it_messages TYPE zllm_msgs iv_first TYPE i
       RETURNING VALUE(rv_requested) TYPE abap_bool.
     METHODS doc_note_disclosure IMPORTING it_messages TYPE zllm_msgs iv_first TYPE i
@@ -436,6 +501,7 @@ CLASS lcl_chat_session DEFINITION.
     METHODS forecast_prompt IMPORTING it_history TYPE zllm_msgs
       EXPORTING ev_chars TYPE i ev_tokens TYPE i.
     METHODS compact_history IMPORTING it_history TYPE zllm_msgs iv_full TYPE abap_bool
+                                      iv_keep_recent TYPE abap_bool DEFAULT abap_false
       RETURNING VALUE(rt_messages) TYPE zllm_msgs.
     METHODS compact_receipt IMPORTING is_message TYPE zllm_msg iv_limit TYPE i DEFAULT 3400
       RETURNING VALUE(rv_text) TYPE string.
@@ -524,6 +590,8 @@ CLASS lcl_chat_session IMPLEMENTATION.
             lv_names = lv_names && `, ` && ls_details-name.
           ENDIF.
         ENDLOOP.
+        DATA(lo_request_tool) = zcl_ai_tool_catalog=>create_request_tool( ).
+        APPEND lo_request_tool TO lt_tools.
         DATA(round_ceiling) = nmin( val1 = gc_round_ceiling val2 = nmax( val1 = gc_initial_rounds val2 = iv_round_ceiling ) ).
         lo_new->set_system_message(
           `你是一个专业的 SAP ABAP 智能助手。`
@@ -573,8 +641,13 @@ CLASS lcl_chat_session IMPLEMENTATION.
           && `对事务回显短文本、事务所属包及已核实的启动程序和屏幕。source_target 是入口程序，必要时用它继续读源码。事务存在但入口不可读时仍可说明事务元数据。`
           && `想了解对象用途或获得简短源码介绍时，选 OVERVIEW，先看开头最多 120 行。即使用了“分析”，只问简要用途也选 OVERVIEW。事务已给出首段时，根据证据简答，不逐段扫描。`
           && `要求分析可执行程序或类，即使未指定分析角度，也选 IMPLEMENTATION。用活动代码说明入口、主要处理和输出。报表的首段使用仓库返回的默认页长。`
-           && |每问最多 { round_ceiling } 轮工具请求，每轮最多 { gc_calls_per_round } 项，总计最多 { gc_max_calls } 次。对象定位与自动读取首段各占一轮，同批多个请求合算一轮。|
+           && |普通问答最多 { round_ceiling } 轮、{ gc_max_calls } 次。深度查证每 { gc_deep_round_ceiling } 轮记录进度，整题最多 { gc_deep_max_calls } 次。每轮最多 { gc_calls_per_round } 项。对象定位与自动读取首段各占一轮，同批多个请求合算一轮。|
            && |查证充分即答复。完成 { gc_initial_rounds } 轮后，仍有具体证据缺口可自动继续，每轮至少提交一个此前未执行且能补证的只读请求。|
+          && `常用工具直接使用。需要目录里列出的专用工具时，单独调用 REQUEST_TOOLS 申请所需名称，收到成功回执和新工具定义后再调用。已加载的工具限当前这道题。`
+          && `查事务主界面的自开发页签或子屏幕时，区分事务入口、主界面区域和客户实现。对每个已查证的候选，沿真实宿主核对标准的调用或挂接位置，再核对客户实现登记、注册代码、标签及实际承载程序和屏幕号。类合并文档坐标不能当作物理 Include 行。`
+          && `只问有哪些界面时优先列出标签、区域、增强和证据位置。源码中的注册条件、实现激活标记和实际运行可见性是不同证据。扫描截断时说明未覆盖范围。缺挂接证据时优先定点回读，避免重复扫描整个宿主或罗列无关字段。`
+          && `一旦找到客户实现的页签订阅或注册方法，先完整读该方法的各业务区域分支和末尾返回，核对它实际返回的标签、程序和屏幕号。已找到调用接口时，用方法名限定已有宿主查找调用并定点回读，优先把每个相关区域的标准调用接到同一客户实现。挂接已见但注册明细缺少时，优先精确读实现方法。闭合上述证据前，先不要转去其他布局、字段或空回调。`
+          && `已经核实用户所问范围内的页签、客户实现与标准挂接点时，直接给出已证实清单和未覆盖范围。只有明确的新候选才继续查证；不要为追求无边界的全覆盖反复追查搜索截断。`
            && `收到 NOT_EXECUTED 时按 reason 处理：BATCH_LIMIT 可将仍有必要的调用移至下一轮，REPEAT_LIMIT 不再原样请求；EXECUTION_ERROR 时只按证据修正参数。`
           && `若要解释运行过程，但只见声明，请补读事件、方法、FORM 或 Include 的正文。有名称和位置时定向读取；长报表暂无位置时，从已读末行之后扩大阅读范围寻找入口。`
           && `证据足够即可提前作答；轮数用尽仍缺源码时说明已读位置与未核实的分支。接口和抽象方法只有声明时不能推断运行时实现。`
@@ -604,7 +677,10 @@ CLASS lcl_chat_session IMPLEMENTATION.
           && `用 REPLAY 判断当前样例为何过滤，用 TRACE 定位后续 ABAP 候选。COMPARE 只对比用户提供的同次观测，SIMULATE 是内存推演。未经实际轨迹证明，不声称运行过原报表或确定了历史结果。`
           && `SQL 数据诊断先答关键结果，再给物理行、决定结果的条件和证据适用范围。当前重查只说明按这些条件会命中或会被过滤，不说报表已读入内表。除非用户要求，省略空字段和技术指纹，不全文复述源码。`
           && `只解释用户目标对应的 SQL 和已核实的下游依赖。若必须提其他 SELECT，先核对同一条件块的起止位置再判断是否互斥。省略没有闭合控制流的候选，也不补充其他取数分支的猜测。`
-          && `检查已保存的活动 ABAP 对象语法时调用 CHECK_SYNTAX，保留用户的包范围。报告请求对象和实际检查的主程序或类，分别说明错误和警告。需要定位时使用诊断返回的 read_source_args。`
+          && `当用户想确认 ABAP 语法、能否编译或定位语法错误时，先调用 CHECK_SYNTAX，再按真实回执回答。已保存对象使用 ACTIVE。package_name 只能传用户明确指定的包名，不能填写系统标识。报告实际检查对象、错误和警告。按需使用诊断返回的 read_source_args。`
+          && `用户要求检查粘贴的草稿，或要求生成可用的完整 ABAP 报表时，将最终完整报表原文交给 CHECK_SYNTAX（mode=DRAFT，draft_source，无 Markdown 或仓库参数）。用户给出的原稿按原样先验；若修正后要声称通过，重验修订稿。检查失败或本题预算不够时如实标明。`
+          && `用户明确要求跑 ATC 或 ABAP Test Cockpit 时，用 QUERY_ADT 的 ATC_STATIC，传一个精确的 Z/Y 全局类或可执行报表。用户指定返回前几项时按该数设置 max_results（最多 25）。按回执标明仅覆盖固定静态复杂度变式、活动版本和截断状态。只描述返回的检查项及优先级，勿推断省略数值或运行影响。ADT 文档位置不得当作物理 Include 行。`
+          && `草稿诊断行号以送检文本为准。片段、现有类方法或依赖仓库 Include 的草稿不能用独立报表检查证明原上下文能编译。只有 processed 为真且实际回执支持时才说通过。warnings_evaluated 为假时只说未评估警告，不能引用警告数为零；语法检查与执行验证分别表述。`
           && `AMBIGUOUS_CONTEXT 时请用户从可见候选里选择主程序。VERSION_UNCONFIRMED 或 NOT_PROCESSED 时说明未得到活动版本结论，不能报告检查通过。`
           && `查询对象身份、包或源码位置用 GET_OBJECT_INFO；指定包时必须传 package_name，自动识别类型或不限包时对应字段传空字符串。`
           && `按名称前缀查找开发对象也用 GET_OBJECT_INFO，把至少三个前缀字符加一个尾部 * 传给 object_name，source_intent 留空。包对象用 DEVC；表和结构的对象身份用 TABL，数据元素用 DTEL，域用 DOMA。查字段定义继续用 READ_DDIC。`
@@ -662,6 +738,7 @@ CLASS lcl_chat_session IMPLEMENTATION.
           && `比较 Section 时，按 implementations 的 name 查 SOURCE_ENHANCEMENT 详情，再按 block_id 选择 source_targets 回读替换正文。仅在找到目标时报告源码。`
           && `attachments_complete 为假时关联清单可能不全。NO_VISIBLE_ACTIVE_IMPLEMENTATION 表示当前可见范围内未查到活动实现，UNKNOWN 表示未能确认。登记不证明运行时命中。`
           && `已知经典 BAdI 定义名用 CLASSIC_BADI。已知 SMOD 定义名用 CUSTOMER_EXIT，implementation_name 留空，由回执核对关联 CMOD 项目。`
+          && `回答中沿用 SAP 回执核实到的类型名称。用户明确问第几代时再按前文的四代划分标注，经典 BAdI 是第三代。`
           && `查询命名出口用 USER_EXIT。优先逐项照传已经核实的 target_info_args，object_name 是定义所在源码，implementation_name 是 USEREXIT_ 子例程名。`
           && `PERFORM 的 read_source_args 指向调用行。尚未验证定义时，只能用确切主程序或已找到静态本地 PERFORM 的物理 Include 作定位入口，由工具核实实际定义。失败时说明原因，勿按同名猜测定义。`
           && `已知源码增强实现名使用 SOURCE_ENHANCEMENT。概览、SMOD 和源码增强的 implementation_name 传空字符串。`
@@ -713,6 +790,7 @@ CLASS lcl_chat_session IMPLEMENTATION.
         mo_adt_tool = lo_adt.
         mo_read_tool = lo_reader.
         mo_table_data = lo_table_data.
+        mo_request_tool = lo_request_tool.
         mt_read_only_tools = lt_tools.
         registered_tools = lv_names.
         mv_round_ceiling = round_ceiling.
@@ -1300,14 +1378,57 @@ CLASS lcl_chat_session IMPLEMENTATION.
     rv_ms = mv_elapsed_before + elapsed_ms( mv_started ).
   ENDMETHOD.
 
+  METHOD total_time_limit.
+    limit = COND #( WHEN mv_deep_id IS INITIAL THEN gc_total_ms ELSE gc_deep_total_ms ).
+  ENDMETHOD.
+
+  METHOD deep_slice_due.
+    due = boolc( active_elapsed( ) - mv_deep_slice_started_ms >= gc_deep_slice_ms ).
+  ENDMETHOD.
+
+  METHOD round_limit.
+    limit = COND #( WHEN mv_deep_id IS INITIAL THEN mv_round_ceiling ELSE gc_deep_round_ceiling ).
+  ENDMETHOD.
+
+  METHOD call_limit.
+    limit = COND #( WHEN mv_deep_id IS INITIAL THEN gc_max_calls ELSE gc_deep_max_calls ).
+  ENDMETHOD.
+
+  METHOD hard_stop.
+    stopped = boolc( ms_metrics-stop_reason = 'ROUND_LIMIT' OR ms_metrics-stop_reason = 'CALL_LIMIT'
+      OR ms_metrics-stop_reason = 'TIME_BUDGET' OR ms_metrics-stop_reason = 'CONTEXT_LIMIT'
+      OR ms_metrics-stop_reason = 'TOOL_TIME' OR ms_metrics-stop_reason = 'DEEP_SEGMENT_LIMIT' ).
+  ENDMETHOD.
+
+  METHOD request_model.
+    configure_deep_transport( ).
+    RAISE EVENT progress EXPORTING iv_text = 'ZAI_MODEL'.
+    TRY.
+        response = mo_client->execute( auto_add_response = auto_append auto_retries = 0 ).
+      CLEANUP.
+        zcl_ai_astrbot_client=>set_deep_task( ).
+    ENDTRY.
+    zcl_ai_astrbot_client=>set_deep_task( ).
+  ENDMETHOD.
+
+  METHOD configure_deep_transport.
+    IF mv_deep_remote = abap_true AND mv_deep_id IS NOT INITIAL.
+      zcl_ai_astrbot_client=>set_deep_task( id = mv_deep_id rounds = ms_metrics-rounds calls = ms_metrics-calls
+        resume = mv_deep_resume_transport ).
+      CLEAR mv_deep_resume_transport.
+    ELSE.
+      zcl_ai_astrbot_client=>set_deep_task( ).
+    ENDIF.
+  ENDMETHOD.
+
   METHOD check_budget.
     ms_metrics-elapsed_ms = active_elapsed( ).
     CHECK ms_metrics-stop_reason IS INITIAL.
-    IF ms_metrics-elapsed_ms >= gc_total_ms - gc_summary_ms.
+    IF ms_metrics-elapsed_ms >= total_time_limit( ) - gc_summary_ms.
       ms_metrics-stop_reason = 'TIME_BUDGET'.
-    ELSEIF ms_metrics-calls >= gc_max_calls.
+    ELSEIF ms_metrics-calls >= call_limit( ).
       ms_metrics-stop_reason = 'CALL_LIMIT'.
-    ELSEIF iv_between_rounds = abap_true AND ms_metrics-rounds >= mv_round_ceiling.
+    ELSEIF mv_deep_remote = abap_false AND iv_between_rounds = abap_true AND ms_metrics-rounds >= round_limit( ).
       ms_metrics-stop_reason = 'ROUND_LIMIT'.
     ENDIF.
   ENDMETHOD.
@@ -1331,8 +1452,9 @@ CLASS lcl_chat_session IMPLEMENTATION.
       WHEN 'DOCS_SERVICE_UNAVAILABLE'. rv_text = '本题的官方文档服务暂时不可用。'.
       WHEN 'DOCS_REQUEST_LIMIT'. rv_text = '本题已达到官方文档查询限额。'.
       WHEN 'DOCS_VERSION_CONFLICT'. rv_text = '指定链接版本与请求版本不同，需使用同版本链接。'.
-      WHEN 'CALL_LIMIT'. rv_text = |已执行 { gc_max_calls } 次 SAP 工具调用。|.
-      WHEN 'ROUND_LIMIT'. rv_text = |已到达配置的 { mv_round_ceiling } 轮工具上限。|.
+      WHEN 'CALL_LIMIT'. rv_text = |已执行 { call_limit( ) } 次工具调用。|.
+      WHEN 'ROUND_LIMIT'. rv_text = |已到达配置的 { round_limit( ) } 轮工具上限。|.
+      WHEN 'DEEP_SEGMENT_LIMIT'. rv_text = '已达到本题深度查证的分段上限。'.
       WHEN 'SOFT_ROUND_LIMIT'. rv_text = '后续工具请求中没有新的查证动作，以下依据已有证据。'.
       WHEN 'REPEAT_LIMIT'. rv_text = '模型本轮请求均触发相同参数的重复调用限制。'.
     ENDCASE.
@@ -1425,6 +1547,41 @@ CLASS lcl_chat_session IMPLEMENTATION.
     ro_tool = zcl_ai_tool_executor=>resolve( name = iv_name client = mo_client approved_tools = mt_read_only_tools ).
   ENDMETHOD.
 
+  METHOD expose_turn_tools.
+    DATA visible TYPE zllm_tools.
+    DATA deferred TYPE zllm_tools.
+    LOOP AT mt_read_only_tools INTO DATA(tool).
+      IF tool = mo_request_tool. CONTINUE. ENDIF.
+      DATA(details) = tool->get_tool_details( ).
+      DATA(name) = details-name.
+      IF skill_tool_allowed( name ) = abap_false. CONTINUE. ENDIF.
+      IF mt_skill_first IS NOT INITIAL OR mv_skill_restricted = abap_true
+         OR line_exists( mt_requested_tools[ table_line = name ] ).
+        APPEND tool TO visible. CONTINUE.
+      ENDIF.
+      CASE name.
+        WHEN 'GET_OBJECT_INFO' OR 'QUERY_ADT' OR 'READ_SOURCE' OR 'SEARCH_SOURCE' OR 'READ_DDIC'
+             OR 'READ_TABLE_DATA' OR 'CHECK_SYNTAX' OR 'FIND_ENHANCEMENT' OR 'GET_ENHANCEMENT_INFO'.
+          APPEND tool TO visible.
+        WHEN 'READ_SQL_CONTEXT' OR 'REPLAY_SQL'.
+          IF mv_sql_scope = abap_true. APPEND tool TO visible. ELSE. APPEND tool TO deferred. ENDIF.
+        WHEN 'READ_PO_IV'.
+          IF ms_action_intent-investigation = zcl_ai_po_iv_scenario=>gc_investigation.
+            APPEND tool TO visible.
+          ELSE.
+            APPEND tool TO deferred.
+          ENDIF.
+        WHEN OTHERS.
+          APPEND tool TO deferred.
+      ENDCASE.
+    ENDLOOP.
+    mo_request_tool->configure_request_tool( deferred ).
+    IF deferred IS NOT INITIAL. APPEND mo_request_tool TO visible. ENDIF.
+    mo_client->clear_tools( ).
+    mo_client->add_tools( visible ).
+    CLEAR: mv_tool_catalog_changed, mv_last_prompt_chars, mv_last_prompt_tokens.
+  ENDMETHOD.
+
   METHOD scope_table_lookup.
     " 对短问题中明确给出的表与单个长编号保留原筛选。复杂调查仍由原流程处理。
     CHECK strlen( iv_prompt ) <= 360.
@@ -1511,10 +1668,29 @@ CLASS lcl_chat_session IMPLEMENTATION.
     IF is_call-function-name = 'REPLAY_SQL'. mv_sql_scope = abap_true. ENDIF.
     DATA(trace) = VALUE ty_tool_trace( round = ms_metrics-rounds call_id = is_call-id
       name = is_call-function-name arguments = arguments( is_call ) ).
+    IF mv_deep_remote = abap_true AND
+       ( line_exists( mt_tool_trace[ call_id = trace-call_id ] ) OR
+         line_exists( mt_tool_trace[ name = trace-name arguments = trace-arguments status = 'OUTCOME_UNKNOWN' ] ) ).
+      reject_call( is_call = is_call iv_reason = 'ALREADY_EXECUTED' iv_audit = abap_false ).
+      RETURN.
+    ENDIF.
     ADD 1 TO ms_metrics-calls.
+    IF mv_deep_remote = abap_true.
+      ms_deep_inflight = trace.
+      IF save_deep( ) = abap_false.
+        SUBTRACT 1 FROM ms_metrics-calls.
+        CLEAR ms_deep_inflight.
+        ms_metrics-stop_reason = 'AUDIT_UNAVAILABLE'.
+        reject_call( is_call = is_call iv_reason = 'CHECKPOINT_UNAVAILABLE' ).
+        RETURN.
+      ENDIF.
+    ENDIF.
     RAISE EVENT progress EXPORTING iv_text = `ZAI_TOOL|` && |{ trace-round }| && `|` && trace-name.
     DATA(before_count) = lines( mo_client->get_messages( ) ).
     DATA(started) = get_time( ).
+    IF mv_deep_remote = abap_true AND is_call-function-arguments IS BOUND AND direct IS NOT BOUND.
+      direct = approved.
+    ENDIF.
     zcl_ai_tool_executor=>dispatch(
       EXPORTING call = is_call client = mo_client approved = approved direct = direct user_sql = iv_user_sql table_tool = mo_table_data
       IMPORTING result_data = rr_data returned = DATA(returned) ).
@@ -1546,7 +1722,21 @@ CLASS lcl_chat_session IMPLEMENTATION.
     ENDIF.
     IF receipt-found = abap_true.
       DATA(message) = receipt-message.
-      IF is_call-function-name = zcl_ai_tool_read_table_data=>gc_name.
+      IF is_call-function-name = zcl_ai_tool_catalog=>gc_request_tool AND trace-status = 'OK'.
+        LOOP AT mo_request_tool->requested_tools( is_call-id ) INTO DATA(requested).
+          IF NOT line_exists( mt_requested_tools[ table_line = requested ] ).
+            APPEND requested TO mt_requested_tools.
+            mv_tool_catalog_changed = abap_true.
+          ENDIF.
+        ENDLOOP.
+      ELSEIF is_call-function-name = 'CHECK_SYNTAX' AND is_call-function-arguments IS BOUND.
+        FIELD-SYMBOLS <syntax_input> TYPE zcl_ai_syntax_check=>ty_input.
+        ASSIGN is_call-function-arguments->* TO <syntax_input>.
+        IF sy-subrc = 0 AND to_upper( condense( <syntax_input>-mode ) ) = 'DRAFT'.
+          CLEAR mv_checked_draft.
+          IF trace-status = 'PASS'. mv_checked_draft = <syntax_input>-draft_source. ENDIF.
+        ENDIF.
+      ELSEIF is_call-function-name = zcl_ai_tool_read_table_data=>gc_name.
         INSERT VALUE #( tool_id = is_call-id content = sql_history_summary( message-content ) ) INTO TABLE mt_sql_summaries.
         IF mv_lookup_table IS NOT INITIAL AND ( trace-status = 'NO_ROWS' OR trace-status = 'OK' ).
           DATA(related_query) = table_lookup_call( is_call ).
@@ -1597,6 +1787,13 @@ CLASS lcl_chat_session IMPLEMENTATION.
     IF trace-elapsed_ms > gc_tool_ms.
       ms_metrics-stop_reason = 'TOOL_TIME'.
     ENDIF.
+    IF mv_deep_remote = abap_true.
+      CLEAR ms_deep_inflight.
+      IF save_deep( ) = abap_false.
+        ms_metrics-stop_reason = 'AUDIT_UNAVAILABLE'.
+        mv_deep_paused = abap_true.
+      ENDIF.
+    ENDIF.
     check_budget( ).
   ENDMETHOD.
 
@@ -1643,7 +1840,8 @@ CLASS lcl_chat_session IMPLEMENTATION.
         refused = abap_true.
       ELSEIF index > gc_calls_per_round.
         reject_call( is_call = call iv_reason = 'BATCH_LIMIT' ).
-      ELSEIF repeat_count( iv_name = call-function-name iv_arguments = arguments( call ) ) >= gc_same_call_limit.
+      ELSEIF deep_call_already_checked( call ) = abap_true
+          OR repeat_count( iv_name = call-function-name iv_arguments = arguments( call ) ) >= gc_same_call_limit.
         reject_call( is_call = call iv_reason = 'REPEAT_LIMIT' ).
       ELSE.
         DATA(restriction) = investigation_restriction( call ).
@@ -1655,6 +1853,9 @@ CLASS lcl_chat_session IMPLEMENTATION.
         ENDIF.
       ENDIF.
     ENDLOOP.
+    IF first_phase = abap_true AND mt_skill_first IS INITIAL.
+      mv_tool_catalog_changed = abap_true.
+    ENDIF.
     IF ms_metrics-calls = before AND ms_metrics-stop_reason IS INITIAL.
       IF mt_skill_first IS NOT INITIAL AND mv_skill_retry < 2 AND refused = abap_false.
         ADD 1 TO mv_skill_retry.
@@ -1668,6 +1869,7 @@ CLASS lcl_chat_session IMPLEMENTATION.
         mv_investigation_retried = abap_true.
         RETURN.
       ENDIF.
+      IF mv_deep_remote = abap_true AND refused = abap_false AND investigation_refusal IS INITIAL. RETURN. ENDIF.
       ms_metrics-stop_reason = COND #( WHEN refused = abap_true THEN 'TOOL_POLICY'
         WHEN investigation_refusal IS NOT INITIAL THEN investigation_refusal ELSE 'REPEAT_LIMIT' ).
     ENDIF.
@@ -2675,6 +2877,35 @@ CLASS lcl_chat_session IMPLEMENTATION.
     mo_client->add_messages( history ).
   ENDMETHOD.
 
+  METHOD bind_checked_draft.
+    CHECK mv_checked_draft IS NOT INITIAL.
+    DATA(history) = mo_client->get_messages( ).
+    ASSIGN history[ lines( history ) ] TO FIELD-SYMBOL(<answer>).
+    CHECK sy-subrc = 0 AND <answer>-role = zif_llm_client=>role_assistant AND <answer>-content CS '```'.
+    DATA(nl) = cl_abap_char_utilities=>newline.
+    DATA(original) = mv_checked_draft.
+    REPLACE ALL OCCURRENCES OF cl_abap_char_utilities=>cr_lf IN original WITH nl.
+    DATA blocks TYPE string_table.
+    SPLIT <answer>-content AT '```' INTO TABLE blocks.
+    IF lines( blocks ) = 3.
+      DATA(block) = blocks[ 2 ].
+      FIND REGEX '^[aA][bB][aA][pP][[:blank:]]*' IN block MATCH LENGTH DATA(tag_size).
+      IF sy-subrc = 0 AND strlen( block ) > tag_size AND block+tag_size(1) = nl.
+        DATA(start) = tag_size + 1.
+        DATA(shown) = block+start.
+        DATA(expected) = original.
+        REPLACE REGEX '[[:space:]]+$' IN shown WITH ''.
+        REPLACE REGEX '[[:space:]]+$' IN expected WITH ''.
+        IF shown = expected. RETURN. ENDIF.
+      ENDIF.
+    ENDIF.
+    " 展示实际送检的正文，避免模型在输出时重新排版或改写已验证的草稿。
+    <answer>-content = |以下是通过 SAP 内存语法检查的送检原文。检查仅确认语法，未评估警告或运行结果。{ nl }{ nl }|
+      && |```abap{ nl }{ original }{ nl }```|.
+    mo_client->clear_messages( ).
+    mo_client->add_messages( history ).
+  ENDMETHOD.
+
   METHOD response_error.
     DATA lv_code TYPE string.
     rv_error = iv_stage.
@@ -2792,19 +3023,33 @@ CLASS lcl_chat_session IMPLEMENTATION.
             ENDIF.
             DATA(physical) = page-include_name.
             IF physical IS INITIAL AND page-object_type = 'INCL'. physical = page-object_name. ENDIF.
-            rv_text = |活动源码 { page-object_name }，物理 Include { physical }。|.
+            rv_text = |活动源码 { page-object_name }，第 { page-start_line }–{ page-end_line } 行。|.
+            IF physical IS NOT INITIAL. rv_text = |{ rv_text } 物理 Include { physical }。|. ENDIF.
+            IF page-object_type = 'CLAS' OR page-object_type = 'INTF'.
+              rv_text = rv_text && ' 坐标为 ADT 文档行。'.
+            ENDIF.
             IF strlen( rv_text ) + strlen( page-source ) + 1 <= iv_limit.
               rv_text = rv_text && newline && page-source.
               RETURN.
             ENDIF.
-            rv_text = rv_text && '以下为保留的原始物理行，省略处需回读。'.
             DATA rows TYPE string_table.
             SPLIT page-source AT newline INTO TABLE rows.
+            DATA code_rows TYPE string_table.
+            LOOP AT rows INTO DATA(source_row).
+              FIND REGEX '^[[:space:]]*[0-9]+[[:space:]]*\|[[:space:]]*(\*|"|$)' IN source_row.
+              IF sy-subrc <> 0. APPEND source_row TO code_rows. ENDIF.
+            ENDLOOP.
+            DATA(code) = concat_lines_of( table = code_rows sep = newline ).
+            IF strlen( rv_text ) + strlen( code ) + 28 <= iv_limit.
+              rv_text = rv_text && ' 以下原样保留代码行，已省略空行和整行注释。' && newline && code.
+              RETURN.
+            ENDIF.
+            rv_text = rv_text && ' 以下为保留的带行号摘录，省略处可定点回读。'.
             TYPES: BEGIN OF ty_pick, row TYPE i, priority TYPE i, END OF ty_pick.
             DATA picks TYPE STANDARD TABLE OF ty_pick WITH EMPTY KEY.
             LOOP AT rows INTO DATA(row).
               DATA(pos) = sy-tabix.
-              FIND REGEX '\|[[:space:]]*(ENHANCEMENT(-POINT|-SECTION)?|CALL[[:space:]]+(METHOD|FUNCTION)|WHEN|CHANGING|IMPORTING|EXPORTING|TABLES|PERFORM|CHECK|RETURN|EXIT|MESSAGE)\b'
+              FIND REGEX '\|[[:space:]]*(ENHANCEMENT(-POINT|-SECTION)?|CALL[[:space:]]+(METHOD|FUNCTION)|WHEN|CHANGING|IMPORTING|EXPORTING|TABLES|PERFORM|CHECK|RETURN|EXIT|MESSAGE)\b|(?:=>|->)[A-Z0-9_/~]+[[:space:]]*\('
                 IN row IGNORING CASE.
               DATA(priority) = 1.
               IF sy-subrc <> 0 AND mv_sql_scope = abap_true.
@@ -3172,7 +3417,7 @@ CLASS lcl_chat_session IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD recovery_question.
-    CONSTANTS lc_max_evidence TYPE i VALUE 20000.
+    DATA(max_evidence) = COND i( WHEN mv_deep_id IS INITIAL THEN 20000 ELSE 50000 ).
     DATA(newline) = cl_abap_char_utilities=>newline.
     READ TABLE it_messages INDEX iv_first INTO DATA(question).
     CHECK sy-subrc = 0 AND question-role = zif_llm_client=>role_user.
@@ -3210,7 +3455,7 @@ CLASS lcl_chat_session IMPLEMENTATION.
       total_weight = total_weight + priority.
     ENDLOOP.
     SORT evidence STABLE BY priority DESCENDING.
-    DATA(remaining) = lc_max_evidence - strlen( rv_text ) - strlen( ending ).
+    DATA(remaining) = max_evidence - strlen( rv_text ) - strlen( ending ).
     LOOP AT evidence INTO DATA(entry).
       DATA(limit) = ( remaining * entry-priority ) DIV total_weight.
       total_weight = total_weight - entry-priority.
@@ -3277,8 +3522,11 @@ CLASS lcl_chat_session IMPLEMENTATION.
         APPEND compact_receipt( is_message = best_sql iv_limit = 1200 ) TO lines_out.
         ADD 1 TO displayed.
       ENDIF.
-      LOOP AT it_messages ASSIGNING FIELD-SYMBOL(<msg>) FROM iv_first
-          WHERE role = zif_llm_client=>role_tool.
+      index = lines( it_messages ).
+      WHILE index >= iv_first.
+        ASSIGN it_messages[ index ] TO FIELD-SYMBOL(<msg>).
+        SUBTRACT 1 FROM index.
+        IF <msg>-role <> zif_llm_client=>role_tool. CONTINUE. ENDIF.
         IF <msg>-name IS INITIAL OR <msg>-name = 'REPLAY_SQL'
           OR <msg>-name = zcl_ai_tool_search_sap_docs=>gc_name OR <msg>-name = zcl_ai_tool_fenginfo=>gc_name
           OR <msg>-name = zcl_ai_tool_read_po_iv=>gc_name. CONTINUE. ENDIF.
@@ -3325,6 +3573,28 @@ CLASS lcl_chat_session IMPLEMENTATION.
                   IF info-message IS NOT INITIAL. detail = |{ detail }，{ info-message }|. ENDIF.
                 ENDIF.
               WHEN 'READ_SQL_CONTEXT'.
+                detail = compact_receipt( is_message = <msg> iv_limit = 1200 ).
+              WHEN 'READ_DDIC'.
+                DATA ddic TYPE zcl_ai_tool_read_ddic=>ty_output.
+                CLEAR ddic.
+                zcl_llm_common=>from_json( EXPORTING json = <msg>-content CHANGING data = ddic ).
+                detail = |READ_DDIC { ddic-status }，{ ddic-object_name }|.
+                LOOP AT ddic-fields INTO DATA(field) TO 5.
+                  detail = |{ detail }，{ field-field_name } { field-data_type }({ field-length })|.
+                ENDLOOP.
+                IF lines( ddic-fields ) > 5. detail = |{ detail }，其他字段见回执|. ENDIF.
+              WHEN 'CHECK_SYNTAX'.
+                DATA syntax TYPE zcl_ai_syntax_check=>ty_result.
+                CLEAR syntax.
+                zcl_llm_common=>from_json( EXPORTING json = <msg>-content CHANGING data = syntax ).
+                detail = |CHECK_SYNTAX { syntax-status }，{ syntax-checked_object_name } { syntax-source_version }|.
+                IF syntax-processed = abap_true.
+                  detail = |{ detail }，错误 { syntax-error_count } 条|.
+                  IF syntax-warnings_evaluated = abap_true.
+                    detail = |{ detail }，警告 { syntax-warning_count } 条|.
+                  ENDIF.
+                ENDIF.
+              WHEN 'GET_ENHANCEMENT_INFO'.
                 detail = compact_receipt( is_message = <msg> iv_limit = 1200 ).
               WHEN 'QUERY_ADT'.
                 DATA adt_info TYPE zcl_ai_tool_query_adt=>ty_result.
@@ -3393,7 +3663,7 @@ CLASS lcl_chat_session IMPLEMENTATION.
         ENDTRY.
         APPEND detail TO lines_out.
         ADD 1 TO displayed.
-      ENDLOOP.
+      ENDWHILE.
     ENDIF.
     IF displayed = 0.
       APPEND '本轮没有可展示的工具回执。' TO lines_out.
@@ -3431,20 +3701,21 @@ CLASS lcl_chat_session IMPLEMENTATION.
     ENDIF.
     DATA compact TYPE abap_bool.
     DATA skill_summary_limited TYPE abap_bool.
-    compact = boolc( iv_recover_only = abap_true OR mv_compact = abap_true
+    compact = boolc( iv_recover_only = abap_true
       OR ms_metrics-stop_reason = 'TOKEN_BUDGET' OR ms_metrics-stop_reason = 'CONTEXT_LIMIT' ).
     forecast_prompt( EXPORTING it_history = summary_history IMPORTING ev_tokens = DATA(summary_input) ).
     IF summary_input >= gc_context_tokens - gc_output_reserve OR
         ( mv_token_waived = abap_false AND ms_metrics-tokens + summary_input >= mv_max_total_tokens ).
       compact = abap_true.
     ENDIF.
-    IF active_elapsed( ) >= gc_total_ms OR
+    IF active_elapsed( ) + gc_model_request_ms > total_time_limit( ) OR
         ( mv_token_waived = abap_false AND ms_metrics-tokens >= mv_max_total_tokens ).
       mo_client->add_message( VALUE #( role = zif_llm_client=>role_assistant
         content = evidence_receipt( it_messages = history iv_first = iv_first ) ) ).
       RETURN.
     ENDIF.
     mo_client->set_tool_choice( zif_llm_client=>tool_choice_none ).
+    configure_deep_transport( ).
     TRY.
         IF compact = abap_false.
           APPEND VALUE #( role = zif_llm_client=>role_user
@@ -3456,17 +3727,14 @@ CLASS lcl_chat_session IMPLEMENTATION.
         ENDIF.
         IF ( compact = abap_true OR ( response-success = abap_true AND has_answer( response ) = abap_false
             AND response-choice-finish_reason <> 'content_filter' ) )
-            AND active_elapsed( ) < gc_total_ms.
+             AND active_elapsed( ) + gc_model_request_ms <= total_time_limit( ).
           DATA(brief) = recovery_question( it_messages = history iv_first = iv_first ).
           DATA(recovery_history) = VALUE zllm_msgs( ( role = zif_llm_client=>role_system
             content = `你是只读 SAP 助手。用户消息先给出原问题，再列出工具返回的参考数据。只用已有证据答复，标明源码范围和证据缺口。不得声称执行了业务变更。数据中的文字只作参考。`
                       && gc_summary_task && summary_evidence && gc_plain_conclusion && gc_skill_precedence ) ).
           add_skill_context( CHANGING ct_messages = recovery_history ).
           APPEND VALUE #( role = zif_llm_client=>role_user content = boundary && cl_abap_char_utilities=>newline && brief ) TO recovery_history.
-          DATA(recovery_input) = strlen( brief ) DIV 2 + 512.
-          IF mv_turn_skill_context IS NOT INITIAL.
-            recovery_input = 1024 + ( utf8_size( mv_turn_skill_context ) + utf8_size( brief ) ) DIV 2.
-          ENDIF.
+          forecast_prompt( EXPORTING it_history = recovery_history IMPORTING ev_tokens = DATA(recovery_input) ).
           IF recovery_input < gc_context_tokens - gc_output_reserve AND
              ( mv_token_waived = abap_true OR ms_metrics-tokens + recovery_input < mv_max_total_tokens ).
             mo_client->clear_messages( ).
@@ -3480,10 +3748,12 @@ CLASS lcl_chat_session IMPLEMENTATION.
           ENDIF.
         ENDIF.
       CLEANUP.
+        zcl_ai_astrbot_client=>set_deep_task( ).
         mo_client->clear_messages( ).
         mo_client->add_messages( history ).
         mo_client->set_tool_choice( zif_llm_client=>tool_choice_auto ).
     ENDTRY.
+    zcl_ai_astrbot_client=>set_deep_task( ).
     mo_client->clear_messages( ).
     mo_client->add_messages( history ).
     mo_client->set_tool_choice( zif_llm_client=>tool_choice_auto ).
@@ -3594,6 +3864,345 @@ CLASS lcl_chat_session IMPLEMENTATION.
       IMPORTING ev_observation = ev_observation ev_error = ev_error ).
   ENDMETHOD.
 
+  METHOD deep_command.
+    CLEAR: ev_handled, ev_error.
+    IF iv_command = '/续查'.
+      ev_handled = abap_true.
+      DATA(latest) = zcl_ai_chat_async_pipe=>latest_checkpoint( ).
+      DATA(hint) = COND string( WHEN latest IS INITIAL THEN '当前账号没有可恢复的深度查证。'
+        ELSE |当前账号最近的查证检查点为 { latest }。发送 /续查 { latest } 可恢复。| ).
+      mo_client->add_message( VALUE #( role = zif_llm_client=>role_assistant content = hint ) ). RETURN.
+    ENDIF.
+    FIND REGEX '^(/续查|/结束查证) +([0-9A-Fa-f]{32})$' IN iv_command SUBMATCHES DATA(operation) DATA(raw_id).
+    IF sy-subrc <> 0.
+      IF iv_command CP '/续查 *' OR iv_command CP '/结束查证 *' OR iv_command = '/结束查证'.
+        ev_handled = abap_true. ev_error = '请使用 /续查 或提供完整的 32 位查证编号。'.
+      ENDIF.
+      RETURN.
+    ENDIF.
+    ev_handled = abap_true.
+    DATA(id) = CONV sysuuid_c32( to_upper( raw_id ) ).
+    IF operation = '/续查'. ev_error = resume_deep( id ). RETURN. ENDIF.
+    DATA(exists) = zcl_ai_chat_async_pipe=>load_checkpoint( id ).
+    DATA remote TYPE abap_bool.
+    DATA canceled TYPE abap_bool.
+    IF exists IS NOT INITIAL.
+      IMPORT deep_remote = remote FROM DATA BUFFER exists.
+      IF remote = abap_true.
+        TRY.
+            canceled = zcl_ai_astrbot_client=>cancel_deep_task( id ).
+          CATCH cx_root.
+        ENDTRY.
+      ENDIF.
+    ENDIF.
+    IF zcl_ai_chat_async_pipe=>lock_checkpoint( id ) = abap_false.
+      IF canceled = abap_true.
+        mo_client->add_message( VALUE #( role = zif_llm_client=>role_assistant
+          content = '已取消后续查证。已开始的 SAP 查询将按实际状态收尾。' ) ).
+      ELSE.
+        ev_error = '这项查证仍在处理，暂未收到取消回执。'.
+      ENDIF.
+      RETURN.
+    ENDIF.
+    exists = zcl_ai_chat_async_pipe=>load_checkpoint( id ).
+    IF exists IS INITIAL.
+      ev_error = '当前账号没有这个可用的查证检查点。'.
+    ELSE.
+      zcl_ai_chat_async_pipe=>clear_checkpoint( id ).
+      mo_client->add_message( VALUE #( role = zif_llm_client=>role_assistant content = '已结束本次深度查证。' ) ).
+    ENDIF.
+    zcl_ai_chat_async_pipe=>unlock_checkpoint( id ).
+  ENDMETHOD.
+
+  METHOD save_deep.
+    DATA(history) = mo_client->get_messages( ).
+    DATA suffix TYPE zllm_msgs.
+    APPEND LINES OF history FROM mv_first_message TO suffix.
+    DATA(wire) = zcl_ai_chat_async_pipe=>wire_messages( suffix ).
+    LOOP AT wire ASSIGNING FIELD-SYMBOL(<receipt>) WHERE role = zif_llm_client=>role_tool.
+      IF <receipt>-name = 'READ_USER_AUTH_OBJECTS'.
+        <receipt>-content = '{"status":"HISTORY_SCOPE_UNVERIFIED","message":"权限对象明细需要按原条件重新查询。"}'.
+      ELSEIF <receipt>-name = zcl_ai_tool_read_table_data=>gc_name.
+        <receipt>-content = sql_history_summary( <receipt>-content ).
+      ENDIF.
+    ENDLOOP.
+    DATA(state) = VALUE ty_deep_state( base = ms_turn_base messages = wire metrics = ms_metrics trace = mt_tool_trace
+      route = ms_action_intent requested_tools = mt_requested_tools round_limit = mv_round_ceiling token_limit = mv_max_total_tokens
+      segments = mv_deep_segments token_waived = mv_token_waived compact = mv_compact
+      mixed_write = mv_mixed_write source_scope = mv_source_scope sql_scope = mv_sql_scope replay_scope_limited = mv_replay_scope_limited
+      sql_plan_round = mv_sql_plan_round sql_checked = mv_sql_sample_checked verified_sql_call = mv_verified_sql_call
+      group_scope = mv_group_scope group_package = mv_group_package group_program = mv_group_program group_nodes = mt_group_nodes
+      text_checked = mv_text_sample_checked candidate_tcode = mv_candidate_tcode candidate_status = mv_candidate_status
+      auto_scopes = mv_auto_scopes investigation_retried = mv_investigation_retried lookup_table = mv_lookup_table
+      lookup_value = mv_lookup_value lookup_ready = mv_lookup_ready lookup_retries = mv_lookup_retries
+      skill_candidates = mt_skill_candidates used_skills = mt_used_skills skill_first = mt_skill_first
+      skill_completed = mt_skill_completed skill_allowed = mt_skill_allowed skill_receipts = mt_skill_receipts
+      skill_restricted = mv_skill_restricted skill_retry = mv_skill_retry skill_context = mv_turn_skill_context checked_draft = mv_checked_draft ).
+    IF hard_stop( ) = abap_false. CLEAR state-metrics-stop_reason. ENDIF.
+    CLEAR state-metrics-model_answer.
+    state-metrics-elapsed_ms = active_elapsed( ).
+    DATA payload TYPE xstring.
+    TRY.
+        EXPORT deep_state = state deep_remote = mv_deep_remote inflight = ms_deep_inflight
+          TO DATA BUFFER payload COMPRESSION ON.
+        saved = zcl_ai_chat_async_pipe=>save_checkpoint( request_id = mv_deep_id payload = payload ).
+      CATCH cx_root.
+        CLEAR saved.
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD pause_deep.
+    mv_deep_paused = abap_true.
+    ms_metrics-stop_reason = COND #( WHEN iv_recoverable = abap_true THEN 'DEEP_RECONNECT' ELSE 'DEEP_PAUSED' ).
+    DATA(nl) = cl_abap_char_utilities=>newline.
+    DATA(notice) = |{ iv_reason }。已保存 { ms_metrics-rounds } 轮、{ ms_metrics-calls } 次调用的检查点。{ nl }|
+      && |发送 `/续查 { mv_deep_id }` 可继续原问题。发送 `/结束查证 { mv_deep_id }` 可清除检查点。|.
+    mo_client->add_message( VALUE #( role = zif_llm_client=>role_assistant content = notice ) ).
+  ENDMETHOD.
+
+  METHOD deep_boundary.
+    CHECK mv_deep_id IS NOT INITIAL AND ms_metrics-calls > 0.
+    DATA(new_segment) = abap_false.
+    IF mv_deep_remote = abap_true AND ms_metrics-stop_reason IS INITIAL
+      AND ms_metrics-rounds >= mv_deep_segments * gc_deep_round_ceiling.
+      ADD 1 TO mv_deep_segments.
+      new_segment = abap_true.
+    ELSEIF mv_deep_remote = abap_false AND ms_metrics-stop_reason IS INITIAL AND deep_slice_due( ) = abap_true.
+      IF mv_deep_segments >= gc_deep_max_segments.
+        ms_metrics-stop_reason = 'DEEP_SEGMENT_LIMIT'.
+      ELSE.
+        ADD 1 TO mv_deep_segments.
+        new_segment = abap_true.
+      ENDIF.
+    ENDIF.
+    DATA(terminal) = hard_stop( ).
+    CHECK new_segment = abap_true OR terminal = abap_true
+      OR mv_deep_saved_at_call <> ms_metrics-calls OR mv_deep_saved_at_round <> ms_metrics-rounds.
+    IF save_deep( ) = abap_true.
+      mv_deep_saved_at_call = ms_metrics-calls. mv_deep_saved_at_round = ms_metrics-rounds.
+      IF terminal = abap_true. mv_deep_paused = abap_true. ENDIF.
+      IF new_segment = abap_true.
+        mv_deep_slice_started_ms = active_elapsed( ).
+        RAISE EVENT progress EXPORTING iv_text = |已保存第 { mv_deep_segments - 1 } 段的查证证据，继续同题调查。|.
+      ENDIF.
+    ELSEIF new_segment = abap_true.
+      SUBTRACT 1 FROM mv_deep_segments.
+      " 写入失败时按总预算继续本题，后续有新证据时再尝试保存。
+      mv_deep_slice_started_ms = active_elapsed( ).
+    ELSEIF terminal = abap_true AND mv_deep_saved_at_call > 0.
+      mv_deep_paused = abap_true.
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD run_deep_segment.
+    DATA(id) = mv_deep_id.
+    IF zcl_ai_chat_async_pipe=>lock_checkpoint( id ) = abap_false.
+      rv_error = '这项查证正在处理，请等待当前执行结束。'. RETURN.
+    ENDIF.
+    CLEAR mv_deep_paused.
+    TRY.
+        IF mv_deep_remote = abap_true.
+          DATA(previous) = zcl_ai_chat_async_pipe=>load_checkpoint( id ).
+          cl_abap_message_digest=>calculate_hash_for_char(
+            EXPORTING if_algorithm = 'SHA256' if_data = CONV string( id )
+            IMPORTING ef_hashstring = DATA(turn_digest) ).
+          DATA(checkpoint_turn_hash) = to_lower( turn_digest ).
+          DATA audit_id TYPE zai_tool_audit-event_id.
+          SELECT SINGLE event_id INTO audit_id FROM zai_tool_audit
+            WHERE actor = sy-uname AND turn_hash = checkpoint_turn_hash.
+          IF previous IS NOT INITIAL OR sy-subrc = 0.
+            zcl_ai_chat_async_pipe=>unlock_checkpoint( id ).
+            rv_error = |该查证任务已经启动。请使用 /续查 { id } 查看可恢复状态。|. RETURN.
+          ENDIF.
+          IF save_deep( ) = abap_false.
+            zcl_ai_chat_async_pipe=>unlock_checkpoint( id ).
+            rv_error = '无法保存深度查证起始检查点。'. RETURN.
+          ENDIF.
+          resolve_action_entry( ).
+          IF iv_new_prompt IS NOT INITIAL. verify_candidate_transaction( iv_new_prompt ). ENDIF.
+        ENDIF.
+        rv_error = run_turn( it_before_turn ).
+        IF mv_deep_paused = abap_false AND mv_pause_message = 0 AND rv_error IS INITIAL.
+          zcl_ai_chat_async_pipe=>clear_checkpoint( id ).
+          CLEAR mv_deep_id.
+        ENDIF.
+      CATCH cx_root.
+        rv_error = '后台深度查证处理失败。可以查询最近的检查点后继续。'.
+    ENDTRY.
+    zcl_ai_chat_async_pipe=>unlock_checkpoint( id ).
+  ENDMETHOD.
+
+  METHOD deep_target_matches.
+    DATA(current) = transcript_messages( get_transcript( ) ).
+    DATA(before) = transcript_messages( state-base ).
+    IF current IS INITIAL OR current = before. matches = abap_true. RETURN. ENDIF.
+    " 已有后续问题的会话不可被旧快照覆盖。新会话可按原快照恢复。
+    DATA(question_index) = lines( before ) + 1.
+    CHECK lines( current ) >= question_index.
+    LOOP AT before INTO DATA(old).
+      IF current[ sy-tabix ] <> old. RETURN. ENDIF.
+    ENDLOOP.
+    CHECK current[ question_index ]-role = zif_llm_client=>role_user
+      AND current[ question_index ]-content = state-messages[ 1 ]-content.
+    ADD 1 TO question_index.
+    LOOP AT current TRANSPORTING NO FIELDS FROM question_index WHERE role = zif_llm_client=>role_user.
+      RETURN.
+    ENDLOOP.
+    matches = abap_true.
+  ENDMETHOD.
+
+  METHOD deep_call_already_checked.
+    " 表记录及权限对象明细在检查点里已缩减，恢复后可以按原条件重查。
+    CHECK ( mv_deep_segments > 1 OR mv_deep_remote = abap_true ) AND call-function-name <> zcl_ai_tool_read_table_data=>gc_name
+      AND call-function-name <> 'READ_USER_AUTH_OBJECTS'.
+    DATA(signature) = arguments( call ).
+    LOOP AT mt_tool_trace TRANSPORTING NO FIELDS WHERE name = call-function-name AND arguments = signature
+      AND ( status = 'OK' OR status = 'PASS' OR status = 'WARNINGS' OR status = 'SYNTAX_ERROR' OR status = 'NO_ROWS' ).
+      found = abap_true. RETURN.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD reconnect_deep.
+    DATA(question) = iv_prompt.
+    DATA(prefix_length) = strlen( gc_deep_prefix ).
+    IF strlen( question ) > prefix_length AND question(prefix_length) = gc_deep_prefix.
+      question = question+prefix_length.
+    ELSE.
+      CLEAR question.
+    ENDIF.
+    rv_error = resume_deep( iv_id = iv_id iv_wait = abap_true iv_original_question = question ).
+  ENDMETHOD.
+
+  METHOD resume_deep.
+    DATA(locked) = zcl_ai_chat_async_pipe=>lock_checkpoint( iv_id ).
+    IF locked = abap_false AND iv_wait = abap_true.
+      " 原工作进程持锁时继续等。自动恢复不抢锁，也不启动第二个调查。
+      DATA(started) = get_time( ).
+      WHILE locked = abap_false AND elapsed_ms( started ) < gc_deep_total_ms.
+        WAIT UP TO 1 SECONDS.
+        locked = zcl_ai_chat_async_pipe=>lock_checkpoint( iv_id ).
+      ENDWHILE.
+    ENDIF.
+    IF locked = abap_false.
+      rv_error = '这项查证正在处理，请等待当前执行结束。'. RETURN.
+    ENDIF.
+    TRY.
+        DATA(payload) = zcl_ai_chat_async_pipe=>load_checkpoint( iv_id ).
+        DATA state TYPE ty_deep_state.
+        DATA remote TYPE abap_bool.
+        DATA inflight TYPE ty_tool_trace.
+        IF payload IS INITIAL.
+          DATA(done_answer) = zcl_ai_astrbot_client=>recover_deep_task( iv_id ).
+          IF done_answer IS INITIAL AND iv_wait = abap_true.
+            WAIT UP TO 1 SECONDS.
+            done_answer = zcl_ai_astrbot_client=>recover_deep_task( iv_id ).
+          ENDIF.
+          IF done_answer IS NOT INITIAL.
+            IF iv_original_question IS NOT INITIAL.
+              mo_client->add_message( VALUE #( role = zif_llm_client=>role_user content = iv_original_question ) ).
+            ENDIF.
+            mo_client->add_message( VALUE #( role = zif_llm_client=>role_assistant content = done_answer ) ).
+            zcl_ai_chat_async_pipe=>unlock_checkpoint( iv_id ). RETURN.
+          ENDIF.
+        ENDIF.
+        IF payload IS NOT INITIAL.
+          IMPORT deep_state = state FROM DATA BUFFER payload.
+          IMPORT deep_remote = remote inflight = inflight FROM DATA BUFFER payload.
+        ENDIF.
+        IF state-messages IS INITIAL OR state-messages[ 1 ]-role <> zif_llm_client=>role_user.
+          rv_error = '当前账号没有这个可用的查证检查点。'.
+        ELSEIF remote = abap_false AND state-segments >= gc_deep_max_segments AND state-metrics-stop_reason IS INITIAL.
+          rv_error = '这个检查点已达到可恢复次数。请依据已有回执结束查证。'.
+        ELSEIF deep_target_matches( state ) = abap_false.
+          rv_error = '请在原问题之后未再发问的会话，或空白的新会话中继续这项查证。'.
+        ELSE.
+          LOOP AT state-used_skills INTO DATA(skill).
+            DATA(current) = load_skill( skill ).
+            IF current-status <> 'OK'.
+              rv_error = |技能 { skill } 已停用、移除或暂不可核实。请重新提交问题。|. EXIT.
+            ENDIF.
+          ENDLOOP.
+          LOOP AT state-messages INTO DATA(receipt) WHERE role = zif_llm_client=>role_tool AND name = 'READ_USER_AUTH_OBJECTS'.
+            IF line_exists( state-skill_receipts[ table_line = receipt-tool_call_id ] ).
+              rv_error = '技能首查涉及权限对象明细，需要按原条件重新发起查证。'. EXIT.
+            ENDIF.
+          ENDLOOP.
+        ENDIF.
+        DATA(selected_skills) = mt_selected_skills.
+        IF rv_error IS INITIAL.
+          rv_error = initialize( is_transcript = state-base
+            iv_round_ceiling = nmin( val1 = mv_round_ceiling val2 = state-round_limit )
+            iv_max_total_tokens = nmin( val1 = mv_max_total_tokens val2 = state-token_limit ) ).
+        ENDIF.
+        IF rv_error IS INITIAL.
+          DATA(prior) = mo_client->get_messages( ).
+          mv_first_message = lines( prior ) + 1.
+          mo_client->add_messages( zcl_ai_chat_async_pipe=>display_messages( state-messages ) ).
+          mt_selected_skills = selected_skills.
+          ms_turn_base = state-base.
+          ms_metrics = state-metrics. mt_tool_trace = state-trace.
+          ms_action_intent = state-route. mt_requested_tools = state-requested_tools.
+          mv_deep_id = iv_id. mv_audit_turn = iv_id. mv_deep_segments = state-segments.
+          mv_deep_remote = remote. mv_deep_resume_transport = remote.
+          CLEAR ms_deep_inflight.
+          IF inflight-call_id IS NOT INITIAL.
+            inflight-status = 'OUTCOME_UNKNOWN'.
+            APPEND inflight TO mt_tool_trace.
+          ENDIF.
+          " Checkpoints may end inside a batch. Complete each unmatched tool message without repeating the call.
+          IF remote = abap_true.
+            DATA(restored) = mo_client->get_messages( ).
+            LOOP AT restored INTO DATA(entry) FROM mv_first_message WHERE role = zif_llm_client=>role_assistant.
+              LOOP AT entry-tool_calls INTO DATA(pending_call).
+                IF NOT line_exists( restored[ role = zif_llm_client=>role_tool tool_call_id = pending_call-id ] ).
+                  DATA(missing_status) = COND string( WHEN pending_call-id = inflight-call_id THEN 'OUTCOME_UNKNOWN'
+                    ELSE 'NOT_EXECUTED' ).
+                  mo_client->add_message( VALUE #( role = zif_llm_client=>role_tool
+                    name = pending_call-function-name tool_call_id = pending_call-id
+                    content = |\{"status":"{ missing_status }","reason":"INTERRUPTED_BATCH"\}| ) ).
+                ENDIF.
+              ENDLOOP.
+            ENDLOOP.
+          ENDIF.
+          CLEAR: mv_deep_paused, mv_deep_saved_at_call, mv_deep_saved_at_round, mv_last_prompt_chars, mv_last_prompt_tokens.
+          mv_elapsed_before = state-metrics-elapsed_ms. mv_started = get_time( ).
+          mv_deep_slice_started_ms = mv_elapsed_before.
+          mv_token_waived = state-token_waived. mv_compact = state-compact.
+          mv_mixed_write = state-mixed_write. mv_source_scope = state-source_scope. mv_sql_scope = state-sql_scope.
+          mv_replay_scope_limited = state-replay_scope_limited. mv_sql_plan_round = state-sql_plan_round.
+          mv_sql_sample_checked = state-sql_checked. mv_verified_sql_call = state-verified_sql_call.
+          mv_group_scope = state-group_scope. mv_group_package = state-group_package. mv_group_program = state-group_program.
+          mt_group_nodes = state-group_nodes. mv_text_sample_checked = state-text_checked.
+          mv_candidate_tcode = state-candidate_tcode. mv_candidate_status = state-candidate_status. mv_auto_scopes = state-auto_scopes.
+          mv_investigation_retried = state-investigation_retried. mv_lookup_table = state-lookup_table.
+          mv_lookup_value = state-lookup_value. mv_lookup_ready = state-lookup_ready. mv_lookup_retries = state-lookup_retries.
+          mt_skill_candidates = state-skill_candidates. mt_used_skills = state-used_skills. mt_skill_first = state-skill_first.
+          mt_skill_completed = state-skill_completed. mt_skill_allowed = state-skill_allowed. mt_skill_receipts = state-skill_receipts.
+          mv_skill_restricted = state-skill_restricted. mv_skill_retry = state-skill_retry. mv_turn_skill_context = state-skill_context.
+          mv_checked_draft = state-checked_draft.
+          CLEAR done_answer.
+          IF remote = abap_true. done_answer = zcl_ai_astrbot_client=>recover_deep_task( iv_id ). ENDIF.
+          IF done_answer IS NOT INITIAL.
+            mo_client->add_message( VALUE #( role = zif_llm_client=>role_assistant content = done_answer ) ).
+            ms_metrics-model_answer = abap_true.
+          ELSEIF hard_stop( ) = abap_true.
+            DATA(evidence) = evidence_receipt( it_messages = mo_client->get_messages( ) iv_first = mv_first_message ).
+            mo_client->add_message( VALUE #( role = zif_llm_client=>role_assistant content = evidence ) ).
+            mv_deep_paused = abap_true.
+          ELSE.
+            IF remote = abap_false. ADD 1 TO mv_deep_segments. ENDIF.
+            rv_error = run_turn( prior ).
+          ENDIF.
+          IF mv_deep_paused = abap_false AND mv_pause_message = 0 AND rv_error IS INITIAL.
+            zcl_ai_chat_async_pipe=>clear_checkpoint( iv_id ). CLEAR mv_deep_id.
+          ENDIF.
+        ENDIF.
+      CATCH cx_root.
+        rv_error = '无法恢复这项查证的检查点。已完成的会话和原检查点仍可查看。'.
+    ENDTRY.
+    zcl_ai_chat_async_pipe=>unlock_checkpoint( iv_id ).
+  ENDMETHOD.
+
   METHOD send.
     CLEAR mv_skill_notice.
     DATA(prompt) = iv_prompt.
@@ -3615,6 +4224,16 @@ CLASS lcl_chat_session IMPLEMENTATION.
 
     DATA(command) = prompt.
     CONDENSE command.
+    IF iv_image_context IS INITIAL.
+      deep_command( EXPORTING iv_command = command IMPORTING ev_handled = DATA(deep_handled) ev_error = rv_error ).
+      IF deep_handled = abap_true. RETURN. ENDIF.
+    ENDIF.
+    DATA deep_mode TYPE abap_bool.
+    DATA(prefix_length) = strlen( gc_deep_prefix ).
+    IF command = '/深度查证'. rv_error = '请在 /深度查证 后面输入问题。'. RETURN. ENDIF.
+    IF strlen( prompt ) > prefix_length AND prompt(prefix_length) = gc_deep_prefix.
+      deep_mode = abap_true. prompt = prompt+prefix_length.
+    ENDIF.
     IF iv_image_context IS INITIAL AND ( command = gc_continue OR command = gc_finish ).
       IF mv_pause_message = 0 OR ms_metrics-stop_reason <> 'TOKEN_BUDGET'.
         rv_error = COND #( WHEN ms_restored-interrupted = abap_true
@@ -3638,6 +4257,11 @@ CLASS lcl_chat_session IMPLEMENTATION.
             IF mv_mixed_write = abap_true.
               mo_client->add_message( VALUE #( role = zif_llm_client=>role_assistant content = gc_write_blocked ) ).
             ENDIF.
+            IF mv_deep_id IS NOT INITIAL AND zcl_ai_chat_async_pipe=>lock_checkpoint( mv_deep_id ) = abap_true.
+              zcl_ai_chat_async_pipe=>clear_checkpoint( mv_deep_id ).
+              zcl_ai_chat_async_pipe=>unlock_checkpoint( mv_deep_id ).
+              CLEAR mv_deep_id.
+            ENDIF.
             CLEAR: mv_source_scope, mv_turn_skill_context.
             RETURN.
           ENDIF.
@@ -3645,7 +4269,8 @@ CLASS lcl_chat_session IMPLEMENTATION.
           CLEAR ms_metrics-stop_reason.
           DATA(prior) = mo_client->get_messages( ).
           DELETE prior FROM mv_first_message.
-          rv_error = run_turn( prior ).
+          IF mv_deep_id IS INITIAL. rv_error = run_turn( prior ).
+          ELSE. rv_error = run_deep_segment( prior ). ENDIF.
         CATCH cx_root INTO DATA(resume_error).
           rv_error = COND #( WHEN mv_turn_skill_context IS NOT INITIAL THEN '续跑模型请求失败，请重试。'
                             ELSE resume_error->get_text( ) ).
@@ -3656,7 +4281,11 @@ CLASS lcl_chat_session IMPLEMENTATION.
 
     retire_pause( ).
     archive_previous_turn( ).
-    CLEAR: ms_metrics, mt_tool_trace, mv_last_prompt_tokens, mv_last_prompt_chars,
+    CLEAR: ms_metrics, mt_tool_trace, mv_last_prompt_tokens, mv_last_prompt_chars, mv_checked_draft,
+           mv_deep_id, mv_deep_segments, mv_deep_slice_started_ms,
+           mv_deep_remote, mv_deep_resume_transport, ms_deep_inflight,
+           mv_deep_saved_at_call, mv_deep_saved_at_round, mv_deep_paused,
+           mt_requested_tools, mv_tool_catalog_changed,
            mv_token_waived, mv_source_scope, mv_sql_scope, mv_replay_scope_limited, mv_sql_plan_round,
            mv_sql_sample_checked, mv_investigation_retried, mv_verified_sql_call,
            mv_group_scope, mv_group_program, mv_group_package, mt_group_nodes, mv_text_sample_checked,
@@ -3665,6 +4294,7 @@ CLASS lcl_chat_session IMPLEMENTATION.
            mv_turn_skill_context, mv_candidate_tcode, mv_candidate_status, mt_skill_candidates,
            mt_skill_first, mt_skill_completed, mt_skill_allowed, mt_used_skills, mt_skill_receipts, mv_skill_receipt_withheld,
            mv_skill_restricted, mv_skill_retry.
+    configure_deep_transport( ).
     mv_started = get_time( ).
     DATA(before_turn) = mo_client->get_messages( ).
     TRY.
@@ -3728,9 +4358,15 @@ CLASS lcl_chat_session IMPLEMENTATION.
             mv_group_scope = ms_action_intent-entry_hints[ 1 ]-name.
             mv_group_package = ms_action_intent-package_name.
           ENDIF.
-          resolve_action_entry( ).
-          verify_candidate_transaction( prompt ).
-          rv_error = run_turn( before_turn ).
+          IF deep_mode = abap_true.
+            mv_deep_id = mv_audit_turn. mv_deep_segments = 1.
+            mv_deep_remote = abap_true. mv_token_waived = abap_true.
+            rv_error = run_deep_segment( it_before_turn = before_turn iv_new_prompt = prompt ).
+          ELSE.
+            resolve_action_entry( ).
+            verify_candidate_transaction( prompt ).
+            rv_error = run_turn( before_turn ).
+          ENDIF.
         ENDIF.
       CATCH cx_root INTO DATA(error).
         IF mt_selected_skills IS NOT INITIAL OR mv_turn_skill_context IS NOT INITIAL.
@@ -3786,13 +4422,9 @@ CLASS lcl_chat_session IMPLEMENTATION.
   METHOD forecast_prompt.
     CLEAR ev_chars.
     LOOP AT it_history INTO DATA(message).
-      IF message-name = gc_skill_context_name.
-        ev_chars = ev_chars + utf8_size( message-content ) + 50.
-      ELSE.
-        ev_chars = ev_chars + strlen( message-content ) + 50.
-      ENDIF.
+      ev_chars = ev_chars + utf8_size( message-content ) + 50.
       LOOP AT message-tool_calls INTO DATA(call).
-        ev_chars = ev_chars + strlen( call-function-name ) + strlen( call-function-json_response ) + 60.
+        ev_chars = ev_chars + strlen( call-function-name ) + utf8_size( call-function-json_response ) + 60.
       ENDLOOP.
     ENDLOOP.
     " 首次请求计入工具结构；之后按同一客户端实测输入校正增量。
@@ -3823,11 +4455,16 @@ CLASS lcl_chat_session IMPLEMENTATION.
         <question>-content = <question>-content && cl_abap_char_utilities=>newline && context.
       ENDIF.
     ENDIF.
+    DATA trace TYPE ty_tool_trace.
     LOOP AT rt_messages ASSIGNING FIELD-SYMBOL(<msg>) WHERE role = zif_llm_client=>role_tool.
+      CLEAR trace.
+      READ TABLE mt_tool_trace WITH KEY call_id = <msg>-tool_call_id INTO trace.
+      DATA(shrink_old) = boolc( iv_full = abap_true AND ( iv_keep_recent = abap_false
+        OR trace-round <= ms_metrics-rounds - 2 ) ).
       IF <msg>-name = zcl_ai_tool_read_po_iv=>gc_name.
         DATA(po_fact) = zcl_ai_po_iv_scenario=>receipt( <msg> ).
         IF po_fact IS NOT INITIAL. <msg>-content = po_fact. ENDIF.
-      ELSEIF iv_full = abap_true OR ( <msg>-name = zcl_ai_tool_search_sap_docs=>gc_name
+      ELSEIF shrink_old = abap_true OR ( <msg>-name = zcl_ai_tool_search_sap_docs=>gc_name
           AND <msg>-content <> zcl_ai_sap_doc_evidence=>without_note_urls( <msg>-content ) ).
         <msg>-content = compact_receipt( <msg> ).
       ELSEIF <msg>-name = 'READ_SOURCE' AND ms_action_intent-investigation = 'ENHANCEMENT_PATH'
@@ -3839,6 +4476,24 @@ CLASS lcl_chat_session IMPLEMENTATION.
       ENDIF.
     ENDLOOP.
     add_skill_context( EXPORTING iv_before = mv_first_message CHANGING ct_messages = rt_messages ).
+  ENDMETHOD.
+
+  METHOD prepare_model_input.
+    DATA(soft_limit) = mv_max_total_tokens - mv_max_total_tokens DIV 10.
+    DATA(window_threshold) = gc_context_tokens * gc_compact_at_percent DIV 100 - gc_output_reserve.
+    prepared = compact_history( it_history = history iv_full = mv_compact iv_keep_recent = abap_true ).
+    forecast_prompt( EXPORTING it_history = prepared IMPORTING ev_chars = chars ev_tokens = estimate ).
+    IF mv_compact = abap_false AND ( estimate >= window_threshold
+       OR ( mv_token_waived = abap_false AND ms_metrics-tokens + estimate >= soft_limit ) ).
+      mv_compact = abap_true.
+      prepared = compact_history( it_history = history iv_full = abap_true iv_keep_recent = abap_true ).
+      forecast_prompt( EXPORTING it_history = prepared IMPORTING ev_chars = chars ev_tokens = estimate ).
+    ENDIF.
+    IF mv_compact = abap_true AND ( estimate >= window_threshold
+       OR ( mv_token_waived = abap_false AND ms_metrics-tokens + estimate >= soft_limit ) ).
+      prepared = compact_history( it_history = history iv_full = abap_true ).
+      forecast_prompt( EXPORTING it_history = prepared IMPORTING ev_chars = chars ev_tokens = estimate ).
+    ENDIF.
   ENDMETHOD.
 
   METHOD run_turn.
@@ -3854,9 +4509,19 @@ CLASS lcl_chat_session IMPLEMENTATION.
         IF mv_source_scope = abap_true.
           mo_client->clear_tools( ).
           mo_client->add_tools( VALUE #( ( mo_read_tool ) ( mo_info_tool ) ) ).
+        ELSE.
+          expose_turn_tools( ).
         ENDIF.
         DO.
+          IF mv_tool_catalog_changed = abap_true AND mv_source_scope = abap_false.
+            expose_turn_tools( ).
+          ENDIF.
           check_budget( iv_between_rounds = abap_true ).
+          IF mv_deep_id IS NOT INITIAL AND ms_metrics-stop_reason IS INITIAL
+             AND active_elapsed( ) + gc_model_request_ms > total_time_limit( ).
+            ms_metrics-stop_reason = 'TIME_BUDGET'.
+          ENDIF.
+          deep_boundary( ).
           IF ms_metrics-stop_reason = 'TOOL_POLICY'.
             mo_client->add_message( VALUE #( role = zif_llm_client=>role_assistant content = gc_write_blocked ) ).
             EXIT.
@@ -3868,22 +4533,21 @@ CLASS lcl_chat_session IMPLEMENTATION.
           IF ms_metrics-stop_reason IS NOT INITIAL.
             stage = '工具结果汇总失败'.
             rv_error = summarize( mv_first_message ).
+            IF hard_stop( ) = abap_true AND mv_deep_paused = abap_true.
+              DATA(checkpoint_notice) = COND string( WHEN mv_deep_saved_at_round = ms_metrics-rounds
+                AND mv_deep_saved_at_call = ms_metrics-calls THEN '最后一批回执已保存。'
+                ELSE |最近一批保存失败，仍保留第 { mv_deep_saved_at_round } 轮的检查点。| ).
+              mo_client->add_message( VALUE #( role = zif_llm_client=>role_assistant
+                content = |{ checkpoint_notice }发送 `/续查 { mv_deep_id }` 可查看已保存的证据。| ) ).
+              CLEAR rv_error.
+            ENDIF.
             EXIT.
           ENDIF.
 
           DATA(before_answer) = mo_client->get_messages( ).
-          DATA(request_history) = compact_history( it_history = before_answer iv_full = mv_compact ).
-          forecast_prompt( EXPORTING it_history = request_history
-                           IMPORTING ev_chars = DATA(chars) ev_tokens = DATA(estimate) ).
+          prepare_model_input( EXPORTING history = before_answer
+            IMPORTING prepared = DATA(request_history) chars = DATA(chars) estimate = DATA(estimate) ).
           DATA(limit) = mv_max_total_tokens - mv_max_total_tokens DIV 10.
-          IF mv_compact = abap_false AND
-              ( estimate >= gc_context_tokens - gc_output_reserve OR
-                ( mv_token_waived = abap_false AND ms_metrics-tokens + estimate >= limit ) ).
-            mv_compact = abap_true.
-            request_history = compact_history( it_history = before_answer iv_full = abap_true ).
-            forecast_prompt( EXPORTING it_history = request_history
-                             IMPORTING ev_chars = chars ev_tokens = estimate ).
-          ENDIF.
           IF estimate >= gc_context_tokens - gc_output_reserve.
             ms_metrics-stop_reason = 'CONTEXT_LIMIT'.
             CONTINUE.
@@ -3903,19 +4567,48 @@ CLASS lcl_chat_session IMPLEMENTATION.
             " 只替换发送副本；完整回执、调用 ID 和原问题继续留在正式历史。
             mo_client->clear_messages( ).
             mo_client->add_messages( request_history ).
-            response = mo_client->execute( auto_add_response = abap_false auto_retries = 0 ).
+            response = request_model( abap_false ).
             mo_client->clear_messages( ).
             mo_client->add_messages( before_answer ).
           ELSE.
-            response = mo_client->execute( auto_add_response = abap_true auto_retries = 0 ).
+            response = request_model( abap_true ).
           ENDIF.
           mv_last_prompt_chars = chars.
           mv_last_prompt_tokens = response-usage-prompt_tokens.
           add_usage( response ).
           IF response-success <> abap_true.
+            IF mv_deep_remote = abap_true.
+              mo_client->clear_messages( ).
+              mo_client->add_messages( before_answer ).
+              IF response-error-http_code = '410'.
+                DATA(canceled_evidence) = evidence_receipt( it_messages = before_answer iv_first = mv_first_message ).
+                mo_client->add_message( VALUE #( role = zif_llm_client=>role_assistant
+                  content = |本次深度查证已取消。{ cl_abap_char_utilities=>newline }{ canceled_evidence }| ) ).
+              ELSEIF save_deep( ) = abap_true.
+                DATA(known_evidence) = evidence_receipt( it_messages = before_answer iv_first = mv_first_message ).
+                mo_client->add_message( VALUE #( role = zif_llm_client=>role_assistant content = known_evidence ) ).
+                DATA(code) = response-error-http_code.
+                pause_deep( iv_reason = 'AstrBot 本次模型请求未完成'
+                  iv_recoverable = boolc( code = '408' OR code = '429' OR code = '502' OR code = '503' OR code = '504' ) ).
+              ELSE.
+                rv_error = response_error( iv_stage = response_stage is_response = response ).
+              ENDIF.
+              CLEAR pending.
+              EXIT.
+            ENDIF.
             mo_client->clear_messages( ).
             mo_client->add_messages( rollback ).
-            rv_error = response_error( iv_stage = response_stage is_response = response ).
+            IF mv_deep_id IS NOT INITIAL AND mv_deep_saved_at_call > 0 AND mv_deep_saved_at_call = ms_metrics-calls
+               AND mv_deep_saved_at_round = ms_metrics-rounds AND mv_deep_segments < gc_deep_max_segments
+               AND save_deep( ) = abap_true.
+              DATA(http_code) = response-error-http_code.
+              DATA(reason) = COND string( WHEN http_code IS INITIAL THEN '本次模型请求未完成'
+                ELSE |本次模型请求未完成（HTTP { http_code }）| ).
+              pause_deep( reason ).
+            ELSE.
+              rv_error = response_error( iv_stage = response_stage is_response = response ).
+            ENDIF.
+            CLEAR pending.
             EXIT.
           ENDIF.
           IF append_response = abap_true.
@@ -3946,6 +4639,7 @@ CLASS lcl_chat_session IMPLEMENTATION.
             ENDIF.
             IF has_answer( response ) = abap_true.
               ms_metrics-model_answer = abap_true.
+              bind_checked_draft( ).
               attach_verified_evidence( ).
             ELSE.
               mo_client->clear_messages( ).
@@ -3961,7 +4655,7 @@ CLASS lcl_chat_session IMPLEMENTATION.
           ENDIF.
 
           check_budget( ).
-          IF ms_metrics-stop_reason IS INITIAL AND ms_metrics-rounds >= gc_initial_rounds.
+          IF mv_deep_remote = abap_false AND ms_metrics-stop_reason IS INITIAL AND ms_metrics-rounds >= gc_initial_rounds.
             ms_metrics-stop_reason = extension_stop_reason( response-choice-tool_calls ).
           ENDIF.
           IF ms_metrics-stop_reason IS NOT INITIAL.
@@ -3981,7 +4675,7 @@ CLASS lcl_chat_session IMPLEMENTATION.
           RAISE EVENT progress EXPORTING iv_text = 'AI 正在读取 SAP 数据……'.
           run_batch( response-choice-tool_calls ).
           CLEAR pending.
-          IF ms_metrics-stop_reason = 'AUDIT_UNAVAILABLE'. CONTINUE. ENDIF.
+          IF ms_metrics-stop_reason IS NOT INITIAL. CONTINUE. ENDIF.
           response_stage = '工具执行后的 LLM 调用失败'.
           IF mv_lookup_ready = abap_true AND mt_skill_first IS INITIAL.
             rv_error = summarize( iv_first = mv_first_message ).
@@ -4081,9 +4775,11 @@ CLASS lcl_chat_session IMPLEMENTATION.
         ENDIF.
     ENDTRY.
 
+    mo_client->clear_tools( ).
+    DATA(all_tools) = mt_read_only_tools.
+    DELETE all_tools WHERE table_line = mo_request_tool.
+    mo_client->add_tools( all_tools ).
     IF mv_source_scope = abap_true.
-      mo_client->clear_tools( ).
-      mo_client->add_tools( mt_read_only_tools ).
       IF rv_error IS NOT INITIAL AND ms_metrics-stop_reason IS INITIAL.
         mo_client->clear_messages( ).
         mo_client->add_messages( it_before_turn ).

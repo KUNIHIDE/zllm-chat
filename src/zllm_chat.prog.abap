@@ -12,12 +12,7 @@ CLASS lcl_event_receiver DEFINITION.
     METHODS:
       on_sapevent
         FOR EVENT sapevent OF cl_gui_html_viewer
-        IMPORTING
-          action
-          frame
-          getdata
-          postdata
-          query_table.
+        IMPORTING action postdata.
 
 ENDCLASS.
 
@@ -49,6 +44,8 @@ CLASS lcl_event_receiver IMPLEMENTATION.
     DATA lv_ticket TYPE string.
     DATA lv_font_value TYPE string.
     DATA lv_font_scale TYPE i.
+    DATA lv_chat_mode TYPE string.
+    DATA lv_mode_revision TYPE i.
     lv_action = action.
     " 先解码完整的 POST 数据，再将动作和正文交给应用层。
     IF lv_action = 'SEND'.
@@ -94,7 +91,7 @@ CLASS lcl_event_receiver IMPLEMENTATION.
     ENDIF.
     IF lv_action = 'SEND' OR lv_action = 'Q1' OR lv_action = 'Q2' OR lv_action = 'Q3'
        OR lv_action = 'RUN_POLL' OR lv_action = 'RUN_RETRY' OR lv_action = 'RUN_CONTINUE'
-       OR lv_action = 'RUN_FINISH' OR lv_action = 'FONT_SCALE'.
+       OR lv_action = 'RUN_FINISH'.
       PERFORM get_post_value USING postdata `send_ticket` CHANGING lv_ticket.
     ENDIF.
     IF lv_action = 'FONT_SCALE'.
@@ -103,10 +100,18 @@ CLASS lcl_event_receiver IMPLEMENTATION.
         lv_font_scale = lv_font_value.
       ENDIF.
     ENDIF.
+    IF lv_action = 'CHAT_MODE' OR lv_action = 'SEND' OR lv_action = 'Q1' OR lv_action = 'Q2' OR lv_action = 'Q3'.
+      PERFORM get_post_value USING postdata `chat_mode` CHANGING lv_chat_mode.
+      DATA(lv_mode_revision_text) = CONV string( '' ).
+      PERFORM get_post_value USING postdata `mode_revision` CHANGING lv_mode_revision_text.
+      IF strlen( lv_mode_revision_text ) BETWEEN 1 AND 9 AND lv_mode_revision_text CO '0123456789'.
+        lv_mode_revision = lv_mode_revision_text.
+      ENDIF.
+    ENDIF.
     go_app->on_action( iv_action = lv_action iv_program = lv_program iv_prompt = lv_prompt iv_error = lv_error
       iv_draft_action = lv_draft_action iv_session_id = lv_session_id iv_skill_payload = lv_skill_payload iv_skill_etag = lv_skill_etag
       iv_view_token = lv_view_token iv_entry_new = CONV abap_bool( boolc( lv_entry_new = '1' ) )
-      iv_ticket = lv_ticket iv_font_scale = lv_font_scale ).
+      iv_ticket = lv_ticket iv_font_scale = lv_font_scale iv_chat_mode = lv_chat_mode iv_mode_revision = lv_mode_revision ).
   ENDMETHOD.
 ENDCLASS.
 
@@ -131,10 +136,6 @@ MODULE pai_0100 INPUT.
       LEAVE PROGRAM.
   ENDCASE.
   CLEAR sy-ucomm.
-ENDMODULE.
-
-MODULE user_command_0100 INPUT.
-  " 普通 HTML 按钮由 Viewer 的 SAPEVENT 回调交给应用对象。
 ENDMODULE.
 
 MODULE exit_module_0100 INPUT.
@@ -200,7 +201,6 @@ FORM display_view USING it_messages TYPE zllm_msgs iv_session_no TYPE i iv_statu
     CLEAR gv_view_revision.
     lv_html = lcl_chat_view=>build_page( it_messages = it_messages iv_session_no = iv_session_no iv_status = iv_status
       iv_registered_tools = iv_registered_tools is_history = is_history ).
-    PERFORM append_extended_font_scale USING is_history-font_scale CHANGING lv_html.
     IF iv_entry_new = abap_true.
       PERFORM append_entry_new_script CHANGING lv_html.
     ENDIF.
@@ -210,8 +210,6 @@ FORM display_view USING it_messages TYPE zllm_msgs iv_session_no TYPE i iv_statu
       iv_registered_tools = iv_registered_tools is_history = is_history iv_patch = iv_patch iv_revision = gv_view_revision ).
   ENDIF.
   IF lv_html IS INITIAL. cv_error = '无法生成页面更新。'. RETURN. ENDIF.
-
-  CLEAR lt_html.
 
   CALL FUNCTION 'CONVERT_STRING_TO_TABLE'
     EXPORTING
@@ -259,54 +257,6 @@ FORM display_view USING it_messages TYPE zllm_msgs iv_session_no TYPE i iv_statu
   ENDIF.
   IF sy-subrc <> 0.
     cv_error = 'HTML Viewer 显示页面失败。'.
-  ENDIF.
-ENDFORM.
-
-FORM append_extended_font_scale USING iv_font_scale TYPE i CHANGING cv_html TYPE string.
-  DATA lv_css TYPE string.
-  DATA lv_pixels TYPE p LENGTH 5 DECIMALS 2.
-  DATA lv_head_end TYPE i.
-  DATA lv_style_end TYPE i.
-  DATA(lv_scale) = lcl_chat_store=>gc_extended_font_scale.
-  DATA(lv_scope) = |html.fontScale{ lv_scale }|.
-  FIND FIRST OCCURRENCE OF '</head>' IN cv_html MATCH OFFSET lv_head_end.
-  CHECK sy-subrc = 0.
-  DATA(lv_stock_head) = cv_html(lv_head_end).
-  CHECK lv_stock_head NS lv_scope AND lv_stock_head CS 'var liveFontSteps=['.
-  FIND FIRST OCCURRENCE OF '</style>' IN lv_stock_head MATCH OFFSET lv_style_end.
-  CHECK sy-subrc = 0.
-  DATA(lv_styles) = lv_stock_head(lv_style_end).
-  IF iv_font_scale = lv_scale.
-    CHECK cv_html CS '<html class="fontScale100">' AND cv_html CS 'data-font-scale="100"'
-      AND cv_html CS 'onclick="return adjustFont(0);">100%</button>'.
-  ENDIF.
-
-  " 从共享视图已生成的 100% 规则派生原始字号与控件缩放补偿。
-  FIND ALL OCCURRENCES OF REGEX 'html\.fontScale100([^{}]*)\{font-size:([0-9]+)\.00px;[^{}]*\}'
-    IN lv_styles RESULTS DATA(lt_rules).
-  LOOP AT lt_rules INTO DATA(ls_rule).
-    DATA(ls_selector) = ls_rule-submatches[ 1 ].
-    DATA(ls_pixels) = ls_rule-submatches[ 2 ].
-    DATA(lv_selector) = COND string( WHEN ls_selector-length > 0
-      THEN substring( val = lv_styles off = ls_selector-offset len = ls_selector-length ) ).
-    DATA(lv_base_pixels) = substring( val = lv_styles off = ls_pixels-offset len = ls_pixels-length ).
-    lv_pixels = CONV i( lv_base_pixels ) * lv_scale / 100.
-    DATA(lv_size) = |{ lv_pixels NUMBER = RAW }px|.
-    lv_css = lv_css && |{ lv_scope }{ lv_selector }\{font-size:{ lv_size };|
-      && |font-size:calc({ lv_size } * var(--chat-host-font-factor,1));\}|.
-  ENDLOOP.
-  CHECK lv_css IS NOT INITIAL.
-
-  DATA(lv_head) = |<style type="text/css">{ lv_css }</style>|
-    && |<script type="text/javascript">liveFontSteps.push({ lv_scale });</script></head>|.
-  REPLACE FIRST OCCURRENCE OF '</head>' IN cv_html WITH lv_head.
-  IF iv_font_scale = lv_scale.
-    DATA(lv_root) = |<html class="fontScale{ lv_scale }">|.
-    DATA(lv_value) = |data-font-scale="{ lv_scale }"|.
-    DATA(lv_label) = |onclick="return adjustFont(0);">{ lv_scale }%</button>|.
-    REPLACE FIRST OCCURRENCE OF '<html class="fontScale100">' IN cv_html WITH lv_root.
-    REPLACE FIRST OCCURRENCE OF 'data-font-scale="100"' IN cv_html WITH lv_value.
-    REPLACE FIRST OCCURRENCE OF 'onclick="return adjustFont(0);">100%</button>' IN cv_html WITH lv_label.
   ENDIF.
 ENDFORM.
 

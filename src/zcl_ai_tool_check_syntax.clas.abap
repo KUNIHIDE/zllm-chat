@@ -11,12 +11,12 @@ CLASS zcl_ai_tool_check_syntax IMPLEMENTATION.
     DATA desc TYPE zif_llm_tool_parser=>def_description.
     result-name = 'CHECK_SYNTAX'.
     result-type = zif_llm_tool=>type_function.
-    result-description = 'Check the syntax of an existing active ABAP object. '
+    result-description = 'Run SAP ABAP syntax checking on an active repository object or a complete standalone draft in memory. '
       && 'Read status, processed and checked_object_name for the actual result and scope. '
-      && 'A method checks its whole class. Use diagnostic read_source_args when available.'.
+      && 'A method checks its whole class. Use read_source_args only for repository diagnostics. Drafts are never activated or executed.'.
     result-parameters-data_desc ?= cl_abap_typedescr=>describe_by_data( input ).
     desc-fieldname = 'object_type'.
-    desc-description = 'PROG, INCL, CLAS or METH.'.
+    desc-description = 'ACTIVE only: PROG, INCL, CLAS or METH.'.
     APPEND desc TO result-parameters-descriptions.
     desc-fieldname = 'object_name'.
     desc-description = 'Exact repository name; for METH use CLASS=>METHOD or CLASS=>INTERFACE~METHOD.'.
@@ -30,6 +30,13 @@ CLASS zcl_ai_tool_check_syntax IMPLEMENTATION.
     APPEND desc TO result-parameters-descriptions.
     desc-fieldname = 'max_messages'.
     desc-description = 'Display at most 1..50 diagnostics. Use 0 for the default of 20. Counts include omitted diagnostics.'.
+    APPEND desc TO result-parameters-descriptions.
+    desc-fieldname = 'mode'.
+    desc-description = 'ACTIVE (default if omitted) for a repository object; DRAFT for the supplied standalone source.'.
+    APPEND desc TO result-parameters-descriptions.
+    desc-fieldname = 'draft_source'.
+    desc-description = 'DRAFT only: exact full report, no Markdown, starting with REPORT or PROGRAM, at most 32768 characters and 1000 lines. '
+      && 'Omit repository parameters. Reports only the first syntax error. Fragments and repository INCLUDEs require a different context.'.
     APPEND desc TO result-parameters-descriptions.
   ENDMETHOD.
 

@@ -1,0 +1,27 @@
+{
+  "allowed_sap_hosts": {
+    "description": "实际发起深度查证的 SAP 应用服务器 IP",
+    "type": "list",
+    "default": []
+  },
+  "provider_id": {
+    "description": "指定本地 OpenAI 兼容模型提供方",
+    "type": "string",
+    "default": ""
+  },
+  "approved_local_base_url": {
+    "description": "本地提供方的实际 API 地址，使用内网 IP",
+    "type": "string",
+    "default": ""
+  },
+  "step_timeout_seconds": {
+    "description": "等待一次模型推理的秒数",
+    "type": "int",
+    "default": 85
+  },
+  "task_timeout_seconds": {
+    "description": "整道深度查证的总执行秒数",
+    "type": "int",
+    "default": 720
+  }
+}

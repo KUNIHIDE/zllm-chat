@@ -32,13 +32,35 @@ CLASS zcl_ai_chat_async_pipe DEFINITION PUBLIC FINAL CREATE PRIVATE.
              image_context TYPE string,
              image_consumed TYPE abap_bool,
              paused TYPE abap_bool,
+             deep_recoverable TYPE abap_bool,
            END OF ty_result,
+           BEGIN OF ty_deep_step,
+             id TYPE string,
+             rounds TYPE i,
+             calls TYPE i,
+           END OF ty_deep_step,
+           BEGIN OF ty_progress_tool,
+             round_number TYPE i,
+             tool_name TYPE string,
+           END OF ty_progress_tool,
+           ty_progress_tools TYPE SORTED TABLE OF ty_progress_tool WITH UNIQUE KEY round_number tool_name,
            BEGIN OF ty_progress,
              phase TYPE c LENGTH 8,
              updated_at TYPE timestampl,
              round_number TYPE i,
              tool_name TYPE string,
-           END OF ty_progress.
+             image_started TYPE abap_bool,
+             model_started TYPE abap_bool,
+             summary_started TYPE abap_bool,
+             tools TYPE ty_progress_tools,
+           END OF ty_progress,
+           BEGIN OF ty_run_log,
+             question TYPE i,
+             deep TYPE abap_bool,
+             reconnected TYPE abap_bool,
+             progress TYPE ty_progress,
+           END OF ty_run_log,
+           ty_run_logs TYPE SORTED TABLE OF ty_run_log WITH UNIQUE KEY question.
 
     CLASS-METHODS encode_request IMPORTING request TYPE ty_request RETURNING VALUE(payload) TYPE xstring.
     CLASS-METHODS decode_request IMPORTING payload TYPE xstring RETURNING VALUE(request) TYPE ty_request.
@@ -56,6 +78,15 @@ CLASS zcl_ai_chat_async_pipe DEFINITION PUBLIC FINAL CREATE PRIVATE.
     CLASS-METHODS consume_skill_snapshot IMPORTING request_id TYPE sysuuid_c32 skill_snapshot_json TYPE string snapshot_json TYPE string OPTIONAL
                                         RETURNING VALUE(valid) TYPE abap_bool.
     CLASS-METHODS clear_skill_snapshot IMPORTING request_id TYPE sysuuid_c32.
+    CLASS-METHODS lock_checkpoint IMPORTING request_id TYPE sysuuid_c32 RETURNING VALUE(locked) TYPE abap_bool.
+    CLASS-METHODS unlock_checkpoint IMPORTING request_id TYPE sysuuid_c32.
+    CLASS-METHODS save_checkpoint IMPORTING request_id TYPE sysuuid_c32 payload TYPE xstring RETURNING VALUE(saved) TYPE abap_bool.
+    CLASS-METHODS load_checkpoint IMPORTING request_id TYPE sysuuid_c32 RETURNING VALUE(payload) TYPE xstring.
+    CLASS-METHODS latest_checkpoint RETURNING VALUE(request_id) TYPE sysuuid_c32.
+    CLASS-METHODS clear_checkpoint IMPORTING request_id TYPE sysuuid_c32.
+    CLASS-METHODS save_deep_step IMPORTING request_id TYPE sysuuid_c32 step TYPE ty_deep_step
+      RETURNING VALUE(saved) TYPE abap_bool.
+    CLASS-METHODS load_deep_step IMPORTING request_id TYPE sysuuid_c32 RETURNING VALUE(step) TYPE ty_deep_step.
     CLASS-METHODS set_worker_context.
     CLASS-METHODS effective_tcode RETURNING VALUE(result) TYPE sy-tcode.
 
@@ -69,6 +100,10 @@ CLASS zcl_ai_chat_async_pipe DEFINITION PUBLIC FINAL CREATE PRIVATE.
              created_at TYPE timestampl,
            END OF ty_skill_seal.
     CLASS-DATA gv_worker_context TYPE abap_bool.
+    CONSTANTS gc_checkpoint_ttl TYPE i VALUE 86400.
+    CONSTANTS gc_checkpoint_format TYPE i VALUE 1.
+    CONSTANTS gc_checkpoint_size TYPE i VALUE 2097152.
+    CLASS-METHODS checkpoint_cutoff RETURNING VALUE(cutoff) TYPE timestampl.
 ENDCLASS.
 
 CLASS zcl_ai_chat_async_pipe IMPLEMENTATION.
@@ -112,7 +147,8 @@ CLASS zcl_ai_chat_async_pipe IMPLEMENTATION.
       APPEND VALUE #( role = <source>-role name = <source>-name content = <source>-content
                       tool_call_id = <source>-tool_call_id ) TO result ASSIGNING FIELD-SYMBOL(<target>).
       LOOP AT <source>-tool_calls ASSIGNING FIELD-SYMBOL(<call>).
-        APPEND VALUE #( id = <call>-id function-name = <call>-name function-json_response = <call>-arguments_json )
+        APPEND VALUE #( id = <call>-id type = zif_llm_tool=>type_function
+          function-name = <call>-name function-json_response = <call>-arguments_json )
           TO <target>-tool_calls.
       ENDLOOP.
     ENDLOOP.
@@ -125,14 +161,24 @@ CLASS zcl_ai_chat_async_pipe IMPLEMENTATION.
 
   METHOD publish_progress.
     CHECK valid_request_id( request_id ) = abap_true.
-    CHECK phase = 'IMAGE' OR phase = 'MODEL' OR phase = 'TOOLS' OR phase = 'SUMMARY'.
+    CHECK phase = 'PREPARE' OR phase = 'IMAGE' OR phase = 'MODEL' OR phase = 'TOOLS' OR phase = 'SUMMARY'.
     DATA(key) = VALUE ty_key( owner = sy-uname conv_id = request_id ).
-    DATA(progress) = VALUE ty_progress( phase = phase ).
+    DATA(progress) = read_progress( request_id ).
+    progress-phase = phase.
+    CLEAR: progress-round_number, progress-tool_name.
+    CASE phase.
+      WHEN 'IMAGE'. progress-image_started = abap_true.
+      WHEN 'MODEL'. progress-model_started = abap_true.
+      WHEN 'SUMMARY'. progress-summary_started = abap_true.
+    ENDCASE.
     IF phase = 'TOOLS' AND round_number BETWEEN 1 AND 999.
       FIND REGEX '^[A-Z0-9_]{1,40}$' IN tool_name.
       IF sy-subrc = 0.
         progress-round_number = round_number.
         progress-tool_name = tool_name.
+        IF lines( progress-tools ) < 100.
+          INSERT VALUE #( round_number = round_number tool_name = tool_name ) INTO TABLE progress-tools.
+        ENDIF.
       ENDIF.
     ENDIF.
     GET TIME STAMP FIELD progress-updated_at.
@@ -219,6 +265,110 @@ CLASS zcl_ai_chat_async_pipe IMPLEMENTATION.
     TRY.
         DELETE FROM SHARED BUFFER zllm_chat_hist(sk) ID key.
       CATCH cx_root.
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD lock_checkpoint.
+    CHECK valid_request_id( request_id ) = abap_true.
+    CALL FUNCTION 'ENQUEUE_EZLLM_CHAT_OWNER'
+      EXPORTING mandt = sy-mandt relid = 'DP' owner = sy-uname conv_id = request_id _scope = '1'
+      EXCEPTIONS foreign_lock = 1 system_failure = 2 OTHERS = 3.
+    locked = boolc( sy-subrc = 0 ).
+  ENDMETHOD.
+
+  METHOD unlock_checkpoint.
+    CHECK valid_request_id( request_id ) = abap_true.
+    CALL FUNCTION 'DEQUEUE_EZLLM_CHAT_OWNER'
+      EXPORTING mandt = sy-mandt relid = 'DP' owner = sy-uname conv_id = request_id _scope = '1' _synchron = abap_true.
+  ENDMETHOD.
+
+  METHOD checkpoint_cutoff.
+    DATA now TYPE timestampl.
+    GET TIME STAMP FIELD now.
+    cutoff = cl_abap_tstmp=>subtractsecs( tstmp = now secs = gc_checkpoint_ttl ).
+  ENDMETHOD.
+
+  METHOD save_checkpoint.
+    CHECK valid_request_id( request_id ) = abap_true AND payload IS NOT INITIAL AND xstrlen( payload ) <= gc_checkpoint_size.
+    DATA(key) = VALUE ty_key( owner = sy-uname conv_id = request_id ).
+    DATA row TYPE zllm_chat_hist.
+    GET TIME STAMP FIELD row-updated_at.
+    TRY.
+        DATA(cutoff) = checkpoint_cutoff( ).
+        " 与普通会话的 CH 区分。此区只按当前客户端与账号保存和淘汰。
+        DELETE FROM zllm_chat_hist WHERE ( relid = 'DP' OR relid = 'DM' )
+          AND owner = sy-uname AND updated_at < cutoff.
+        EXPORT format = gc_checkpoint_format checkpoint = payload TO DATABASE zllm_chat_hist(dp) FROM row ID key COMPRESSION ON.
+        saved = boolc( sy-subrc = 0 ).
+        IF saved = abap_true. COMMIT WORK AND WAIT. ELSE. ROLLBACK WORK. ENDIF.
+      CATCH cx_root.
+        ROLLBACK WORK.
+        CLEAR saved.
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD load_checkpoint.
+    CHECK valid_request_id( request_id ) = abap_true.
+    DATA(key) = VALUE ty_key( owner = sy-uname conv_id = request_id ).
+    DATA row TYPE zllm_chat_hist.
+    DATA format TYPE i.
+    TRY.
+        IMPORT format = format checkpoint = payload FROM DATABASE zllm_chat_hist(dp) TO row ID key.
+        IF sy-subrc <> 0 OR format <> gc_checkpoint_format OR xstrlen( payload ) > gc_checkpoint_size
+           OR row-updated_at < checkpoint_cutoff( ). CLEAR payload. ENDIF.
+      CATCH cx_root.
+        CLEAR payload.
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD latest_checkpoint.
+    TRY.
+        DATA(cutoff) = checkpoint_cutoff( ).
+        SELECT conv_id FROM zllm_chat_hist INTO request_id UP TO 1 ROWS
+          WHERE relid = 'DP' AND owner = sy-uname AND srtf2 = 0 AND updated_at >= cutoff
+          ORDER BY updated_at DESCENDING conv_id.
+        ENDSELECT.
+      CATCH cx_root.
+        CLEAR request_id.
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD clear_checkpoint.
+    CHECK valid_request_id( request_id ) = abap_true.
+    DATA(key) = VALUE ty_key( owner = sy-uname conv_id = request_id ).
+    TRY.
+        DELETE FROM DATABASE zllm_chat_hist(dp) ID key.
+        DELETE FROM DATABASE zllm_chat_hist(dm) ID key.
+        COMMIT WORK AND WAIT.
+      CATCH cx_root.
+        ROLLBACK WORK.
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD save_deep_step.
+    CHECK valid_request_id( request_id ) = abap_true AND strlen( step-id ) = 64.
+    DATA(key) = VALUE ty_key( owner = sy-uname conv_id = request_id ).
+    DATA row TYPE zllm_chat_hist.
+    GET TIME STAMP FIELD row-updated_at.
+    TRY.
+        EXPORT model_step = step TO DATABASE zllm_chat_hist(dm) FROM row ID key.
+        saved = boolc( sy-subrc = 0 ).
+        IF saved = abap_true. COMMIT WORK AND WAIT. ELSE. ROLLBACK WORK. ENDIF.
+      CATCH cx_root.
+        ROLLBACK WORK.
+        CLEAR saved.
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD load_deep_step.
+    CHECK valid_request_id( request_id ) = abap_true.
+    DATA(key) = VALUE ty_key( owner = sy-uname conv_id = request_id ).
+    DATA row TYPE zllm_chat_hist.
+    TRY.
+        IMPORT model_step = step FROM DATABASE zllm_chat_hist(dm) TO row ID key.
+        IF sy-subrc <> 0 OR row-updated_at < checkpoint_cutoff( ). CLEAR step. ENDIF.
+      CATCH cx_root.
+        CLEAR step.
     ENDTRY.
   ENDMETHOD.
 

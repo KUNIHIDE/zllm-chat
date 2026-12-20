@@ -42,10 +42,29 @@ CLASS zcl_ai_adt_reader DEFINITION PUBLIC FINAL CREATE PRIVATE.
            BEGIN OF ty_message_text,
              status TYPE string,
              short_text TYPE string,
-           END OF ty_message_text.
+           END OF ty_message_text,
+           BEGIN OF ty_atc_finding,
+             priority TYPE i,
+             check_title TYPE string,
+             message_title TYPE string,
+             source_uri TYPE string,
+           END OF ty_atc_finding,
+           BEGIN OF ty_atc_result,
+             status TYPE string,
+             message TYPE string,
+             check_variant TYPE string,
+             source_version TYPE string,
+             package_name TYPE string,
+             run_uri TYPE string,
+             total_findings TYPE i,
+             truncated TYPE abap_bool,
+             findings TYPE STANDARD TABLE OF ty_atc_finding WITH EMPTY KEY,
+           END OF ty_atc_result.
     CLASS-METHODS search_objects IMPORTING query TYPE string kind TYPE string
       RETURNING VALUE(result) TYPE ty_references.
     CLASS-METHODS check_syntax IMPORTING body TYPE string RETURNING VALUE(reply) TYPE ty_reply.
+    CLASS-METHODS run_static_atc IMPORTING name TYPE string kind TYPE string package_name TYPE string limit TYPE i
+      RETURNING VALUE(result) TYPE ty_atc_result.
     CLASS-METHODS read_structure IMPORTING name TYPE string kind TYPE string RETURNING VALUE(result) TYPE ty_structure.
     CLASS-METHODS read_include_context IMPORTING name TYPE string RETURNING VALUE(result) TYPE ty_include_context.
     CLASS-METHODS read_active_source IMPORTING name TYPE string kind TYPE string start_line TYPE i max_lines TYPE i
@@ -60,6 +79,8 @@ CLASS zcl_ai_adt_reader DEFINITION PUBLIC FINAL CREATE PRIVATE.
     CONSTANTS gc_includes TYPE string VALUE 'http://www.sap.com/adt/programs/includes'.
     CONSTANTS gc_function_module TYPE string VALUE 'http://www.sap.com/adt/functions/fmodules'.
     CONSTANTS gc_message_class TYPE string VALUE 'http://www.sap.com/adt/MessageClass'.
+    CONSTANTS gc_atc_variant TYPE sci_chkv VALUE 'CHECKMAN_CODE_COMPLEXITY'.
+    CONSTANTS gc_atc_ns TYPE string VALUE 'http://www.sap.com/adt/atc'.
     CLASS-METHODS request IMPORTING uri TYPE string method TYPE string DEFAULT 'GET' body TYPE string OPTIONAL
                                     accept TYPE string DEFAULT 'application/*'
       RETURNING VALUE(reply) TYPE ty_reply.
@@ -133,6 +154,92 @@ CLASS zcl_ai_adt_reader IMPLEMENTATION.
 
   METHOD check_syntax.
     reply = request( uri = '/sap/bc/adt/checkruns?reporters=abapCheckRun' method = 'POST' body = body ).
+  ENDMETHOD.
+
+  METHOD run_static_atc.
+    result-status = 'INVALID_INPUT'.
+    FIND REGEX '^[ZY][A-Z0-9_]{1,39}$' IN name.
+    CHECK sy-subrc = 0 AND ( kind = 'PROG' OR kind = 'CLAS' ) AND limit >= 1 AND limit <= 25.
+    CHECK kind <> 'CLAS' OR strlen( name ) <= 30.
+
+    result-check_variant = gc_atc_variant.
+    result-status = 'ATC_VARIANT_UNAVAILABLE'.
+    result-message = 'The fixed static ATC variant is missing or its check list has changed.'.
+    DATA variant TYPE REF TO cl_ci_checkvariant.
+    CALL METHOD cl_ci_checkvariant=>get_ref
+      EXPORTING p_user = space p_name = gc_atc_variant p_dont_look_for_new_chkv = 'X'
+      RECEIVING p_ref = variant
+      EXCEPTIONS OTHERS = 1.
+    CHECK sy-subrc = 0 AND variant IS BOUND.
+    CALL METHOD variant->get_info EXCEPTIONS OTHERS = 1.
+    CHECK sy-subrc = 0 AND lines( variant->variant ) = 3
+      AND line_exists( variant->variant[ testname = 'CL_CI_TEST_METRIC_LANGU_COMM' ] )
+      AND line_exists( variant->variant[ testname = 'CL_CI_TEST_METRIC_NOES' ] )
+      AND line_exists( variant->variant[ testname = 'CL_CI_TEST_METRIC_PROC' ] ).
+
+    DATA(path) = COND string( WHEN kind = 'CLAS' THEN '/oo/classes/' ELSE '/programs/programs/' ).
+    DATA(target) = '/sap/bc/adt' && path && to_lower( name ).
+    DATA(body) = |<atc:run xmlns:atc="{ gc_atc_ns }" maximumVerdicts="{ limit }" withDbExemptions="false" checkVariant="{ gc_atc_variant }">|
+      && |<objectSets><objectSet kind="inclusive"><adtcore:objectReferences xmlns:adtcore="{ gc_core }">|
+      && |<adtcore:objectReference adtcore:uri="{ target }" adtcore:version="active"/>|
+      && '</adtcore:objectReferences></objectSet></objectSets></atc:run>'.
+    DATA(reply) = request( uri = '/sap/bc/adt/atc/runs' method = 'POST' body = body ).
+    result-status = reply-status.
+    result-message = 'The SAP ATC endpoint did not complete the requested check.'.
+    CHECK reply-status = 'OK'.
+    IF xstrlen( reply-body ) > 524288.
+      result-status = 'ATC_RESULT_LIMIT'.
+      result-message = 'The SAP ATC result exceeded the response size limit.'.
+      RETURN.
+    ENDIF.
+    result-status = 'ADT_INVALID_RESPONSE'.
+    result-message = 'The SAP ATC result could not be verified.'.
+    DATA(root) = xml_root( body = reply-body uri = gc_atc_ns name = 'result' max_bytes = 524288 ).
+    CHECK root IS BOUND.
+    DATA(run_ref) = root->get_attribute_ns( name = 'uri' uri = gc_core ).
+    FIND REGEX '^/sap/bc/adt/atc/runs/[0-9A-Fa-f]{32}$' IN run_ref.
+    CHECK sy-subrc = 0.
+    DATA(count) = root->get_attribute( name = 'verdicts' ).
+    FIND REGEX '^[0-9]{1,8}$' IN count.
+    CHECK sy-subrc = 0.
+    DATA(total) = CONV i( count ).
+    DATA(info) = root->get_elements_by_tag_name( name = 'info' ).
+    IF info->get_length( ) > 0.
+      result-status = 'ATC_INCOMPLETE'.
+      result-message = 'SAP returned run information requiring verification before the findings can be used.'.
+      RETURN.
+    ENDIF.
+    DATA(nodes) = root->get_elements_by_tag_name( name = 'verdict' ).
+    DATA(returned) = nodes->get_length( ).
+    CHECK returned <= total AND ( total = 0 OR returned > 0 ).
+    DATA findings LIKE result-findings.
+    DATA(fetch) = nmin( val1 = limit val2 = returned ).
+    DO fetch TIMES.
+      DATA finding TYPE REF TO if_ixml_element.
+      finding ?= nodes->get_item( sy-index - 1 ).
+      DATA(object_nodes) = finding->get_elements_by_tag_name( name = 'objectAttributes' ).
+      IF object_nodes->get_length( ) <> 1. RETURN. ENDIF.
+      DATA source TYPE REF TO if_ixml_element.
+      source ?= object_nodes->get_item( 0 ).
+      IF source->get_attribute_ns( name = 'name' uri = gc_core ) <> name
+        OR source->get_attribute_ns( name = 'type' uri = gc_core ) <> kind
+        OR source->get_attribute_ns( name = 'packageName' uri = gc_core ) <> package_name. RETURN. ENDIF.
+      DATA(priority) = finding->get_attribute( name = 'priority' ).
+      IF priority <> '1' AND priority <> '2' AND priority <> '3'. RETURN. ENDIF.
+      DATA(source_uri) = source->get_attribute_ns( name = 'uri' uri = gc_core ).
+      FIND REGEX '^/sap/bc/adt/(oo/classes|programs/(programs|includes))/[a-z0-9_/$=]+/source/main#start=[0-9]+,[0-9]+$'
+        IN source_uri.
+      IF sy-subrc <> 0. CLEAR source_uri. ENDIF.
+      APPEND VALUE #( priority = CONV i( priority ) check_title = finding->get_attribute( name = 'checkTitle' )
+        message_title = finding->get_attribute( name = 'messageTitle' ) source_uri = source_uri ) TO findings.
+    ENDDO.
+    result-status = 'OK'.
+    result-message = 'Fixed static complexity checks completed. Positions are SAP ADT document coordinates.'.
+    result-run_uri = run_ref.
+    result-package_name = package_name.
+    result-total_findings = total.
+    result-findings = findings.
+    result-truncated = boolc( total > lines( findings ) ).
   ENDMETHOD.
 
   METHOD read_structure.

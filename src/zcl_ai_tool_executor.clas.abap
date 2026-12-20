@@ -138,7 +138,7 @@ CLASS zcl_ai_tool_executor IMPLEMENTATION.
         IF gt_audit_names IS INITIAL. gt_audit_names = zcl_ai_tool_catalog=>names( ). ENDIF.
         DATA(name) = CONV string( call-function-name ).
         DATA(outcome) = decision.
-        IF NOT line_exists( gt_audit_names[ table_line = name ] ).
+        IF name <> zcl_ai_tool_catalog=>gc_request_tool AND NOT line_exists( gt_audit_names[ table_line = name ] ).
           name = 'UNREGISTERED_TOOL'.
         ENDIF.
         IF strlen( outcome ) > 40. outcome = outcome(40). ENDIF.
