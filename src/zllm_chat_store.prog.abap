@@ -9,6 +9,7 @@ CLASS lcl_chat_store DEFINITION FINAL CREATE PRIVATE.
              revision TYPE i,
              pinned TYPE abap_bool,
              deep_mode TYPE abap_bool,
+             review_enabled TYPE abap_bool,
            END OF ty_entry,
            ty_entries TYPE STANDARD TABLE OF ty_entry WITH EMPTY KEY.
 
@@ -35,6 +36,7 @@ CLASS lcl_chat_store DEFINITION FINAL CREATE PRIVATE.
         it_muted_deployments TYPE lcl_chat_session=>ty_skill_names OPTIONAL
       EXPORTING es_entry TYPE ty_entry ev_error TYPE string.
     CLASS-METHODS set_deep_mode IMPORTING iv_id TYPE sysuuid_c32 iv_deep TYPE abap_bool
+        iv_review_enabled TYPE abap_bool OPTIONAL
       RETURNING VALUE(rv_error) TYPE string.
     CLASS-METHODS get_font_scale RETURNING VALUE(rv_scale) TYPE i.
     CLASS-METHODS save_font_scale IMPORTING iv_scale TYPE i RETURNING VALUE(rv_error) TYPE string.
@@ -92,7 +94,6 @@ CLASS lcl_chat_store DEFINITION FINAL CREATE PRIVATE.
       RAISING cx_sy_open_sql_db.
     CLASS-METHODS read_snapshot IMPORTING iv_id TYPE sysuuid_c32
       EXPORTING es_snapshot TYPE lcl_chat_session=>ty_snapshot ev_error TYPE string.
-    CLASS-METHODS read_deep_mode IMPORTING iv_id TYPE sysuuid_c32 RETURNING VALUE(rv_deep) TYPE abap_bool.
     CLASS-METHODS read_run_logs IMPORTING iv_id TYPE sysuuid_c32
       RETURNING VALUE(rt_logs) TYPE zcl_ai_chat_async_pipe=>ty_run_logs.
     CLASS-METHODS read_muted_deployments IMPORTING iv_id TYPE sysuuid_c32
@@ -172,14 +173,13 @@ CLASS lcl_chat_store IMPLEMENTATION.
   METHOD read_header.
     SELECT SINGLE conv_id updated_at title revision pinned FROM zllm_chat_hist
       INTO CORRESPONDING FIELDS OF rs_entry WHERE relid = 'CH' AND owner = sy-uname AND conv_id = iv_id AND srtf2 = 0.
-    IF sy-subrc = 0. rs_entry-deep_mode = read_deep_mode( iv_id ). ENDIF.
-  ENDMETHOD.
-
-  METHOD read_deep_mode.
+    CHECK sy-subrc = 0.
     DATA(ls_key) = VALUE ty_key( owner = sy-uname conv_id = iv_id ).
-    " 旧存档没有这个独立字段，保持原存档结构及默认普通模式。
-    IMPORT deep_mode = rv_deep FROM DATABASE zllm_chat_hist(ch) ID ls_key.
-    rv_deep = boolc( rv_deep = abap_true ).
+    " 偏好与消息快照分开保存。旧档只恢复已有字段，缺省关闭复核。
+    IMPORT deep_mode = rs_entry-deep_mode review_enabled = rs_entry-review_enabled
+      FROM DATABASE zllm_chat_hist(ch) ID ls_key.
+    rs_entry-deep_mode = boolc( rs_entry-deep_mode = abap_true ).
+    rs_entry-review_enabled = boolc( rs_entry-review_enabled = abap_true ).
   ENDMETHOD.
 
   METHOD read_run_logs.
@@ -250,7 +250,8 @@ CLASS lcl_chat_store IMPLEMENTATION.
     DATA muted TYPE lcl_chat_session=>ty_skill_names.
     IF it_muted_deployments IS SUPPLIED. muted = it_muted_deployments.
     ELSE. muted = read_muted_deployments( is_entry-conv_id ). ENDIF.
-    EXPORT format = gc_format snapshot = ls_saved deep_mode = is_entry-deep_mode run_logs = logs muted_deployments = muted
+    EXPORT format = gc_format snapshot = ls_saved deep_mode = is_entry-deep_mode review_enabled = is_entry-review_enabled
+      run_logs = logs muted_deployments = muted
       TO DATABASE zllm_chat_hist(ch) FROM ls_row ID ls_key COMPRESSION ON.
     IF sy-subrc <> 0. rv_error = '会话存档写入失败，请重试。'. ENDIF.
   ENDMETHOD.
@@ -602,11 +603,12 @@ CLASS lcl_chat_store IMPLEMENTATION.
         DATA(entry) = read_header( iv_id ).
         IF entry-revision <= 0.
           rv_error = '当前会话已被删除，无法保存查证模式。'.
-        ELSEIF entry-deep_mode <> iv_deep.
+        ELSEIF entry-deep_mode <> iv_deep OR ( iv_review_enabled IS SUPPLIED AND entry-review_enabled <> iv_review_enabled ).
           read_snapshot( EXPORTING iv_id = iv_id IMPORTING es_snapshot = DATA(snapshot) ev_error = rv_error ).
           IF rv_error IS INITIAL.
             " 偏好变更不改聊天时间和版本，聊天与技能保存沿用数据库中的最新选择。
             entry-deep_mode = iv_deep.
+            IF iv_review_enabled IS SUPPLIED. entry-review_enabled = iv_review_enabled. ENDIF.
             rv_error = write_snapshot( is_entry = entry is_snapshot = snapshot ).
           ENDIF.
         ENDIF.

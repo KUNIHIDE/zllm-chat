@@ -37,6 +37,13 @@ SQL 样例重查还需要目标系统具备 ZMM020 对应的活动报表、DDIC 
 
 先部署并验证 AstrBot 的主模型桥接，再配置 SAP 的 `ZAI_ASTRBOT` 模型键和对应 SM59 目的地。使用真实前台或后台会话验证纯文本和 SAP 工具调用。[AstrBot 主模型桥接](ASTRBOT_MODEL.md)
 
+如果继续使用现有 AstrBot，请在新 SAP 系统中核对以下设置。
+
+1. 在 SM59 创建 G 类型的 `Z_ASTRBOT_DOCS`，指向现有 AstrBot 主机和端口，路径前缀留空。应用按操作选择具体路径。
+2. 在 `ZLLM_PROVIDER_CONFIG` 登记 `ZAI_ASTRBOT`，类名为 `ZCL_AI_ASTRBOT_CLIENT`，目标为 `Z_ASTRBOT_DOCS`。在 `ZLLM_CLIENT_CONFIG` 登记同名模型和提供方，服务端模型名填 `sap-main`。
+3. 分别核对普通桥接的 `allowed_clients` 和[深度查证](ASTRBOT_DEEP.md)的 `allowed_sap_hosts`。源地址以 AstrBot 收到的连接为准。验证一次带工具调用的普通和深度问答。
+4. 需要个人记忆或微信时，另配有认证的 G 类型目标 `Z_ASTRBOT_NOTIFY`，核对通知插件的来源、租户和认证配置。仅使用记忆时无需调度作业。
+
 ### 会话存档
 
 每个客户端内，每个 SAP 登录账号可保存 20 个会话，其中最多 10 个可置顶。满额时首次保存新会话会移除最后聊天时间最早的普通会话。置顶后需先取消置顶才能删除。进入 ZAI 时默认打开空白新会话，历史会话可从左栏点开。通用 SAP 表查询入口会拒绝访问存档表。
@@ -65,7 +72,11 @@ SQL 样例重查还需要目标系统具备 ZMM020 对应的活动报表、DDIC 
 
 模型判断现有工具够用时，从预览下载 `SKILL.md`，到「技能管理」上传使用。有明确能力缺口时，预览显示具体原因，业务员点击「确认提交并发送微信资料包」后才进入投递队列。证据不足时可补充条件再生成。已提交的开发需求和投递状态可在「需求管理」查看。业务员使用 SAP 登录身份提交，开发者通过个人微信私聊配对。
 
-安装 `astrbot_plugin_zllm_chat_notify` 0.3.0 或更新版本，启用个人微信适配器。为 ED1 配置独立的 `Z_ASTRBOT_NOTIFY` HTTP 目的地和通知入口，核对来源、SAP 系统和客户端。SAP 保存需求摘要和通知事件，需求详情可以查看投递状态。AstrBot 将 `SKILL.md`、实现说明及已生成的 ABAP 草稿打成 ZIP，临时保留七天供投递。后台报表 `ZAI_REUSE_DISPATCH` 定期派送，微信收到带 SAP 提交账号和实现逻辑的消息及 ZIP。微信接口接收状态以插件回执为准。
+使用支持网段配置的 `astrbot_plugin_zllm_chat_notify` 0.5.0 或更新版，启用个人微信适配器。核对目标租户已有收件人绑定。业务员确认提交时，AstrBot 先暂存资料包，SAP 保存需求摘要和待派送事件。资料包临时保留七天。
+
+需求提交或审批变更保存成功后，SAP 立即向 AstrBot 派送通知。`RECORDED` 表明 AstrBot 已接收，微信投递结果以插件回执为准。资料包暂存失败时，需求尚未提交，用户可从保留的草稿重新提交。
+
+在目标客户端用 SM37 按步骤程序 `ZAI_REUSE_DISPATCH` 检查是否已有周期作业。已有作业直接调整开始条件，没有时在 SM36 创建 `ZAI_REUSE_NOTIFY_DISPATCH`。添加 ABAP 步骤 `ZAI_REUSE_DISPATCH`，无需变式，执行账号须以 `ABAP` 开头且具备 `S_TABU_NAM` 对 `ZAI_REUSE_REQ` 的活动 `02`。按 SAP 系统时间每天 08:30 运行，保存并释放。每次按创建顺序补发最多 50 条未获 AstrBot 接收确认的通知，含首发每条最多尝试 5 次。在 SM37 核对下一次计划和最近作业日志。
 
 新业务工具在 `ZCL_AI_TOOL_CATALOG=>MANAGED` 登记实现和对应修订。审批状态保存在 `ZAI_REUSE_APPR`，只有获准试用人员可用 `ZAI_REUSE_TRIAL` 运行试用版本。正式批准后工具才进入普通会话目录。管理界面需要具备相应 SAP 权限的 `ABAP*` 账号。代码、运输和目录登记由 ABAP 开发人员处理。
 

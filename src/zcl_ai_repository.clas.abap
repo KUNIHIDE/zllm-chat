@@ -2419,7 +2419,7 @@ ENDMETHOD.
 
       lv_index = sy-tabix.
 
-      WRITE lv_index TO lv_line_no.
+      WRITE lv_index TO lv_line_no NO-GROUPING.
 
       CONDENSE lv_line_no.
 
@@ -2506,7 +2506,7 @@ ENDMETHOD.
 
       lv_idx = sy-tabix.
 
-      WRITE lv_idx TO lv_line_no.
+      WRITE lv_idx TO lv_line_no NO-GROUPING.
 
       CONDENSE lv_line_no.
 

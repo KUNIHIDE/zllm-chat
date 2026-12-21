@@ -1,6 +1,6 @@
 import json
 import re
-from ipaddress import ip_address
+from ipaddress import ip_address, ip_network
 from urllib.parse import urlsplit
 
 from astrbot.api.star import Context, Star, StarTools
@@ -21,6 +21,19 @@ OPTIONS = {
 OWNER = re.compile(r"[A-Z0-9]{3}/[0-9]{3}/[A-Za-z0-9_./@-]{1,12}")
 TASK_ID = re.compile(r"[A-F0-9]{32}")
 STEP_ID = re.compile(r"[a-f0-9]{64}")
+
+
+def sap_networks(entries):
+    # 独立安装的插件仅接受单个 IP 或带前缀长度的网络地址，不纠正误填的主机位。
+    if not isinstance(entries, list):
+        raise ValueError("allowed_sap_hosts must be a list")
+    networks = set()
+    for index, raw in enumerate(entries, 1):
+        entry = raw.strip() if isinstance(raw, str) else ""
+        if not re.fullmatch(r"[0-9a-fA-F:.]+(?:/[1-9][0-9]{0,2})?", entry):
+            raise ValueError(f"Invalid SAP source at entry {index}")
+        networks.add(ip_network(entry, strict=True))
+    return networks
 
 
 class SapTaskWebhook(Platform):
@@ -51,7 +64,7 @@ class ZllmChatDeep(Star):
         manager = self.context.platform_manager
         if any(platform.config.get("webhook_uuid") == WEBHOOK_ID for platform in manager.platform_insts):
             raise RuntimeError("Duplicate SAP deep investigation webhook")
-        self.sources = {ip_address(address) for address in self.config.get("allowed_sap_hosts", [])}
+        self.sources = sap_networks(self.config.get("allowed_sap_hosts", []))
         self.runner = Runner(StarTools.get_data_dir(), self.complete,
                              step_timeout=int(self.config.get("step_timeout_seconds", 85)),
                              task_timeout=int(self.config.get("task_timeout_seconds", 720)))
@@ -93,7 +106,7 @@ class ZllmChatDeep(Star):
                 source = ip_address(request.remote_addr)
             except ValueError:
                 source = None
-            if source not in self.sources:
+            if source is None or not any(source in network for network in self.sources):
                 raise TaskError("NOT_AN_APPROVED_SAP_HOST", 403)
             if (request.content_type or "").split(";", 1)[0] != "application/json":
                 raise TaskError("EXPECTED_JSON", 415)

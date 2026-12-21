@@ -52,6 +52,8 @@ CLASS zcl_ai_tool_catalog IMPLEMENTATION.
       ( NEW zcl_ai_tool_read_job( ) )
       ( NEW zcl_ai_tool_read_transport( ) )
       ( NEW zcl_ai_tool_call_hier( ) )
+      ( NEW zcl_ai_tool_data_flow( ) )
+      ( NEW zcl_ai_tool_exec_path( ) )
       ( NEW zcl_ai_tool_analyze_dep( ) )
       ( NEW zcl_ai_tool_read_sql_context( ) )
       ( NEW zcl_ai_tool_replay_sql( ) )

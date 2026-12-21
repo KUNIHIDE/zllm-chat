@@ -2,7 +2,7 @@ import json
 import re
 from hashlib import sha256
 from hmac import compare_digest
-from ipaddress import ip_address
+from ipaddress import ip_address, ip_network
 
 from astrbot.api.web import json_response
 from astrbot.core.platform.platform import Platform, PlatformStatus
@@ -16,18 +16,33 @@ FIELDS = {"event_id", "request", "applicant", "title", "logic"}
 STAGE_FIELDS = FIELDS | {"op", "skill_b64", "abap_b64"}
 
 
+def sap_networks(entries):
+    # 本入口同时供微信与个人记忆使用。网段只用于校验来源，租户仍须逐个登记。
+    if not isinstance(entries, list):
+        raise ValueError("sources must be a list")
+    networks = set()
+    for index, raw in enumerate(entries, 1):
+        entry = raw.strip() if isinstance(raw, str) else ""
+        if not re.fullmatch(r"[0-9a-fA-F:.]+(?:/[1-9][0-9]{0,2})?", entry):
+            raise ValueError(f"Invalid SAP source at entry {index}")
+        networks.add(ip_network(entry, strict=True))
+    return networks
+
+
 class SapNotifyIngress(Platform):
     def __init__(self, queue, store, settings, route=ROUTE):
         super().__init__({"id": route, "unified_webhook_mode": True, "webhook_uuid": route}, queue)
         self.route = route
         self.store = store
-        self.sources = {ip_address(source) for source in settings["sources"]}
-        self.tenants = set(settings["tenants"])
+        self.sources = sap_networks(settings["sources"])
+        tenants = settings["tenants"]
+        if not isinstance(tenants, list) or not all(
+                isinstance(tenant, str) and re.fullmatch(r"[A-Z0-9]{3}/[0-9]{3}", tenant) for tenant in tenants):
+            raise ValueError("Invalid SAP tenant scope")
+        self.tenants = set(tenants)
         self.header_hash = settings["authorization_sha256"]
         if not self.sources or not self.tenants or not re.fullmatch(r"[a-f0-9]{64}", self.header_hash):
             raise ValueError("Notification ingress configuration is incomplete")
-        if any(not re.fullmatch(r"[A-Z0-9]{3}/[0-9]{3}", tenant) for tenant in self.tenants):
-            raise ValueError("Invalid SAP tenant scope")
         self.status = PlatformStatus.RUNNING
 
     def meta(self):
@@ -43,7 +58,8 @@ class SapNotifyIngress(Platform):
         except ValueError:
             source = None
         authorization = request.headers.get("authorization", "")
-        return (source in self.sources and len(authorization) <= 400
+        return (source is not None and any(source in network for network in self.sources)
+                and 0 < len(authorization) <= 400
                 and compare_digest(sha256(authorization.encode()).hexdigest(), self.header_hash))
 
     async def webhook_callback(self, request):

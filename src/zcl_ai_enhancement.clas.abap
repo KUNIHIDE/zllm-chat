@@ -83,6 +83,7 @@ CLASS zcl_ai_enhancement DEFINITION PUBLIC CREATE PUBLIC.
              exit_function TYPE rs38l_fnam,
              caller_program TYPE progname,
              handle_name TYPE string, declaration_line TYPE i,
+             declaration_program TYPE progname, interface_name TYPE string,
              method_name TYPE string,
              target_info_args TYPE ty_input,
              unresolved_reason TYPE string,
@@ -139,6 +140,7 @@ CLASS zcl_ai_enhancement DEFINITION PUBLIC CREATE PUBLIC.
              block_end TYPE i,
              block_facts TYPE STANDARD TABLE OF ty_block_fact WITH EMPTY KEY,
              block_facts_limited TYPE abap_bool,
+             block_bypasses TYPE zcl_ai_code_trace=>ty_bypasses, block_bypass_state TYPE string,
              options TYPE ty_options,
              coverage TYPE STANDARD TABLE OF ty_coverage WITH EMPTY KEY,
              index_candidates TYPE i, elapsed_ms TYPE i,
@@ -157,7 +159,7 @@ CLASS zcl_ai_enhancement DEFINITION PUBLIC CREATE PUBLIC.
   PROTECTED SECTION.
     TYPES: BEGIN OF ty_call,
              badi_statement TYPE string, handle_name TYPE string, declaration_line TYPE i,
-             interface_method TYPE string,
+             interface_method TYPE string, attribute TYPE abap_bool, declaration_program TYPE progname,
              is_customer_exit TYPE abap_bool,
              exit_id TYPE string,
              definition TYPE string,
@@ -170,7 +172,7 @@ CLASS zcl_ai_enhancement DEFINITION PUBLIC CREATE PUBLIC.
            BEGIN OF ty_include_edge, name TYPE progname, optional TYPE abap_bool, END OF ty_include_edge,
            ty_include_edges TYPE STANDARD TABLE OF ty_include_edge WITH EMPTY KEY.
     " 一次只解析一个物理源码单元；扫描器也可独立使用内存样例测试。
-    METHODS scan_unit IMPORTING source TYPE string_table
+    METHODS scan_unit IMPORTING source TYPE string_table inspect_attributes TYPE abap_bool DEFAULT abap_false
                       EXPORTING calls TYPE ty_calls children TYPE ty_include_edges forms TYPE ty_sites options TYPE ty_options ok TYPE abap_bool.
     METHODS include_master IMPORTING program TYPE progname RETURNING VALUE(master) TYPE progname.
     " 按仓库归属包检查显示权限；测试可用受限用户的等价权限替身。
@@ -179,7 +181,8 @@ CLASS zcl_ai_enhancement DEFINITION PUBLIC CREATE PUBLIC.
                         RETURNING VALUE(allowed) TYPE abap_bool.
     METHODS locate_block IMPORTING source TYPE string_table source_line TYPE i
       EXPORTING block_name TYPE string block_start TYPE i block_end TYPE i.
-    METHODS block_evidence IMPORTING source TYPE string_table CHANGING result TYPE ty_find_result.
+    METHODS block_evidence IMPORTING source TYPE string_table request TYPE ty_find_input OPTIONAL
+                           CHANGING result TYPE ty_find_result.
   PRIVATE SECTION.
     TYPES: BEGIN OF ty_owner,
              kind TYPE tadir-object,
@@ -188,8 +191,14 @@ CLASS zcl_ai_enhancement DEFINITION PUBLIC CREATE PUBLIC.
              subc TYPE trdir-subc,
            END OF ty_owner,
            ty_tokens TYPE STANDARD TABLE OF stokes WITH EMPTY KEY.
+    METHODS block_exits IMPORTING request TYPE ty_find_input tokens TYPE ty_tokens
+                        CHANGING result TYPE ty_find_result.
     METHODS source_owner IMPORTING program TYPE progname RETURNING VALUE(owner) TYPE ty_owner.
     METHODS parse_instance IMPORTING tokens TYPE ty_tokens stmt TYPE sstmnt RETURNING VALUE(call) TYPE ty_call.
+    METHODS link_attributes IMPORTING program TYPE progname master TYPE progname package TYPE devclass
+                            CHANGING calls TYPE ty_calls.
+    METHODS attribute_type IMPORTING source TYPE string_table attribute_name TYPE string row TYPE i col TYPE i
+                           RETURNING VALUE(intf) TYPE string.
     METHODS resolve_exit IMPORTING master TYPE progname id TYPE string
                          EXPORTING smod TYPE modsap-name func TYPE rs38l_fnam reason TYPE string hidden TYPE abap_bool.
     METHODS collect_calls IMPORTING calls TYPE ty_calls program TYPE progname master TYPE progname owner TYPE ty_owner limit TYPE i
@@ -560,7 +569,15 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
               CLEAR: handle_name, method_name.
               FIND REGEX '^([A-Z_][A-Z0-9_]*)->([A-Z_][A-Z0-9_]*)$'
                 IN second-str SUBMATCHES handle_name method_name.
-              IF sy-subrc = 0.
+              IF sy-subrc <> 0 AND inspect_attributes = abap_true.
+                " 只把静态限定名列为候选。同一宿主编译绑定及物理属性声明通过后才进入定义核对。
+                FIND REGEX '^([A-Z_/][A-Z0-9_/]*=>[A-Z_][A-Z0-9_]*)->([A-Z_][A-Z0-9_]*)$'
+                  IN second-str SUBMATCHES handle_name method_name.
+                IF sy-subrc = 0.
+                  call = VALUE #( handle_name = handle_name attribute = abap_true interface_method = method_name
+                    call_line = first-row name_line = second-row end_line = stmt-trow ).
+                ENDIF.
+              ELSEIF sy-subrc = 0.
                 READ TABLE handles WITH TABLE KEY name = handle_name INTO handle.
                 IF sy-subrc = 0 AND ( handle-type_name CP 'IF_EX_*' OR handle-type_name CP '/*/IF_EX_*' )
                    AND NOT line_exists( local_aliases[ table_line = handle-type_name ] )
@@ -593,6 +610,82 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
     IF owner-package IS NOT INITIAL AND can_display( kind = owner-kind name = owner-name ) = abap_true.
       master = candidate.
     ENDIF.
+  ENDMETHOD.
+
+  METHOD attribute_type.
+    " DA 定义坐标指向具体成员。链式 CLASS-DATA 的首词可能在很早的另一行。
+    DATA tokens TYPE ty_tokens.
+    DATA statements TYPE STANDARD TABLE OF sstmnt WITH EMPTY KEY.
+    SCAN ABAP-SOURCE source TOKENS INTO tokens STATEMENTS INTO statements WITHOUT TRMAC.
+    CHECK sy-subrc <= 1.
+    LOOP AT statements INTO DATA(st).
+      CHECK st-from > 0 AND st-to <= lines( tokens ) AND st-to >= st-from + 5.
+      CHECK tokens[ st-from ]-str = 'CLASS-DATA'.
+      DATA(pos) = st-from + 1.
+      DATA(attr) = tokens[ pos ].
+      CHECK attr-row = row AND attr-col = col AND attr-str = attribute_name.
+      DATA(parts) = VALUE string_table( ).
+      LOOP AT tokens INTO DATA(t) FROM pos TO st-to.
+        APPEND t-str TO parts.
+      ENDLOOP.
+      CHECK lines( parts ) = 5 OR ( lines( parts ) = 6 AND parts[ 6 ] = 'READ-ONLY' ).
+      CHECK parts[ 2 ] = 'TYPE' AND parts[ 3 ] = 'REF' AND parts[ 4 ] = 'TO'.
+      DATA(type_name) = parts[ 5 ].
+      FIND REGEX '^(/[A-Z0-9_]+/)?IF_EX_[A-Z0-9_]+$' IN type_name.
+      CHECK sy-subrc = 0 AND strlen( type_name ) <= 30.
+      intf = type_name.
+      RETURN.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD link_attributes.
+    " 仅沿唯一活动宿主做有界定点回读。不推断实现类、激活或运行命中。
+    CHECK master IS NOT INITIAL AND package IS NOT INITIAL.
+    DATA(main_owner) = source_owner( master ).
+    CHECK main_owner-package = package AND in_main_program( main = master program = program ) = abap_true.
+    DATA: names TYPE scr_names_tags_grades, refs TYPE scr_refs, err TYPE abap_bool, abort TYPE abap_bool,
+          source TYPE string_table, checked TYPE i, total TYPE i.
+    TRY.
+        DATA(compiler) = active_form_compiler( master ).
+        CHECK compiler IS BOUND.
+        LOOP AT calls ASSIGNING FIELD-SYMBOL(<call>) WHERE attribute = abap_true.
+          IF checked >= 8. EXIT. ENDIF.
+          ADD 1 TO checked.
+          SPLIT <call>-handle_name AT '=>' INTO DATA(cls) DATA(attr).
+          DATA(full) = '\PR:' && |{ master }| && '\TY:' && cls && '\DA:' && attr.
+          CLEAR: names, refs, err, abort.
+          compiler->get_full_names_for_range( EXPORTING p_include = program
+            p_line_from = <call>-name_line p_column_from = 0 p_line_to = <call>-name_line p_column_to = 255
+            IMPORTING p_names_tags_grades = names p_error = err p_abort = abort EXCEPTIONS OTHERS = 1 ).
+          CHECK sy-subrc = 0 AND err IS INITIAL AND abort IS INITIAL.
+          CHECK line_exists( names[ tag = 'DA' full_name = full ] ).
+          compiler->get_single_ref( EXPORTING p_full_name = full p_grade = cl_abap_compiler=>grade_definition
+            IMPORTING p_result = refs p_error = err p_abort = abort EXCEPTIONS OTHERS = 1 ).
+          CHECK sy-subrc = 0 AND err IS INITIAL AND abort IS INITIAL AND lines( refs ) = 1.
+          LOOP AT refs INTO DATA(ref) WHERE tag = 'DA' AND grade = cl_abap_compiler=>grade_definition.
+            CHECK ref-statement IS BOUND AND ref-statement->source_info IS BOUND AND ref-line > 0.
+            DATA(physical) = CONV progname( ref-statement->source_info->name ).
+            CHECK physical = ref-statement->source_info->name AND in_main_program( main = master program = physical ) = abap_true.
+            DATA(owner) = source_owner( physical ).
+            CHECK owner-package = package AND can_display( kind = owner-kind name = owner-name ) = abap_true
+              AND may_scan_program( physical ) = abap_true.
+            READ REPORT physical INTO source STATE 'A'.
+            CHECK sy-subrc = 0 AND ref-line <= lines( source ).
+            total = total + lines( source ).
+            IF total > 24000. RETURN. ENDIF.
+            DATA(intf) = attribute_type( source = source attribute_name = attr row = CONV #( ref-line ) col = CONV #( ref-column ) ).
+            CHECK intf IS NOT INITIAL.
+            DATA(bound_method) = '\TY:' && intf && '\ME:' && <call>-interface_method.
+            CHECK line_exists( names[ tag = 'ME' full_name = bound_method ] ).
+            <call>-definition = intf.
+            <call>-declaration_program = physical.
+            <call>-declaration_line = ref-line.
+          ENDLOOP.
+        ENDLOOP.
+      CATCH cx_root.
+        " 不可用时保持未解析，仍由原块提取逻辑返回调用位置。
+        RETURN.
+    ENDTRY.
   ENDMETHOD.
 
   METHOD resolve_exit.
@@ -687,6 +780,8 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
         IF hidden = abap_true. CONTINUE. ENDIF.
         verified = smod.
       ELSEIF call-interface_method IS NOT INITIAL.
+        " 无法核对的静态属性由块扫描按原样保留调用、参数和未解状态。
+        CHECK call-definition IS NOT INITIAL.
         interface_name = call-definition.
         IF interface_name = call-definition.
           SELECT exit_name FROM sxs_inter INTO TABLE definitions UP TO 2 ROWS WHERE inter_name = interface_name.
@@ -704,6 +799,11 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
         site-handle_name = call-handle_name.
         site-declaration_line = call-declaration_line.
         site-method_name = call-interface_method.
+        IF call-attribute = abap_true.
+          site-caller_program = master.
+          site-declaration_program = call-declaration_program.
+          site-interface_name = interface_name.
+        ENDIF.
       ELSEIF call-definition IS NOT INITIAL.
         def = call-definition.
         IF def = call-definition.
@@ -1276,7 +1376,8 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
             RETURN.
           ENDIF.
         ENDIF.
-        scan_unit( EXPORTING source = source IMPORTING calls = calls children = children forms = forms options = options ok = ok ).
+        scan_unit( EXPORTING source = source inspect_attributes = COND abap_bool( WHEN req-source_line > 0 THEN abap_true )
+                   IMPORTING calls = calls children = children forms = forms options = options ok = ok ).
       ELSE.
         CLEAR ok.
       ENDIF.
@@ -1308,8 +1409,12 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
       ENDLOOP.
       APPEND current TO hosts.
       ADD 1 TO result-scanned_sources.
-      IF req-anchor_type = 'INCL' AND line_exists( calls[ is_customer_exit = abap_true ] ).
+      DATA(attributes) = boolc( line_exists( calls[ attribute = abap_true ] ) ).
+      IF req-anchor_type = 'INCL' AND ( attributes = abap_true OR line_exists( calls[ is_customer_exit = abap_true ] ) ).
         caller = include_master( current ).
+      ENDIF.
+      IF attributes = abap_true.
+        link_attributes( EXPORTING program = current master = caller package = owner-package CHANGING calls = calls ).
       ENDIF.
       collect_calls( EXPORTING calls = calls program = current master = caller owner = owner limit = req-max_results
                      CHANGING result = result evidence_count = evidence_count ).
@@ -1409,7 +1514,7 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
     ENDIF.
     result-complete = boolc( result-stop_reason IS INITIAL ).
     IF req-source_line > 0.
-      block_evidence( EXPORTING source = source CHANGING result = result ).
+      block_evidence( EXPORTING source = source request = req CHANGING result = result ).
       IF result-block_facts_limited = abap_true.
         CLEAR result-complete.
         IF result-stop_reason IS INITIAL. result-stop_reason = 'BLOCK_FACT_LIMIT'. ENDIF.
@@ -1426,7 +1531,10 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
     DATA fact TYPE ty_block_fact.
     DATA macro TYPE abap_bool.
     DATA controls TYPE i.
-    DATA: previous_call TYPE i, branch_index TYPE i, branch_end TYPE i.
+    DATA previous_call TYPE i.
+    DATA: loop_depth TYPE i, has_exit TYPE abap_bool.
+    CLEAR result-block_bypasses.
+    result-block_bypass_state = 'NOT_SCANNED'.
     TYPES: BEGIN OF ty_branch,
              kind TYPE string, opener TYPE i, alternative TYPE i,
            END OF ty_branch.
@@ -1457,6 +1565,14 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
       IF first-str = 'DEFINE'. macro = abap_true. CONTINUE. ENDIF.
       IF first-str = 'END-OF-DEFINITION'. CLEAR macro. CONTINUE. ENDIF.
       CHECK macro = abap_false.
+      " 仅用于判断是否值得取旁证。是否同一分支、是否跨越了调用由过程分析器判定。
+      CASE first-str.
+        WHEN 'DO' OR 'WHILE' OR 'LOOP'. ADD 1 TO loop_depth.
+        WHEN 'ENDDO' OR 'ENDWHILE' OR 'ENDLOOP'.
+          IF loop_depth > 0. SUBTRACT 1 FROM loop_depth. ENDIF.
+        WHEN 'EXIT'.
+          IF loop_depth > 0 AND stmt-from = stmt-to. has_exit = abap_true. ENDIF.
+      ENDCASE.
       DATA(depth) = lines( branches ).
       CASE first-str.
         WHEN 'IF' OR 'CASE'.
@@ -1468,14 +1584,17 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
           container = COND string( WHEN first-str = 'ENDCASE' THEN 'CASE' ELSE 'IF' ).
           IF depth > 0 AND branches[ depth ]-kind = container. DELETE branches INDEX depth. ENDIF.
       ENDCASE.
-      IF branch_index > 0 AND first-row <= branch_end AND ( first-str = 'EXIT' OR first-str = 'RETURN'
-          OR first-str = 'RAISE' OR first-str = 'MESSAGE' OR first-str = 'LEAVE' ).
-        ASSIGN result-block_facts[ branch_index ] TO FIELD-SYMBOL(<branch>).
-        IF lines( <branch>-nearby_controls ) < 4.
+      " 同一语句可能落在多个相交的回读窗口。保留各自的物理位置，超限要显式标记。
+      IF first-str = 'EXIT' OR first-str = 'RETURN' OR first-str = 'RAISE' OR first-str = 'MESSAGE' OR first-str = 'LEAVE'.
+        LOOP AT result-block_facts ASSIGNING FIELD-SYMBOL(<branch>) WHERE kind = 'AFTER_CALL_IF'.
+          CHECK first-row <= <branch>-nearby_source-end_line.
+          IF lines( <branch>-nearby_controls ) >= 12.
+            result-block_facts_limited = abap_true. CONTINUE.
+          ENDIF.
           DATA(control_text) = source[ first-row ].
           CONDENSE control_text.
           APPEND VALUE #( line = first-row statement = control_text ) TO <branch>-nearby_controls.
-        ENDIF.
+        ENDLOOP.
       ENDIF.
       CLEAR fact.
       READ TABLE anchors WITH TABLE KEY line = first-row INTO fact.
@@ -1569,10 +1688,12 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
           OR line_exists( fact-bindings[ direction = 'IMPORTING' ] ) OR line_exists( fact-bindings[ direction = 'RECEIVING' ] ) ).
         previous_call = stmt-trow.
       ENDIF.
-      IF fact-kind = 'STATIC_ATTRIBUTE_CALL' OR fact-kind = 'UPDATE_TASK'.
-        DATA(begin) = nmax( val1 = 1 val2 = lines( branches ) - 1 ).
+      IF fact-kind = 'STATIC_ATTRIBUTE_CALL' OR fact-kind = 'UPDATE_TASK' OR fact-kind = 'USER_EXIT'
+          OR fact-kind = 'CLASSIC_BADI' OR fact-kind = 'NEW_BADI' OR fact-kind = 'CUSTOMER_EXIT' OR fact-kind = 'UNRESOLVED_CALL'.
+        DATA(begin) = nmax( val1 = 1 val2 = lines( branches ) - 5 ).
+        IF begin > 1. result-block_facts_limited = abap_true. ENDIF.
         LOOP AT branches INTO DATA(branch) FROM begin.
-          IF branch-kind = 'IF' OR branch-alternative = 0.
+          IF branch-opener > 0.
             DATA(context) = VALUE ty_nearby_control( line = branch-opener statement = source[ branch-opener ] ).
             CONDENSE context-statement.
             APPEND context TO fact-branch_path.
@@ -1585,11 +1706,105 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
         ENDLOOP.
       ENDIF.
       APPEND fact TO result-block_facts.
-      IF fact-kind = 'AFTER_CALL_IF'.
-        branch_index = lines( result-block_facts ).
-        branch_end = fact-nearby_source-end_line.
+      IF fact-kind = 'STATIC_ATTRIBUTE_CALL'.
+        " 类属性的声明可能在另一个 Include。未核实声明前只报告调用点，不能判定为已解析的增强。
+        CLEAR result-complete.
+        IF result-stop_reason IS INITIAL. result-stop_reason = 'ATTRIBUTE_TYPE_UNVERIFIED'. ENDIF.
+        LOOP AT result-coverage ASSIGNING FIELD-SYMBOL(<cov>) WHERE category = 'CLASSIC_BADI' AND state = 'COMPLETE'.
+          <cov>-state = 'PARTIAL'.
+        ENDLOOP.
+        IF lines( result-unresolved_calls ) >= 500. result-block_facts_limited = abap_true. CONTINUE. ENDIF.
+        DATA(host) = COND progname( WHEN result-entry_include IS INITIAL THEN result-entry_program ELSE result-entry_include ).
+        SPLIT fact-name AT '->' INTO DATA(handle) DATA(method).
+        APPEND VALUE #( object_type = fact-kind evidence_kind = 'CALL_SITE' program = host source_package = result-effective_package
+          handle_name = handle method_name = method call_line = fact-line end_line = fact-end_line unresolved_reason = 'ATTRIBUTE_TYPE_UNVERIFIED'
+          read_source_args = VALUE #( object_type = COND #( WHEN result-entry_include IS INITIAL THEN 'PROG' ELSE 'INCL' )
+            object_name = host start_line = fact-line end_line = fact-end_line max_lines = 80 ) ) TO result-unresolved_calls.
       ENDIF.
     ENDLOOP.
+    CHECK request-source_line > 0.
+    " FORM 名称跨文件解析未完成不妨碍核对当前已读块中的 EXIT。不补查外部定义或放宽原搜索范围。
+    IF result-block_facts_limited = abap_true
+       OR ( result-stop_reason IS NOT INITIAL AND result-stop_reason <> 'FORM_LOOKUP_LIMIT' )
+       OR lines( tokens ) > 80000 OR result-block_end - result-block_start > 12000.
+      result-block_bypass_state = 'SCOPE_LIMITED'.
+    ELSEIF has_exit = abap_true.
+      block_exits( EXPORTING request = request tokens = tokens CHANGING result = result ).
+    ELSE.
+      result-block_bypass_state = 'NO_EXPLICIT_LOOP_EXIT'.
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD block_exits.
+    " 同一份物理源码与同一过程，至多一次只读静态分析，不沿调用跨对象。
+    " 旁证最多六条，独立于事件分页和增强覆盖度，只描述 EXIT 若执行可能跳过的调用。
+    CHECK result-status = 'OK' AND result-effective_package IS NOT INITIAL
+      AND request-source_line BETWEEN result-block_start AND result-block_end AND request-max_results > 0.
+    DATA(host) = COND progname( WHEN request-anchor_type = 'INCL' THEN result-entry_include ELSE result-entry_program ).
+    CHECK ( request-anchor_type = 'INCL' OR request-anchor_type = 'PROG' )
+      AND host IS NOT INITIAL AND host = request-anchor_name
+      AND ( request-package_name IS INITIAL OR request-package_name = result-effective_package ).
+    result-block_bypass_state = 'TRACE_UNAVAILABLE'.
+    TRY.
+        DATA(reader) = NEW zcl_ai_code_trace( ).
+        DATA(path) = reader->trace( input = VALUE #( object_type = request-anchor_type object_name = host
+          package_name = result-effective_package anchor_line = request-source_line max_results = 1 ) flow = abap_false ).
+      CATCH cx_root.
+        RETURN.
+    ENDTRY.
+    CHECK path-status = 'OK' AND path-basis = 'STATIC_ACTIVE_PROCEDURE'.
+    result-block_bypass_state = 'SCOPE_MISMATCH'.
+    CHECK path-physical_include = host AND path-package_name = result-effective_package AND
+      path-first_line = result-block_start AND path-last_line = result-block_end.
+    DATA(scope) = path-scope_type.
+    DATA(id) = path-scope_name.
+    CASE scope.
+      WHEN 'METH' OR 'LOCAL_METH'.
+        SPLIT path-scope_name AT '=>' INTO DATA(cls) id.
+        CHECK cls IS NOT INITIAL AND id IS NOT INITIAL.
+        scope = 'METHOD'.
+      WHEN 'FUNC'. scope = 'FUNCTION'.
+    ENDCASE.
+    CHECK result-block_name = |{ scope } { id }|.
+    result-block_bypass_state = 'NO_STATIC_MATCH'.
+    IF line_exists( path-issues[ table_line = 'UNBALANCED_CONTROL_CONTEXT' ] ).
+      result-block_bypass_state = 'UNBALANCED_CONTEXT'. RETURN.
+    ENDIF.
+    DATA(cap) = nmin( val1 = 6 val2 = request-max_results ).
+    LOOP AT path-bypasses INTO DATA(edge) TO cap.
+      CHECK edge-opening > result-block_start AND edge-opening < edge-departure
+        AND edge-departure < edge-skipped AND edge-skipped < edge-closing AND edge-closing < result-block_end
+        AND edge-target IS NOT INITIAL.
+      " 回到本次增强扫描的词元，逐一核对循环、退出、被跳过的静态调用和循环末尾。
+      READ TABLE tokens WITH KEY row = edge-opening INTO DATA(opening).
+      CHECK sy-subrc = 0 AND ( opening-str = 'DO' OR opening-str = 'LOOP' OR opening-str = 'WHILE' )
+        AND edge-closer = |END{ opening-str }|.
+      READ TABLE tokens WITH KEY row = edge-departure INTO DATA(departure).
+      CHECK sy-subrc = 0 AND departure-str = 'EXIT'.
+      READ TABLE tokens WITH KEY row = edge-closing INTO DATA(closing).
+      CHECK sy-subrc = 0 AND closing-str = edge-closer.
+      READ TABLE tokens WITH KEY row = edge-skipped INTO DATA(call).
+      CHECK sy-subrc = 0.
+      DATA(pos) = sy-tabix + 1.
+      CHECK pos <= lines( tokens ).
+      DATA(operand) = tokens[ pos ]-str.
+      IF call-str = 'PERFORM'.
+        CHECK operand = edge-target.
+      ELSEIF call-str = 'CALL'.
+        ADD 1 TO pos. CHECK pos <= lines( tokens ).
+        CHECK ( operand = 'METHOD' AND tokens[ pos ]-str = edge-target )
+           OR ( operand = 'FUNCTION' AND tokens[ pos ]-str = |'{ edge-target }'| ).
+      ELSE.
+        CONTINUE.
+      ENDIF.
+      APPEND edge TO result-block_bypasses.
+    ENDLOOP.
+    IF lines( path-bypasses ) >= 6 OR lines( path-bypasses ) <> lines( result-block_bypasses )
+        OR result-complete = abap_false OR path-facts_partial = abap_true OR path-issues IS NOT INITIAL.
+      result-block_bypass_state = 'STATIC_PARTIAL'.
+    ELSEIF result-block_bypasses IS NOT INITIAL.
+      result-block_bypass_state = 'STATIC_CANDIDATES'.
+    ENDIF.
   ENDMETHOD.
 
   METHOD locate_block.
@@ -2046,4 +2261,3 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
     ENDLOOP.
   ENDMETHOD.
 ENDCLASS.
-

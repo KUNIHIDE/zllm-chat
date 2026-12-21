@@ -61,6 +61,7 @@ CLASS zcl_ai_reuse_requests DEFINITION PUBLIC FINAL CREATE PRIVATE.
     CLASS-METHODS safe_receipt IMPORTING message TYPE zllm_msg RETURNING VALUE(text) TYPE string.
     CLASS-METHODS check_dialog_assessment IMPORTING material TYPE string draft_question TYPE string
       RETURNING VALUE(result) TYPE ty_assessment.
+    CLASS-METHODS deliver_event IMPORTING event TYPE zai_reuse_evt RETURNING VALUE(recorded) TYPE abap_bool.
     CLASS-METHODS send IMPORTING event TYPE zai_reuse_evt RETURNING VALUE(accepted) TYPE abap_bool.
 ENDCLASS.
 
@@ -441,6 +442,8 @@ CLASS zcl_ai_reuse_requests IMPLEMENTATION.
         ENDIF.
         COMMIT WORK AND WAIT.
         status = 'OK'.
+        " 需求和通知先一起落库，首发失败时由后台按原事件号补发。
+        deliver_event( event ).
       CATCH cx_root.
         ROLLBACK WORK.
         status = 'ERROR'.
@@ -559,6 +562,7 @@ CLASS zcl_ai_reuse_requests IMPLEMENTATION.
         IF sy-subrc <> 0. status = 'ERROR'. ROLLBACK WORK. RETURN. ENDIF.
         COMMIT WORK AND WAIT.
         status = 'OK'.
+        deliver_event( event ).
       CATCH cx_root.
         ROLLBACK WORK.
         status = 'ERROR'.
@@ -597,20 +601,48 @@ CLASS zcl_ai_reuse_requests IMPLEMENTATION.
   METHOD dispatch.
     CHECK is_reviewer( ) = abap_true AND sy-batch = abap_true.
     DATA pending TYPE STANDARD TABLE OF zai_reuse_evt WITH EMPTY KEY.
-    SELECT * FROM zai_reuse_evt INTO TABLE pending UP TO 10 ROWS
+    SELECT * FROM zai_reuse_evt INTO TABLE pending UP TO 50 ROWS
       WHERE ( delivery = 'PENDING' OR delivery = 'RETRY' OR delivery = 'FILE_PENDING' OR delivery = 'FILE_RETRY' )
         AND attempts < '05'
       ORDER BY created_at event_id.
     LOOP AT pending INTO DATA(event).
-      DATA tries TYPE n LENGTH 2.
-      tries = event-attempts + 1.
-      DATA(state) = COND string( WHEN send( event ) = abap_true THEN 'RECORDED'
-        WHEN tries = '05' THEN 'FAILED' WHEN event-delivery CP 'FILE_*' THEN 'FILE_RETRY' ELSE 'RETRY' ).
-      UPDATE zai_reuse_evt SET delivery = state attempts = tries
-        WHERE event_id = event-event_id AND attempts = event-attempts AND delivery = event-delivery.
-      IF sy-subrc = 0 AND state = 'RECORDED'. ADD 1 TO count. ENDIF.
+      IF deliver_event( event ) = abap_true. ADD 1 TO count. ENDIF.
     ENDLOOP.
-    COMMIT WORK AND WAIT.
+  ENDMETHOD.
+
+  METHOD deliver_event.
+    " 前台首发与定时补发可能同时取到同一事件。按客户端和事件号互斥，锁内核对快照。
+    DATA lock_key TYPE rstable-varkey.
+    DATA current_id TYPE zai_reuse_evt-event_id.
+    DATA tries TYPE n LENGTH 2.
+    CHECK event-event_id IS NOT INITIAL AND event-mandt = sy-mandt AND event-attempts < '05'
+      AND ( event-delivery = 'PENDING' OR event-delivery = 'RETRY'
+         OR event-delivery = 'FILE_PENDING' OR event-delivery = 'FILE_RETRY' ).
+    CONCATENATE sy-mandt event-event_id INTO lock_key.
+    CALL FUNCTION 'ENQUEUE_E_TABLE'
+      EXPORTING tabname = 'ZAI_REUSE_EVT' varkey = lock_key _scope = '1'
+      EXCEPTIONS foreign_lock = 1 system_failure = 2 OTHERS = 3.
+    CHECK sy-subrc = 0.
+    TRY.
+        SELECT SINGLE event_id FROM zai_reuse_evt INTO current_id
+          WHERE event_id = event-event_id AND attempts = event-attempts AND delivery = event-delivery.
+        IF sy-subrc = 0.
+          tries = event-attempts + 1.
+          DATA(state) = COND string( WHEN send( event ) = abap_true THEN 'RECORDED'
+            WHEN tries = '05' THEN 'FAILED' WHEN event-delivery CP 'FILE_*' THEN 'FILE_RETRY' ELSE 'RETRY' ).
+          UPDATE zai_reuse_evt SET delivery = state attempts = tries
+            WHERE event_id = event-event_id AND attempts = event-attempts AND delivery = event-delivery.
+          IF sy-subrc = 0.
+            COMMIT WORK AND WAIT.
+            IF state = 'RECORDED'. recorded = abap_true. ENDIF.
+          ENDIF.
+        ENDIF.
+      CATCH cx_root.
+        " 只撤销本次回执更新，已提交的事件仍可补发。
+        ROLLBACK WORK.
+    ENDTRY.
+    CALL FUNCTION 'DEQUEUE_E_TABLE'
+      EXPORTING tabname = 'ZAI_REUSE_EVT' varkey = lock_key _scope = '1'.
   ENDMETHOD.
 
   METHOD send.

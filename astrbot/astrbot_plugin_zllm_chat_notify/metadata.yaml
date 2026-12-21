@@ -2,5 +2,5 @@ name: astrbot_plugin_zllm_chat_notify
 display_name: ZAI ABAP 需求通知
 desc: 将 ZAI 需求通知发送给已绑定的 ABAP 开发者。
 author: ZLLM_CHAT
-version: 0.4.0
+version: 0.5.0
 astrbot_version: ">=4.28.0,<5.0.0"

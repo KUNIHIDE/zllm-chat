@@ -10,6 +10,7 @@
 | --- | --- |
 | 读取、检索活动 ABAP 源码 | `READ_SOURCE`、`SEARCH_SOURCE` |
 | 查看 DDIC、对象元数据及静态调用关系 | `READ_DDIC`、`GET_OBJECT_INFO`、`FIND_REFERENCES`、`GET_CALL_HIERARCHY` |
+| 追踪活动源码中的变量传递、分支和提前退出 | [`TRACE_DATA_FLOW`、`TRACE_EXECUTION_PATH`](docs/CODE_TRACE.md) |
 | 预览实际授权表数据、执行直接输入或活动源码中的受支持 SELECT | `READ_TABLE_DATA` |
 | 读取订单长文本和指定接口日志消息 | `READ_BUSINESS_TEXT` |
 | 搜索枫竹丹青的 SAP 配置文章并读取正文和分页 | `READ_FENGINFO` |

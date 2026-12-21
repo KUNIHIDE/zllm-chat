@@ -1,7 +1,9 @@
 {
   "allowed_sap_hosts": {
-    "description": "实际发起深度查证的 SAP 应用服务器 IP",
+    "description": "SAP 应用服务器来源 IP 或 CIDR 网段",
     "type": "list",
+    "items": {"type": "string"},
+    "hint": "每项填一个地址或网段，如 192.168.5.188 或 192.168.5.0/24。任务仍绑定原出口 IP、系统、客户端及账号。保存后重载插件。",
     "default": []
   },
   "provider_id": {

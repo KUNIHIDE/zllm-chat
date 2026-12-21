@@ -8,7 +8,9 @@ SAP 以登录账号完成意图、技能和工具校验，通过现有 SM59 HTTP
 
 ## AstrBot 配置
 
-将 `astrbot/astrbot_plugin_zllm_chat_deep` 整目录作为插件安装。填写 `allowed_sap_hosts` 中实际发起连接的 SAP 应用服务器 IP，选择 `provider_id`，并配置一致的内网 `approved_local_base_url`。插件只接受精确来源地址，并校验所选提供方的实际 API 地址。应用服务器统一从 SAP 当前身份形成任务归属，插件侧还将来源地址纳入归属核对。
+将 `astrbot/astrbot_plugin_zllm_chat_deep` 整目录作为插件安装。选择 `provider_id`，并配置一致的内网 `approved_local_base_url`。插件校验所选提供方的实际 API 地址。
+
+从 1.1.0 起，`allowed_sap_hosts` 支持精确 IP 和 CIDR 网段，例如 `["192.168.5.0/24", "127.0.0.1"]`。使用 AstrBot 实际看到的来源地址，填写正确的网络地址和前缀长度。更改后重载插件。深度入口只在来源层限制访问，开放网段内的所有主机都可向该入口提交模型请求。每个任务仍与首次连接的实际来源 IP、SAP 系统、客户端及登录账号绑定。多台应用服务器部署时，续查需要保持同一出口。
 
 `POST /api/v1/webhooks/platforms/zllm-chat-deep` 接收 `submit`、`sync`、`resume`、`recover` 和 `cancel`。模型步骤使用 `task_id + step_id` 去重，工具回执使用 `call_id` 对齐。任务进行中返回 202，已完成的模型步骤返回 OpenAI 兼容回执。SQLite 保存任务状态、当前请求和此前步骤回执，超过一天的记录在后续提交时清理。原连接未收到已完成的答案时，同一账号可用原编号取回最终答复。
 

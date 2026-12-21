@@ -242,7 +242,7 @@ CLASS lcl_chat_worker IMPLEMENTATION.
           zcl_ai_chat_async_pipe=>publish_progress( request_id = gv_progress_id phase = 'PREPARE' ).
         ENDIF.
         result-error = go_session->send( iv_prompt = prompt iv_request_id = gv_request
-          iv_image_context = result-image_context it_frozen_skills = frozen ).
+          iv_image_context = result-image_context it_frozen_skills = frozen iv_review_enabled = request-review_enabled ).
       ENDIF.
       result-skill_notice = go_session->get_skill_notice( ).
     ENDIF.

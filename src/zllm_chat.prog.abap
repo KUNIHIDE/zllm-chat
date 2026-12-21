@@ -46,6 +46,7 @@ CLASS lcl_event_receiver IMPLEMENTATION.
     DATA lv_font_value TYPE string.
     DATA lv_font_scale TYPE i.
     DATA lv_chat_mode TYPE string.
+    DATA lv_review_mode TYPE string.
     DATA lv_mode_revision TYPE i.
     lv_action = action.
     " 先解码完整的 POST 数据，再将动作和正文交给应用层。
@@ -106,6 +107,7 @@ CLASS lcl_event_receiver IMPLEMENTATION.
     ENDIF.
     IF lv_action = 'CHAT_MODE' OR lv_action = 'SEND' OR lv_action = 'Q2'.
       PERFORM get_post_value USING postdata `chat_mode` CHANGING lv_chat_mode.
+      PERFORM get_post_value USING postdata `review_mode` CHANGING lv_review_mode.
       DATA(lv_mode_revision_text) = CONV string( '' ).
       PERFORM get_post_value USING postdata `mode_revision` CHANGING lv_mode_revision_text.
       IF strlen( lv_mode_revision_text ) BETWEEN 1 AND 9 AND lv_mode_revision_text CO '0123456789'.
@@ -116,7 +118,8 @@ CLASS lcl_event_receiver IMPLEMENTATION.
       iv_draft_action = lv_draft_action iv_session_id = lv_session_id iv_file_id = lv_file_id
       iv_skill_payload = lv_skill_payload iv_skill_etag = lv_skill_etag
       iv_view_token = lv_view_token iv_entry_new = CONV abap_bool( boolc( lv_entry_new = '1' ) )
-      iv_ticket = lv_ticket iv_font_scale = lv_font_scale iv_chat_mode = lv_chat_mode iv_mode_revision = lv_mode_revision ).
+      iv_ticket = lv_ticket iv_font_scale = lv_font_scale iv_chat_mode = lv_chat_mode
+      iv_review_mode = lv_review_mode iv_mode_revision = lv_mode_revision ).
   ENDMETHOD.
 ENDCLASS.
 

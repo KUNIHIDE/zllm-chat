@@ -18,6 +18,7 @@ CLASS zcl_ai_chat_async_pipe DEFINITION PUBLIC FINAL CREATE PRIVATE.
              resume_of_request TYPE sysuuid_c32,
              conversation_id TYPE sysuuid_c32,
              finish_from_checkpoint TYPE abap_bool,
+             review_enabled TYPE abap_bool,
              image_mime TYPE string,
              image_context TYPE string,
              snapshot_json TYPE string,
@@ -399,8 +400,11 @@ CLASS zcl_ai_chat_async_pipe IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD deep_binding.
-    CHECK request-conversation_id IS NOT INITIAL.
-    binding = |{ request-conversation_id }/{ request-resume_of_request }/{ request-finish_from_checkpoint }|.
+    IF request-conversation_id IS NOT INITIAL.
+      binding = |{ request-conversation_id }/{ request-resume_of_request }/{ request-finish_from_checkpoint }|.
+    ENDIF.
+    " 保留旧请求的封存口径，仅显式开启时追加标志。
+    IF request-review_enabled = abap_true. binding = binding && '/REVIEW'. ENDIF.
   ENDMETHOD.
 
   METHOD lock_deep_link.

@@ -440,8 +440,14 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
       issue = 'Unresolved or ambiguous alias.'. RETURN.
     ENDIF.
     DATA table_kind TYPE dd02l-tabclass.
-    SELECT SINGLE tabclass INTO table_kind FROM dd02l WHERE tabname = item-name AND as4local = 'A' AND as4vers = '0000'.
-    IF table_kind = 'VIEW' AND item-name = 'ZMCHA'.
+    DATA client_dependent TYPE dd02l-clidep.
+    SELECT SINGLE tabclass clidep INTO (table_kind, client_dependent) FROM dd02l
+      WHERE tabname = item-name AND as4local = 'A' AND as4vers = '0000'.
+    IF key_profile( item-name ) IS NOT INITIAL AND client_dependent <> abap_true.
+      issue = |当前系统缺少可按客户端读取的活动库存来源 { item-name }，未执行重查。|. RETURN.
+    ENDIF.
+    IF item-name = 'ZMCHA'.
+      IF table_kind <> 'VIEW'. issue = '库存来源与已核验的数据库视图类型不符。'. RETURN. ENDIF.
       DATA view_kind TYPE dd25l-viewclass.
       SELECT SINGLE viewclass INTO view_kind FROM dd25l
         WHERE viewname = item-name AND as4local = 'A' AND as4vers = '0000'.
@@ -1199,7 +1205,12 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
     DATA(batch_row) = answer-rows[ 1 ].
     DATA(quantity) = batch_row-cells[ name = 'MENGE' ]-value.
     DATA(blocked) = batch_row-cells[ name = 'ZDJSL' ]-value.
-    DATA output_row TYPE zmm020_output.
+    " 只投影单行去留所需的字段。数量沿用已核验报表 TY_KUCUN 的类型，不依赖客户 ALV 结构。
+    TYPES: BEGIN OF ty_batch_output,
+             matnr TYPE mchb-matnr, werks TYPE mchb-werks, lgort TYPE mchb-lgort, charg TYPE mchb-charg,
+             menge TYPE mseg-menge, zdjsl TYPE mchb-cspem, meins TYPE mara-meins, sobkz TYPE mslb-sobkz,
+           END OF ty_batch_output.
+    DATA output_row TYPE ty_batch_output.
     output_row-matnr = stock-matnr. output_row-werks = stock-werks.
     output_row-lgort = stock-lgort. output_row-charg = stock-charg.
     output_row-menge = quantity. output_row-zdjsl = blocked.
@@ -1240,7 +1251,7 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
     CHECK stock_filter( name = 'S_UMWRK' actual = '' line = 1345 ) = abap_true.
 
     " 原投影未提供 SOBKZ，普通批次行初始化为空；下面只模拟与行保留有关的输出字段。
-    DATA output TYPE STANDARD TABLE OF zmm020_output WITH EMPTY KEY.
+    DATA output TYPE STANDARD TABLE OF ty_batch_output WITH EMPTY KEY.
     APPEND output_row TO output.
     stock_stage( step = 'IT_OUTPUT_APPEND' line = 1636 state = 'KEPT' before_rows = 0 after_rows = lines( output )
       observed = |追加到 IT_OUTPUT，数量 { answer-stock_quantity } { answer-stock_unit }。| ).
@@ -1291,33 +1302,34 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
     DATA(limit) = request-max_rows.
     IF limit = 0. limit = 5. ENDIF.
     limit = limit + 1.
-    " 固定 SQL 仅接受类型化业务键。Open SQL 继承当前客户端。
-    FIELD-SYMBOLS <rows> TYPE ANY TABLE.
-    ADD 1 TO answer-lookups.
-    CASE source-name.
-      WHEN 'MARD'.
-        DATA mard_rows TYPE STANDARD TABLE OF mard WITH EMPTY KEY.
-        SELECT * INTO TABLE mard_rows UP TO limit ROWS FROM mard
-          WHERE matnr = material AND werks = plant AND lgort = storage.
-        ASSIGN mard_rows TO <rows>.
-      WHEN 'MCHB'.
-        DATA mchb_rows TYPE STANDARD TABLE OF mchb WITH EMPTY KEY.
-        SELECT * INTO TABLE mchb_rows UP TO limit ROWS FROM mchb
-          WHERE matnr = material AND werks = plant AND lgort = storage AND charg = batch.
-        ASSIGN mchb_rows TO <rows>.
-      WHEN 'ZCHB'.
-        DATA zchb_rows TYPE STANDARD TABLE OF zchb WITH EMPTY KEY.
-        SELECT * INTO TABLE zchb_rows UP TO limit ROWS FROM zchb
-          WHERE matnr = material AND werks = plant AND lgort = storage AND charg = batch.
-        ASSIGN zchb_rows TO <rows>.
-      WHEN 'ZMCHA'.
-        DATA zmcha_rows TYPE STANDARD TABLE OF zmcha WITH EMPTY KEY.
-        SELECT * INTO TABLE zmcha_rows UP TO limit ROWS FROM zmcha
-          WHERE matnr = material AND werks = plant AND charg = batch.
-        ASSIGN zmcha_rows TO <rows>.
-      WHEN OTHERS.
-        result-status = 'AUTHORIZATION_DENIED'. RETURN.
-    ENDCASE.
+    FIELD-SYMBOLS <rows> TYPE STANDARD TABLE.
+    " 来源必须在已核验的业务键目录内。通用读取按键形状选择固定条件，不根据模型输入拼装 SQL。
+    DATA(shape) = concat_lines_of( table = profile sep = ',' ).
+    DATA rows_ref TYPE REF TO data.
+    TRY.
+        CREATE DATA rows_ref TYPE STANDARD TABLE OF (source-name).
+        ASSIGN rows_ref->* TO <rows>.
+        CASE shape.
+          WHEN 'MATNR,WERKS,LGORT'.
+            ADD 1 TO answer-lookups.
+            SELECT * FROM (source-name) INTO TABLE <rows> UP TO limit ROWS
+              WHERE matnr = material AND werks = plant AND lgort = storage.
+          WHEN 'MATNR,WERKS,LGORT,CHARG'.
+            ADD 1 TO answer-lookups.
+            SELECT * FROM (source-name) INTO TABLE <rows> UP TO limit ROWS
+              WHERE matnr = material AND werks = plant AND lgort = storage AND charg = batch.
+          WHEN 'MATNR,WERKS,CHARG'.
+            ADD 1 TO answer-lookups.
+            SELECT * FROM (source-name) INTO TABLE <rows> UP TO limit ROWS
+              WHERE matnr = material AND werks = plant AND charg = batch.
+          WHEN OTHERS.
+            result-status = 'AUTHORIZATION_DENIED'. RETURN.
+        ENDCASE.
+      CATCH cx_sy_create_data_error cx_sy_dynamic_osql_error cx_sy_open_sql_db.
+        result-status = 'SOURCE_UNAVAILABLE'.
+        issue = |库存来源 { source-name } 的活动结构或查询不可用，不能判定为零行。|.
+        RETURN.
+    ENDTRY.
     result-status = 'OK'.
     LOOP AT <rows> ASSIGNING FIELD-SYMBOL(<data_row>).
       IF sy-tabix >= limit. result-truncated = abap_true. EXIT. ENDIF.

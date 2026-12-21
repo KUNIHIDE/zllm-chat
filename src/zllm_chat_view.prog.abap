@@ -76,6 +76,7 @@ CLASS lcl_chat_view DEFINITION FINAL CREATE PRIVATE.
              retry_available TYPE abap_bool,
              font_scale TYPE i,
              deep_mode TYPE abap_bool,
+             review_enabled TYPE abap_bool,
              show_live_run TYPE abap_bool,
              live_run TYPE zcl_ai_chat_async_pipe=>ty_run_log,
              run_logs TYPE zcl_ai_chat_async_pipe=>ty_run_logs,
@@ -306,6 +307,8 @@ CLASS lcl_chat_view IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD navigation.
+    DATA(review_pressed) = COND string( WHEN is_history-review_enabled = abap_true THEN 'true' ELSE 'false' ).
+    DATA(review_label) = COND string( WHEN is_history-review_enabled = abap_true THEN '开' ELSE '关' ).
     rv_html =
       '<div class="left" id="chatNav" role="navigation" aria-label="会话导航" tabindex="-1">'
       && '<div class="leftInner">'
@@ -323,6 +326,10 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && ' onclick="return requestReuseAction(&quot;REUSE_OPEN&quot;)">需求管理</button>'.
     rv_html = rv_html && '<button type="button" class="menu navAction"'
       && ' onclick="return requestReuseAction(&quot;REUSE_FROM_CHAT&quot;)">从对话生成技能</button>'.
+    rv_html = rv_html && |<button type="button" class="menu navAction" id="chatReviewToggle" aria-pressed="{ review_pressed }"|
+      && ' aria-label="模型复核" title="从下一题生效，仅适用于支持证据复核的问题。"'
+      && ' onmousedown="return keepDraftFocus();" onclick="return toggleChatReview();">模型复核'
+      && |<span id="chatReviewLabel" class="reviewSetting">{ review_label }</span></button>|.
     rv_html = rv_html && '<div class="section">Quick Actions</div>'
       && '<button type="button" class="menu quickButton" onclick="chooseQuick(&quot;Q2&quot;)">分析程序</button>'
       && session_navigation( is_history )
@@ -947,6 +954,10 @@ CLASS lcl_chat_view IMPLEMENTATION.
     IF answer-boundary IS NOT INITIAL.
       rv_html = rv_html && '<p>' && escape_text( answer-boundary ) && '</p>'.
     ENDIF.
+    IF answer-raw_text IS NOT INITIAL.
+      rv_html = rv_html && '<div class="markdownReply"><pre class="replyRaw"><span>'
+        && escape_text( iv_text = answer-raw_text iv_line_break = '&#10;' ) && '</span></pre></div>'.
+    ENDIF.
     IF answer-notice IS NOT INITIAL.
       rv_html = rv_html && '<p>' && escape_text( answer-notice ) && '</p>'.
     ENDIF.
@@ -1110,6 +1121,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
     DATA(lv_send_disabled) = COND string( WHEN is_history-skills-mode IS NOT INITIAL OR is_history-busy = abap_true
       OR is_history-paused = abap_true OR is_history-retry_available = abap_true THEN ` disabled="disabled"` ).
     DATA(chat_mode) = COND string( WHEN is_history-deep_mode = abap_true THEN 'deep' ELSE 'normal' ).
+    DATA(review_mode) = COND string( WHEN is_history-review_enabled = abap_true THEN 'on' ELSE 'off' ).
     IF is_history-draft_prompt IS NOT INITIAL.
       " 用占位字符保护开头的换行，页面初始化时移除。
       lv_draft = ` ` && escape_text( iv_text = is_history-draft_prompt iv_line_break = '&#10;' ).
@@ -1122,6 +1134,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && |<input type="hidden" name="view_token" value="{ escape_text( iv_text = CONV string( is_history-view_token ) ) }">|
       && '<input type="hidden" id="quick_mode" name="quick_mode" value="' && lv_mode && '">'
       && |<input type="hidden" id="chatMode" name="chat_mode" value="{ chat_mode }">|
+      && |<input type="hidden" id="chatReviewMode" name="review_mode" value="{ review_mode }">|
       && '<input type="hidden" id="chatModeRevision" name="mode_revision" value="0">'
       && '<input type="hidden" id="program_b64" name="program_b64" value="">'
       && '<input type="hidden" id="conversation_id" name="conversation_id" value="">'
@@ -1298,6 +1311,9 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '.navAction{display:block;width:100%;border:0;font:inherit;text-align:left;cursor:pointer;}'
       && '.navAction.menuPrimary{font-weight:bold;}'
       && '.navAction.menu{background:transparent;}.navAction.menu:hover{background:#26364d;}'
+      && '.reviewSetting{display:inline-block;margin-left:.55em;padding:1px .5em;color:#edf2fa;background:#43536b;border-radius:1em;}'
+      && '#chatReviewToggle[aria-pressed="true"] .reviewSetting{color:#102538;background:#86e4c4;font-weight:bold;}'
+      && '#chatReviewToggle:focus{outline:1px solid #8eb1fa;}'
       && '.sessionEntry{margin:3px 0;padding:4px 7px;color:#dbe4f1;}'
       && '.sessionCurrent{background:#26364d;border-left:2px solid #8eb1fa;}'
       && '.sessionTitle{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;'
@@ -1777,7 +1793,8 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '  if(mode){field("program_b64").value=utf8ToBase64Url(name);}'
       && '  hidden.value=utf8ToBase64Url(p.value);'
       && '  if(!liveViewToken){return true;}return beginChat("SEND",{quick_mode:mode,program_b64:field("program_b64").value,'
-      && '    prompt_b64:hidden.value,chat_mode:field("chatMode").value,mode_revision:field("chatModeRevision").value});'
+      && '    prompt_b64:hidden.value,chat_mode:field("chatMode").value,review_mode:field("chatReviewMode").value,'
+      && '    mode_revision:field("chatModeRevision").value});'
       && '}'.
   ENDMETHOD.
 
@@ -1920,14 +1937,25 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '    labelText(field("chatRunStatus"),"无法打开文件下载，请重试。");'
       && '  }return false;'
       && '}'
-      && 'function selectChatMode(mode){'
-      && '  var choice=field("chatMode"),revision=field("chatModeRevision");'
-      && '  if(!choice||mode===choice.value){return false;}'
+      && 'function syncChatReview(){'
+      && '  var button=field("chatReviewToggle"),label=field("chatReviewLabel"),setting=field("chatReviewMode");'
+      && '  if(!button||!label||!setting){return;}var enabled=setting.value==="on";'
+      && '  button.setAttribute("aria-pressed",enabled?"true":"false");labelText(label,enabled?"开":"关");'
+      && '}'
+      && 'function toggleChatReview(){'
+      && '  return setChatModes(field("chatMode").value,field("chatReviewMode").value==="on"?"off":"on");'
+      && '}'
+      && 'function selectChatMode(mode){return setChatModes(mode,field("chatReviewMode").value);}'
+      " 两项选择共用一个序号，发送时随本题一起提交。切换不重载输入区。
+      && 'function setChatModes(mode,review){'
+      && '  var choice=field("chatMode"),setting=field("chatReviewMode"),revision=field("chatModeRevision");'
+      && '  if(!choice||!setting||!revision||(mode===choice.value&&review===setting.value)){return false;}'
       && '  var next=String(Number(revision.value)+1);'
-      && '  if(liveViewToken&&!postLive("CHAT_MODE",{chat_mode:mode,mode_revision:next})){'
-      && '    labelText(field("quickError"),"无法保存问答模式，请重试。");return false;'
+      && '  if(liveViewToken&&!postLive("CHAT_MODE",{chat_mode:mode,review_mode:review,mode_revision:next})){'
+      && '    labelText(field("quickError"),"无法保存问答设置，请重试。");return false;'
       && '  }'
-      && '  choice.value=mode;revision.value=next;'
+      && '  setting.value=review;revision.value=next;syncChatReview();'
+      && '  if(choice.value===mode){return false;}choice.value=mode;'
       && '  field("chatNormal").setAttribute("aria-pressed",mode==="normal"?"true":"false");'
       && '  field("chatDeep").setAttribute("aria-pressed",mode==="deep"?"true":"false");'
       && '  fitChat();return false;'
@@ -2046,7 +2074,11 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '    var status=decodeLive(packet[8]);'
       && '    if(kind==="RESULT"){'
       && '      replaceHistory(packet[10],decodeLive(packet[11]),decodeLive(packet[12]),packet[6]==="1"&&packet[7]===liveTicket);'
-      && '      replacePanel("chatNav",decodeLive(packet[13]));replacePanel("chatContext",decodeLive(packet[14]));'
+      " 迟到的结果会重绘侧栏。以输入区内的最新选择恢复按钮，不覆盖下一题设置。
+      && '      var reviewFocus=document.activeElement===field("chatReviewToggle");'
+      && '      replacePanel("chatNav",decodeLive(packet[13]));syncChatReview();'
+      && '      if(reviewFocus&&field("chatReviewToggle")){field("chatReviewToggle").focus();}'
+      && '      replacePanel("chatContext",decodeLive(packet[14]));'
       && '      field("chatAttachment").innerHTML=decodeLive(packet[15]);'
       && '      labelText(field("chatSkillButton"),"本会话技能 ("+Number(packet[16])+")");'
       && '    }'
