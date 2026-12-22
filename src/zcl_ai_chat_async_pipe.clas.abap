@@ -97,6 +97,20 @@ CLASS zcl_ai_chat_async_pipe DEFINITION PUBLIC FINAL CREATE PRIVATE.
     CLASS-METHODS unlock_checkpoint IMPORTING request_id TYPE sysuuid_c32.
     CLASS-METHODS save_checkpoint IMPORTING request_id TYPE sysuuid_c32 payload TYPE xstring RETURNING VALUE(saved) TYPE abap_bool.
     CLASS-METHODS load_checkpoint IMPORTING request_id TYPE sysuuid_c32 RETURNING VALUE(payload) TYPE xstring.
+    TYPES: BEGIN OF ty_sweep,
+             examined TYPE i,
+             eligible TYPE i,
+             removed TYPE i,
+             protected TYPE i,
+             busy TYPE i,
+             uncertain TYPE i,
+             more TYPE abap_bool,
+           END OF ty_sweep.
+    " 独立维护事务。默认只核查，按当前客户端和当前账号逐个任务复核。
+    CLASS-METHODS sweep_checkpoints IMPORTING apply TYPE abap_bool DEFAULT abap_false task_id TYPE sysuuid_c32 OPTIONAL
+      RETURNING VALUE(stats) TYPE ty_sweep.
+    CLASS-METHODS has_deep_link IMPORTING conversation_id TYPE sysuuid_c32 RETURNING VALUE(found) TYPE abap_bool.
+    CLASS-METHODS has_checkpoint_rows IMPORTING request_id TYPE sysuuid_c32 RETURNING VALUE(found) TYPE abap_bool.
     CLASS-METHODS latest_checkpoint RETURNING VALUE(request_id) TYPE sysuuid_c32.
     CLASS-METHODS clear_checkpoint IMPORTING request_id TYPE sysuuid_c32.
     CLASS-METHODS save_deep_step IMPORTING request_id TYPE sysuuid_c32 step TYPE ty_deep_step
@@ -125,9 +139,12 @@ CLASS zcl_ai_chat_async_pipe DEFINITION PUBLIC FINAL CREATE PRIVATE.
            END OF ty_skill_seal.
     CLASS-DATA gv_worker_context TYPE abap_bool.
     CONSTANTS gc_checkpoint_ttl TYPE i VALUE 86400.
+    CONSTANTS gc_sweep_limit TYPE i VALUE 16.
     CONSTANTS gc_checkpoint_format TYPE i VALUE 1.
-    CONSTANTS gc_checkpoint_size TYPE i VALUE 2097152.
+    CONSTANTS gc_checkpoint_size TYPE i VALUE 4194304.
     CONSTANTS gc_queued_seconds TYPE i VALUE 30.
+    CLASS-METHODS task_retained IMPORTING request_id TYPE sysuuid_c32 cutoff TYPE timestampl
+      RETURNING VALUE(keep) TYPE abap_bool.
     CLASS-METHODS checkpoint_cutoff RETURNING VALUE(cutoff) TYPE timestampl.
 ENDCLASS.
 
@@ -315,16 +332,135 @@ CLASS zcl_ai_chat_async_pipe IMPLEMENTATION.
     cutoff = cl_abap_tstmp=>subtractsecs( tstmp = now secs = gc_checkpoint_ttl ).
   ENDMETHOD.
 
+  METHOD has_deep_link.
+    CHECK valid_request_id( conversation_id ) = abap_true.
+    " 解码失败不能当作没有任务。分块残留同样阻止淘汰。
+    DATA id TYPE sysuuid_c32.
+    TRY.
+        SELECT SINGLE conv_id FROM zllm_chat_hist INTO id
+          WHERE relid = 'DX' AND owner = sy-uname AND conv_id = conversation_id.
+        found = boolc( sy-subrc = 0 ).
+      CATCH cx_sy_open_sql_db.
+        found = abap_true.
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD has_checkpoint_rows.
+    CHECK valid_request_id( request_id ) = abap_true.
+    DATA id TYPE sysuuid_c32.
+    SELECT SINGLE conv_id FROM zllm_chat_hist INTO id
+      WHERE relid IN ( 'DP', 'DM' ) AND owner = sy-uname AND conv_id = request_id.
+    found = boolc( sy-subrc = 0 ).
+  ENDMETHOD.
+
+  METHOD task_retained.
+    " DX 按会话编号存储，标题才是任务编号。DP 与 DM 共用最后一次活动时间。
+    DATA task_title TYPE zllm_chat_hist-title.
+    DATA id TYPE sysuuid_c32.
+    task_title = request_id.
+    SELECT SINGLE conv_id FROM zllm_chat_hist INTO id
+      WHERE owner = sy-uname AND relid = 'DX' AND title = task_title AND srtf2 = 0.
+    IF sy-subrc = 0. keep = abap_true. RETURN. ENDIF.
+    SELECT SINGLE conv_id FROM zllm_chat_hist INTO id
+      WHERE owner = sy-uname AND relid IN ( 'DP', 'DM' ) AND conv_id = request_id AND updated_at >= cutoff.
+    keep = boolc( sy-subrc = 0 ).
+  ENDMETHOD.
+
+  METHOD sweep_checkpoints.
+    " 在独立工作单元执行。每次最多检查 16 份，先按元数据筛选，再在锁内复核。
+    DATA ids TYPE STANDARD TABLE OF sysuuid_c32 WITH EMPTY KEY.
+    DATA scope TYPE RANGE OF sysuuid_c32.
+    IF task_id IS SUPPLIED.
+      CHECK valid_request_id( task_id ) = abap_true.
+      APPEND VALUE #( sign = 'I' option = 'EQ' low = task_id ) TO scope.
+    ENDIF.
+    DATA keys TYPE STANDARD TABLE OF zllm_chat_hist-title WITH EMPTY KEY.
+    DATA cutoff TYPE timestampl.
+    DATA row TYPE zllm_chat_hist.
+    DATA format TYPE i.
+    DATA key TYPE ty_key.
+    key-owner = sy-uname.
+    TRY.
+        cutoff = checkpoint_cutoff( ).
+        " 最多 20 个关联会话，加上本批候选和 1 条更多标记。
+        SELECT conv_id FROM zllm_chat_hist INTO TABLE ids UP TO 37 ROWS
+          WHERE relid = 'DP' AND owner = sy-uname AND srtf2 = 0 AND updated_at < cutoff AND conv_id IN scope
+          ORDER BY updated_at conv_id.
+      CATCH cx_root.
+        stats-uncertain = 1. RETURN.
+    ENDTRY.
+    CHECK ids IS NOT INITIAL.
+    " 与首次登记、归档、删除共用账号锁。任务使用非累积锁，不等待正在执行的后台。
+    CALL FUNCTION 'ENQUEUE_EZLLM_CHAT_OWNER'
+      EXPORTING mode_zllm_chat_hist = 'X' mandt = sy-mandt relid = 'CH' owner = sy-uname _scope = '1'
+      EXCEPTIONS OTHERS = 1.
+    IF sy-subrc <> 0. stats-busy = 1. RETURN. ENDIF.
+    TRY.
+        " DX 没有首分块时无法可靠识别任务。关联异常或超过会话容量时保留所有候选。
+        DATA link_count TYPE i.
+        SELECT COUNT( DISTINCT conv_id ) FROM zllm_chat_hist INTO link_count WHERE relid = 'DX' AND owner = sy-uname.
+        SELECT title FROM zllm_chat_hist INTO TABLE keys UP TO 21 ROWS
+          WHERE relid = 'DX' AND owner = sy-uname AND srtf2 = 0.
+        IF link_count <> lines( keys ) OR link_count > 20. stats-uncertain = 1. ENDIF.
+        IF lines( ids ) > 36. stats-more = abap_true. ENDIF.
+        LOOP AT keys INTO DATA(title).
+          IF strlen( title ) <> 32 OR valid_request_id( CONV #( title ) ) <> abap_true.
+            ADD 1 TO stats-uncertain. EXIT.
+          ENDIF.
+        ENDLOOP.
+        IF stats-uncertain = 0.
+          LOOP AT ids INTO DATA(id).
+            IF line_exists( keys[ table_line = id ] ). ADD 1 TO stats-protected. CONTINUE. ENDIF.
+            IF stats-examined >= gc_sweep_limit. stats-more = abap_true. EXIT. ENDIF.
+            ADD 1 TO stats-examined.
+            IF valid_request_id( id ) <> abap_true. ADD 1 TO stats-uncertain. CONTINUE. ENDIF.
+            CALL FUNCTION 'ENQUEUE_EZLLM_CHAT_OWNER'
+              EXPORTING mode_zllm_chat_hist = 'X' mandt = sy-mandt relid = 'DP' owner = sy-uname conv_id = id _scope = '1'
+              EXCEPTIONS OTHERS = 1.
+            IF sy-subrc <> 0. ADD 1 TO stats-busy. CONTINUE. ENDIF.
+            TRY.
+                CLEAR: format, row.
+                key-conv_id = id.
+                IMPORT format = format FROM DATABASE zllm_chat_hist(dp) TO row ID key.
+                IF sy-subrc <> 0 OR format <> gc_checkpoint_format OR row-updated_at IS INITIAL.
+                  ADD 1 TO stats-uncertain.
+                ELSEIF task_retained( request_id = id cutoff = cutoff ) = abap_true.
+                  ADD 1 TO stats-protected.
+                ELSE.
+                  ADD 1 TO stats-eligible.
+                  IF apply = abap_true.
+                    DELETE FROM DATABASE zllm_chat_hist(dp) ID key.
+                    IF sy-subrc = 0.
+                      DELETE FROM DATABASE zllm_chat_hist(dm) ID key.
+                      COMMIT WORK AND WAIT.
+                      ADD 1 TO stats-removed.
+                    ELSE.
+                      ROLLBACK WORK. ADD 1 TO stats-uncertain.
+                    ENDIF.
+                  ENDIF.
+                ENDIF.
+              CATCH cx_root.
+                IF apply = abap_true. ROLLBACK WORK. ENDIF.
+                ADD 1 TO stats-uncertain.
+            ENDTRY.
+            CALL FUNCTION 'DEQUEUE_EZLLM_CHAT_OWNER'
+              EXPORTING mode_zllm_chat_hist = 'X' mandt = sy-mandt relid = 'DP' owner = sy-uname conv_id = id
+                        _scope = '1' _synchron = abap_true.
+          ENDLOOP.
+        ENDIF.
+      CATCH cx_root.
+        ADD 1 TO stats-uncertain.
+    ENDTRY.
+    CALL FUNCTION 'DEQUEUE_EZLLM_CHAT_OWNER'
+      EXPORTING mode_zllm_chat_hist = 'X' mandt = sy-mandt relid = 'CH' owner = sy-uname _scope = '1' _synchron = abap_true.
+  ENDMETHOD.
+
   METHOD save_checkpoint.
     CHECK valid_request_id( request_id ) = abap_true AND payload IS NOT INITIAL AND xstrlen( payload ) <= gc_checkpoint_size.
     DATA(key) = VALUE ty_key( owner = sy-uname conv_id = request_id ).
     DATA row TYPE zllm_chat_hist.
     GET TIME STAMP FIELD row-updated_at.
     TRY.
-        DATA(cutoff) = checkpoint_cutoff( ).
-        " 与普通会话的 CH 区分。此区只按当前客户端与账号保存和淘汰。
-        DELETE FROM zllm_chat_hist WHERE ( relid = 'DP' OR relid = 'DM' )
-          AND owner = sy-uname AND updated_at < cutoff.
         EXPORT format = gc_checkpoint_format checkpoint = payload TO DATABASE zllm_chat_hist(dp) FROM row ID key COMPRESSION ON.
         saved = boolc( sy-subrc = 0 ).
         IF saved = abap_true. COMMIT WORK AND WAIT. ELSE. ROLLBACK WORK. ENDIF.
@@ -341,20 +477,32 @@ CLASS zcl_ai_chat_async_pipe IMPLEMENTATION.
     DATA format TYPE i.
     TRY.
         IMPORT format = format checkpoint = payload FROM DATABASE zllm_chat_hist(dp) TO row ID key.
-        IF sy-subrc <> 0 OR format <> gc_checkpoint_format OR xstrlen( payload ) > gc_checkpoint_size
-           OR row-updated_at < checkpoint_cutoff( ). CLEAR payload. ENDIF.
+        IF sy-subrc <> 0 OR format <> gc_checkpoint_format OR xstrlen( payload ) > gc_checkpoint_size.
+          CLEAR payload. RETURN.
+        ENDIF.
+        DATA(cutoff) = checkpoint_cutoff( ).
+        IF row-updated_at < cutoff AND task_retained( request_id = request_id cutoff = cutoff ) = abap_false.
+          CLEAR payload.
+        ENDIF.
       CATCH cx_root.
         CLEAR payload.
     ENDTRY.
   ENDMETHOD.
 
   METHOD latest_checkpoint.
+    " 已绑定任务统一在原会话恢复。直接续查只列未绑定且最近仍有活动的检查点。
+    DATA ids TYPE STANDARD TABLE OF sysuuid_c32 WITH EMPTY KEY.
     TRY.
         DATA(cutoff) = checkpoint_cutoff( ).
-        SELECT conv_id FROM zllm_chat_hist INTO request_id UP TO 1 ROWS
-          WHERE relid = 'DP' AND owner = sy-uname AND srtf2 = 0 AND updated_at >= cutoff
+        SELECT conv_id FROM zllm_chat_hist INTO TABLE ids UP TO 42 ROWS
+          WHERE relid IN ( 'DP', 'DM' ) AND owner = sy-uname AND srtf2 = 0 AND updated_at >= cutoff
           ORDER BY updated_at DESCENDING conv_id.
-        ENDSELECT.
+        LOOP AT ids INTO DATA(id).
+          IF linked_conversation( id ) IS NOT INITIAL. CONTINUE. ENDIF.
+          SELECT SINGLE conv_id FROM zllm_chat_hist INTO request_id
+            WHERE relid = 'DP' AND owner = sy-uname AND conv_id = id AND srtf2 = 0.
+          IF sy-subrc = 0. EXIT. ENDIF.
+        ENDLOOP.
       CATCH cx_root.
         CLEAR request_id.
     ENDTRY.
@@ -393,7 +541,11 @@ CLASS zcl_ai_chat_async_pipe IMPLEMENTATION.
     DATA row TYPE zllm_chat_hist.
     TRY.
         IMPORT model_step = step FROM DATABASE zllm_chat_hist(dm) TO row ID key.
-        IF sy-subrc <> 0 OR row-updated_at < checkpoint_cutoff( ). CLEAR step. ENDIF.
+        IF sy-subrc <> 0. CLEAR step. RETURN. ENDIF.
+        DATA(cutoff) = checkpoint_cutoff( ).
+        IF row-updated_at < cutoff AND task_retained( request_id = request_id cutoff = cutoff ) = abap_false.
+          CLEAR step.
+        ENDIF.
       CATCH cx_root.
         CLEAR step.
     ENDTRY.

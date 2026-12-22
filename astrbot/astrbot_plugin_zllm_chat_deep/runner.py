@@ -8,6 +8,10 @@ import time
 from pathlib import Path
 
 
+DEFAULT_TASK_TIMEOUT = 1800
+RETRYABLE_ERRORS = {"MODEL_TIMEOUT", "MODEL_UNAVAILABLE"}
+
+
 def encode(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True, allow_nan=False)
 
@@ -28,6 +32,13 @@ def evidence(messages):
         except ValueError:
             value = content
         if isinstance(value, dict):
+            if message.get("name") == "RESTORE_RECEIPT":
+                # 同一页从正文切回定位信息时没有新证据。偏移微调也不延长空转预算。
+                offset = value.get("offset", 0)
+                if (value.get("status") == "OK" and isinstance(value.get("call_id"), str)
+                        and type(offset) is int and offset >= 0):
+                    result.append(fingerprint(["RESTORE_RECEIPT", value["call_id"], offset // 32000]))
+                continue
             if value.get("status") in {"NOT_EXECUTED", "EXECUTION_ERROR", "AUDIT_UNAVAILABLE", "NOT_PROCESSED"}:
                 continue
             value = {key: item for key, item in value.items()
@@ -44,7 +55,7 @@ class TaskError(Exception):
 
 class Runner:
     def __init__(self, directory: Path, complete, *, clock=time.time,
-                 step_timeout=85, task_timeout=720, workers=4):
+                 step_timeout=85, task_timeout=DEFAULT_TASK_TIMEOUT, workers=4):
         directory.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(directory / "steps.sqlite3")
         self.db.row_factory = sqlite3.Row
@@ -132,6 +143,9 @@ class Runner:
         if task["state"] == "CANCELED":
             raise TaskError("TASK_CANCELED", 410)
         if step["reply"] is not None:
+            # 单步失败后再接回时，原任务可能已经到期。保留已完成的有效回执。
+            if step["reason"] in RETRYABLE_ERRORS and self.clock() >= task["created"] + self.task_timeout:
+                return self.interrupted("TASK_TIMEOUT")
             return json.loads(step["reply"])
         if task["current"] != step_id:
             raise TaskError("STALE_STEP", 409)
@@ -147,7 +161,7 @@ class Runner:
         step = self.get_step(task_id, step_id)
         # A stale resume request may read its receipt, but cannot reopen a closed task.
         if step is not None and task["current"] == step_id and task["state"] == "PARTIAL":
-            if step["reason"] in {"MODEL_TIMEOUT", "MODEL_UNAVAILABLE"} and self.clock() < task["created"] + self.task_timeout:
+            if step["reason"] in RETRYABLE_ERRORS and self.clock() < task["created"] + self.task_timeout:
                 with self.db:
                     self.db.execute("UPDATE step SET reply=NULL,reason=NULL WHERE task_id=? AND id=?",
                                     (task_id, step_id))
@@ -193,6 +207,8 @@ class Runner:
                     if remaining <= 0:
                         raise TimeoutError
                     reply = await self.complete(request)
+                    if self.clock() >= deadline:
+                        raise TimeoutError
             choices = reply.get("choices") or []
             if len(choices) != 1 or choices[0].get("message", {}).get("role") != "assistant":
                 raise ValueError("invalid model reply")
@@ -220,7 +236,7 @@ class Runner:
         except asyncio.CancelledError:
             raise
         except Exception:
-            reason = "MODEL_UNAVAILABLE"
+            reason = "TASK_TIMEOUT" if self.clock() >= deadline else "MODEL_UNAVAILABLE"
             state = "PARTIAL"
             reply = self.interrupted(reason)
         with self.db:

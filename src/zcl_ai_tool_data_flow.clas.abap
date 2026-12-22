@@ -9,15 +9,14 @@ CLASS zcl_ai_tool_data_flow IMPLEMENTATION.
   METHOD zif_llm_tool~get_tool_details.
     DATA input TYPE zcl_ai_code_trace=>ty_input.
     result-name = 'TRACE_DATA_FLOW'. result-type = zif_llm_tool=>type_function.
-    result-description = 'Trace possible ABAP transfers, clears, table operands and named parameters of one symbol. '
-      && 'Read bindings from caller. hops give first static references for exact function or class calls, one level only. '
-      && 'Verify keys, branch guards and skipped or partial links with READ_SOURCE. Static evidence only. Page by next_offset.'.
+    result-description = 'Track one ABAP value at a use or test. states.incoming/outgoing point to origins (0 unknown entry), including overwrites and SY-SUBRC. '
+      && 'See hops for one level of static calls and PERFORM, candidate writes, guards and later use. Read the source before concluding. Incomplete facts are not execution proof.'.
     result-parameters-data_desc ?= cl_abap_typedescr=>describe_by_data( input ).
     result-parameters-descriptions = VALUE #(
       ( fieldname = 'object_type' description = 'PROG or INCL (physical source), METH or FUNC.' )
       ( fieldname = 'object_name' description = 'Exact active name. METH: CLASS=>METHOD or CLASS=>INTERFACE~METHOD.' )
       ( fieldname = 'package_name' description = 'Exact package if constrained, otherwise empty.' )
-      ( fieldname = 'anchor_line' description = 'Physical line inside the selected procedure. Zero if a single procedure.' )
+      ( fieldname = 'anchor_line' description = 'Physical use, check or call line. Receives the pre-statement state. Zero for one procedure.' )
       ( fieldname = 'anchor_column' description = 'One-based physical column when needed. Otherwise zero.' )
       ( fieldname = 'symbol' description = 'Required exact ABAP name, e.g. work area, field symbol or component.' )
       ( fieldname = 'offset' description = 'Zero to start, then next_offset with the same inputs.' )

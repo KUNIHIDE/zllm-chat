@@ -39,7 +39,6 @@ CLASS zcl_ai_chat_files DEFINITION PUBLIC FINAL CREATE PRIVATE.
 
   PRIVATE SECTION.
     TYPES: BEGIN OF ty_key, owner TYPE syuname, conv_id TYPE sysuuid_c32, END OF ty_key.
-    CLASS-METHODS cutoff RETURNING VALUE(result) TYPE timestampl RAISING cx_parameter_invalid_range cx_parameter_invalid_type.
     CLASS-METHODS csv IMPORTING data TYPE zcl_ai_tool_read_table_data=>ty_result RETURNING VALUE(body) TYPE xstring.
     CLASS-METHODS csv_cell IMPORTING value TYPE string RETURNING VALUE(cell) TYPE string.
     CLASS-METHODS xlsx IMPORTING data TYPE zcl_ai_tool_read_table_data=>ty_result RETURNING VALUE(body) TYPE xstring.
@@ -195,20 +194,13 @@ CLASS zcl_ai_chat_files IMPLEMENTATION.
     valid = boolc( sy-subrc = 0 ).
   ENDMETHOD.
 
-  METHOD cutoff.
-    DATA now TYPE timestampl.
-    GET TIME STAMP FIELD now.
-    result = cl_abap_tstmp=>subtractsecs( tstmp = now secs = 86400 ).
-  ENDMETHOD.
-
   METHOD stage.
     CHECK valid_id( blob-file-id ) = abap_true AND blob-body IS NOT INITIAL AND xstrlen( blob-body ) <= max_file_bytes.
     DATA(key) = VALUE ty_key( owner = sy-uname conv_id = blob-file-id ).
     DATA row TYPE zllm_chat_hist.
     GET TIME STAMP FIELD row-updated_at.
     TRY.
-        DATA(expired) = cutoff( ).
-        DELETE FROM zllm_chat_hist WHERE relid = 'GF' AND owner = sy-uname AND updated_at < expired.
+        " 临时文件没有可靠的任务编号。由会话归档事务按文件编号确认并清除，写入时不清扫别的任务。
         EXPORT file = blob TO DATABASE zllm_chat_hist(gf) FROM row ID key COMPRESSION ON.
         saved = boolc( sy-subrc = 0 ).
         IF saved = abap_true. COMMIT WORK AND WAIT. ELSE. ROLLBACK WORK. ENDIF.
@@ -224,7 +216,7 @@ CLASS zcl_ai_chat_files IMPLEMENTATION.
     DATA row TYPE zllm_chat_hist.
     TRY.
         IMPORT file = blob FROM DATABASE zllm_chat_hist(gf) TO row ID key.
-        IF sy-subrc <> 0 OR row-updated_at < cutoff( ) OR blob-file-id <> id. CLEAR blob. ENDIF.
+        IF sy-subrc <> 0 OR blob-file-id <> id OR xstrlen( blob-body ) > max_file_bytes. CLEAR blob. ENDIF.
       CATCH cx_root.
         CLEAR blob.
     ENDTRY.

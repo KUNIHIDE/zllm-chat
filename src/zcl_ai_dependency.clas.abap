@@ -98,16 +98,39 @@ CLASS zcl_ai_dependency IMPLEMENTATION.
       ADD 1 TO idx. process_unit( queue[ idx ] ).
     ENDWHILE.
     output-coverage-total_dependencies = lines( groups ).
-    LOOP AT groups INTO DATA(group).
-      IF lines( output-dependencies ) >= limit. output-coverage-results_truncated = abap_true. EXIT. ENDIF.
-      APPEND group TO output-dependencies.
-    ENDLOOP.
+    IF lines( groups ) <= limit.
+      APPEND LINES OF groups TO output-dependencies.
+    ELSE.
+      " 只在超限时轮流取各类关系，避免排在前面的类成员挤掉表读取等关系。
+      " 保留各类内部的对象顺序，较小上限得到相同前缀。
+      TYPES: BEGIN OF ty_bucket, kind TYPE string, rel TYPE string, hits TYPE i, END OF ty_bucket,
+             BEGIN OF ty_pick, rank TYPE i, pos TYPE i, END OF ty_pick.
+      DATA buckets TYPE HASHED TABLE OF ty_bucket WITH UNIQUE KEY kind rel.
+      DATA picks TYPE STANDARD TABLE OF ty_pick WITH EMPTY KEY.
+      LOOP AT groups ASSIGNING FIELD-SYMBOL(<dep>).
+        DATA(pos) = sy-tabix.
+        READ TABLE buckets ASSIGNING FIELD-SYMBOL(<bucket>) WITH TABLE KEY kind = <dep>-object_type rel = <dep>-relation.
+        IF sy-subrc <> 0.
+          INSERT VALUE #( kind = <dep>-object_type rel = <dep>-relation ) INTO TABLE buckets ASSIGNING <bucket>.
+        ENDIF.
+        ADD 1 TO <bucket>-hits.
+        APPEND VALUE #( rank = <bucket>-hits pos = pos ) TO picks.
+      ENDLOOP.
+      SORT picks BY rank pos.
+      LOOP AT picks INTO DATA(pick) TO limit.
+        APPEND groups[ pick-pos ] TO output-dependencies.
+      ENDLOOP.
+      output-coverage-results_truncated = abap_true.
+    ENDIF.
     IF output-coverage-issues IS INITIAL.
       output-coverage-complete = abap_true. output-coverage-stop_reason = 'REQUESTED_SCOPE_EXHAUSTED'.
     ELSE.
       output-coverage-stop_reason = 'PARTIAL'.
     ENDIF.
     output-message = 'Direct dependencies of the visible active sources. Counts refer to verified sites.'.
+    IF output-coverage-results_truncated = abap_true.
+      output-message = output-message && ' Display sampled across target types and relations.'.
+    ENDIF.
     result = output.
   ENDMETHOD.
 
@@ -339,4 +362,3 @@ CLASS zcl_ai_dependency IMPLEMENTATION.
     ELSE. output-coverage-samples_truncated = abap_true. ENDIF.
   ENDMETHOD.
 ENDCLASS.
-

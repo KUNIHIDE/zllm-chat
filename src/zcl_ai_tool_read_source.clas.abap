@@ -31,6 +31,12 @@ CLASS zcl_ai_tool_read_source DEFINITION
         message        TYPE string,
         range_complete  TYPE sap_bool,
         next_start_line TYPE i,
+
+        " 物理 Include 的整份活动源码指纹。函数相对行号另保留，不与物理行号混用。
+        physical_include TYPE string,
+        physical_start_line TYPE i,
+        physical_end_line TYPE i,
+        source_sha256 TYPE string,
       END OF ty_output.
 
   PRIVATE SECTION.
@@ -146,6 +152,10 @@ CLASS ZCL_AI_TOOL_READ_SOURCE IMPLEMENTATION.
 
     output-truncated =
       ls_result-truncated.
+    output-physical_include = ls_result-physical_include.
+    output-physical_start_line = ls_result-physical_start_line.
+    output-physical_end_line = ls_result-physical_end_line.
+    output-source_sha256 = ls_result-source_sha256.
     output-range_complete = ls_result-range_complete.
     output-next_start_line = ls_result-next_start_line.
 
@@ -278,7 +288,9 @@ CLASS ZCL_AI_TOOL_READ_SOURCE IMPLEMENTATION.
       'Read ABAP source by line. After SEARCH_SOURCE, read around the hit using its object type, name and line. '
       && 'On OK, range_complete means the requested range is exhausted. '
       && 'Continue only at a positive next_start_line, keeping the original end_line. '
-      && 'Past EOF returns zero lines. An entire object requires coverage of lines 1 through total_lines.'.
+      && 'Past EOF returns zero lines. An entire object requires coverage of lines 1 through total_lines. '
+      && 'Use physical_include, physical_start_line and source_sha256 for same-version trace alignment. '
+      && 'Without them, object-relative lines alone do not identify an Include location.'.
 
     result-type =
       zif_llm_tool=>type_function.
@@ -288,4 +300,3 @@ CLASS ZCL_AI_TOOL_READ_SOURCE IMPLEMENTATION.
 
   ENDMETHOD.
 ENDCLASS.
-

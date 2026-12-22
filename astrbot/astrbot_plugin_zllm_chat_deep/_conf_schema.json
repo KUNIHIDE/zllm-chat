@@ -22,8 +22,8 @@
     "default": 85
   },
   "task_timeout_seconds": {
-    "description": "整道深度查证的总执行秒数",
+    "description": "整道深度查证的总执行秒数（含排队和断线时间，接回不重新计时）",
     "type": "int",
-    "default": 720
+    "default": 1800
   }
 }

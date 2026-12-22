@@ -26,6 +26,12 @@ CLASS zcl_ai_repository DEFINITION
         message        TYPE string,
         range_complete  TYPE sap_bool,
         next_start_line TYPE i,
+
+        " 物理 Include 的整份活动源码指纹。函数相对行号另保留，不与物理行号混用。
+        physical_include TYPE string,
+        physical_start_line TYPE i,
+        physical_end_line TYPE i,
+        source_sha256 TYPE string,
       END OF ty_read_result.
 
     TYPES: BEGIN OF ty_source_target,
@@ -303,10 +309,13 @@ CLASS zcl_ai_repository DEFINITION
       RETURNING
         VALUE(rv_success) TYPE sap_bool.
 
+    CLASS-METHODS physical_digest IMPORTING source TYPE ty_source RETURNING VALUE(value) TYPE string.
     METHODS read_function_source
       IMPORTING
         iv_function_name TYPE string
       EXPORTING
+        ev_first TYPE i
+        ev_digest TYPE string
         et_source TYPE ty_source
       CHANGING
         cv_include_name TYPE string
@@ -670,7 +679,21 @@ ENDMETHOD.
   ENDMETHOD.
 
 
+  METHOD physical_digest.
+    " 与调用图及路径分析使用同一口径。只对经过读取检查的完整物理源码计算。
+    CHECK source IS NOT INITIAL.
+    TRY.
+        cl_abap_message_digest=>calculate_hash_for_char(
+          EXPORTING if_algorithm = 'SHA256' if_data = concat_lines_of( table = source sep = cl_abap_char_utilities=>newline )
+          IMPORTING ef_hashstring = DATA(hex) ).
+        value = to_lower( hex ).
+      CATCH cx_root.
+        CLEAR value.
+    ENDTRY.
+  ENDMETHOD.
+
   METHOD read_function_source.
+    CLEAR: ev_first, ev_digest.
     DATA: lv_function TYPE rs38l-name, lv_include TYPE rs38l-include,
           lt_source TYPE ty_source, lt_tokens TYPE STANDARD TABLE OF stokes,
           lt_statements TYPE STANDARD TABLE OF sstmnt, ls_stmt TYPE sstmnt,
@@ -732,6 +755,8 @@ ENDMETHOD.
       RETURN.
     ENDIF.
     " 沿用 FUNC 的函数内行号；INCL 读取仍以 Include 的物理行号为准。
+    ev_first = lv_first.
+    IF ev_digest IS REQUESTED. ev_digest = physical_digest( lt_source ). ENDIF.
     APPEND LINES OF lt_source FROM lv_first TO lv_last TO et_source.
     rv_success = abap_true.
   ENDMETHOD.
@@ -1614,6 +1639,7 @@ ENDMETHOD.
   ENDMETHOD.
 
   METHOD read_object.
+    DATA: first_row TYPE i, function_hash TYPE string.
 
     DATA:
       lv_object_type TYPE string,
@@ -1734,6 +1760,8 @@ ENDMETHOD.
             EXPORTING
               iv_function_name = lv_object_name
             IMPORTING
+              ev_first       = first_row
+              ev_digest      = function_hash
               et_source = lt_source
             CHANGING
               cv_include_name = lv_include
@@ -1810,6 +1838,34 @@ ENDMETHOD.
     ENDIF.
     rs_result-source         = lv_source.
     rs_result-message        = 'Source read successfully.'.
+
+    " 只有可验证的物理源码才发布位置。类/接口展开视图仍然使用原有对象内行号。
+    CHECK lv_returned > 0 AND lv_start > 0 AND lv_end >= lv_start.
+    DATA(physical) = lv_include.
+    DATA(offset) = 0.
+    CASE lv_object_type.
+      WHEN 'INCL' OR 'PROG'.
+        CHECK strlen( lv_object_name ) <= 40.
+        physical = lv_object_name.
+        rs_result-source_sha256 = physical_digest( lt_source ).
+      WHEN 'FUNC'.
+        CHECK first_row > 0.
+        offset = first_row - 1.
+        rs_result-source_sha256 = function_hash.
+      WHEN 'METH'.
+        " 方法展开正文不一定等于物理 Include，逐行相同才标为可对照。
+        CHECK physical IS NOT INITIAL.
+        DATA active_lines TYPE ty_source.
+        DATA(program) = CONV progname( physical ).
+        READ REPORT program INTO active_lines STATE 'A'.
+        CHECK sy-subrc = 0 AND active_lines = lt_source.
+        rs_result-source_sha256 = physical_digest( lt_source ).
+      WHEN OTHERS. RETURN.
+    ENDCASE.
+    CHECK rs_result-source_sha256 IS NOT INITIAL AND physical IS NOT INITIAL.
+    rs_result-physical_include = physical.
+    rs_result-physical_start_line = lv_start + offset.
+    rs_result-physical_end_line = lv_end + offset.
 
   ENDMETHOD.
 
@@ -2552,4 +2608,3 @@ ENDMETHOD.
 
   ENDMETHOD.
 ENDCLASS.
-

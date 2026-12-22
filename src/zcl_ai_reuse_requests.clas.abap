@@ -85,18 +85,26 @@ CLASS zcl_ai_reuse_requests IMPLEMENTATION.
     WHILE last_complete > 0.
       READ TABLE messages INDEX last_complete ASSIGNING FIELD-SYMBOL(<last>).
       IF <last>-role = zif_llm_client=>role_assistant AND <last>-tool_calls IS INITIAL
-        AND <last>-content IS NOT INITIAL AND <last>-name <> 'ZAI_HISTORY_QUERY' AND <last>-name <> 'ZAI_USER_IMAGE'.
+        AND <last>-content IS NOT INITIAL AND <last>-name <> 'ZAI_HISTORY_QUERY' AND <last>-name <> 'ZAI_USER_IMAGE'
+        AND <last>-name <> 'ZAI_MEMORY'.
         EXIT.
       ENDIF.
       SUBTRACT 1 FROM last_complete.
     ENDWHILE.
     IF last_complete = 0. result-status = 'NO_DIALOG'. RETURN. ENDIF.
+    " 个人记忆整轮跳过，原问题序号仍用于匹配执行记录。
+    DATA memory_turns TYPE HASHED TABLE OF i WITH UNIQUE KEY table_line.
     DATA(total) = 0.
-    LOOP AT messages TRANSPORTING NO FIELDS TO last_complete WHERE role = zif_llm_client=>role_user.
-      ADD 1 TO total.
+    LOOP AT messages ASSIGNING FIELD-SYMBOL(<row>) TO last_complete.
+      IF <row>-role = zif_llm_client=>role_user.
+        ADD 1 TO total.
+      ELSEIF <row>-role = zif_llm_client=>role_assistant AND <row>-name = 'ZAI_MEMORY'.
+        INSERT total INTO TABLE memory_turns.
+      ENDIF.
     ENDLOOP.
-    IF total = 0. result-status = 'NO_DIALOG'. RETURN. ENDIF.
-    DATA(first) = total - 3.
+    IF total <= lines( memory_turns ). result-status = 'NO_DIALOG'. RETURN. ENDIF.
+    DATA(first) = total - lines( memory_turns ) - 3.
+    DATA(business) = 0.
     DATA(question) = 0.
     DATA(receipts) = 0.
     DATA(sections) = VALUE string_table( ).
@@ -110,7 +118,9 @@ CLASS zcl_ai_reuse_requests IMPLEMENTATION.
         ADD 1 TO question.
         CLEAR: turn, receipts.
       ENDIF.
-      CHECK question > 0 AND question >= first.
+      CHECK question > 0 AND NOT line_exists( memory_turns[ table_line = question ] ).
+      IF message-role = zif_llm_client=>role_user. ADD 1 TO business. ENDIF.
+      CHECK business >= first.
       DATA(text) = CONV string( '' ).
       DATA(prefix) = CONV string( '' ).
       DATA(limit) = 0.

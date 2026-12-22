@@ -9,7 +9,7 @@ from astrbot.core.platform.platform import Platform, PlatformStatus
 from astrbot.core.platform.platform_metadata import PlatformMetadata
 from astrbot.core.provider.sources.openai_source import ProviderOpenAIOfficial
 
-from .runner import Runner, TaskError
+from .runner import DEFAULT_TASK_TIMEOUT, Runner, TaskError
 
 
 WEBHOOK_ID = "zllm-chat-deep"
@@ -67,7 +67,7 @@ class ZllmChatDeep(Star):
         self.sources = sap_networks(self.config.get("allowed_sap_hosts", []))
         self.runner = Runner(StarTools.get_data_dir(), self.complete,
                              step_timeout=int(self.config.get("step_timeout_seconds", 85)),
-                             task_timeout=int(self.config.get("task_timeout_seconds", 720)))
+                             task_timeout=int(self.config.get("task_timeout_seconds", DEFAULT_TASK_TIMEOUT)))
         self.webhook = SapTaskWebhook(manager.event_queue, self.handle)
         manager.platform_insts.append(self.webhook)
 
@@ -152,6 +152,9 @@ class ZllmChatDeep(Star):
             headers = {"Cache-Control": "no-store"}
             if reply is None:
                 return json_response({"state": "RUNNING"}, status_code=202, headers=headers)
+            # 整题超时不可重试，单步超时仍交给 SAP 按原任务接回。
+            if reply.get("error", {}).get("code") == "TASK_TIMEOUT":
+                return json_response(reply, status_code=422, headers=headers)
             return json_response(reply, status_code=504 if "error" in reply else 200, headers=headers)
         except TaskError as exc:
             return json_response({"error": {"code": exc.code}}, status_code=exc.status)

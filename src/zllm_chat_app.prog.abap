@@ -1018,7 +1018,7 @@ CLASS lcl_chat_app IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD send_prompt.
-    IF zcl_ai_chat_async_pipe=>read_deep_link( ms_entry-conv_id ) IS NOT INITIAL.
+    IF zcl_ai_chat_async_pipe=>has_deep_link( ms_entry-conv_id ) = abap_true.
       restore_deep_link( ).
       refresh( iv_patch = 'RESULT' ).
       RETURN.
@@ -1031,6 +1031,10 @@ CLASS lcl_chat_app IMPLEMENTATION.
     IF iv_deep = abap_true.
       FIND REGEX '^(/深度查证|/续查|/结束查证)([[:space:]]|$)' IN prompt.
       IF sy-subrc <> 0. prompt = |/深度查证 { prompt }|. ENDIF.
+    ENDIF.
+    IF mt_attachments IS INITIAL AND mv_image_context IS INITIAL.
+      DATA(local_prompt) = lcl_chat_session=>local_memory_prompt( prompt ).
+      IF local_prompt IS NOT INITIAL. prompt = local_prompt. ENDIF.
     ENDIF.
     DATA(base) = COND lcl_chat_session=>ty_snapshot( WHEN ms_live_snapshot IS INITIAL THEN ms_saved ELSE ms_live_snapshot ).
     DATA selector TYPE REF TO lcl_chat_session.
@@ -1112,6 +1116,9 @@ CLASS lcl_chat_app IMPLEMENTATION.
   METHOD restore_deep_link.
     DATA(link) = zcl_ai_chat_async_pipe=>read_deep_link( ms_entry-conv_id ).
     IF link IS INITIAL.
+      IF zcl_ai_chat_async_pipe=>has_deep_link( ms_entry-conv_id ) = abap_true.
+        mv_status = '原任务记录暂时无法读取，已保留会话及结果，请稍后重新打开。'. RETURN.
+      ENDIF.
       DATA(user_count) = 0.
       LOOP AT ms_saved-messages TRANSPORTING NO FIELDS WHERE role = 'U'. ADD 1 TO user_count. ENDLOOP.
       IF line_exists( mt_run_logs[ question = user_count deep = abap_true ] ). mv_status = '已有深度查证结果。'. ENDIF.
@@ -1142,7 +1149,10 @@ CLASS lcl_chat_app IMPLEMENTATION.
     DATA(patch) = CONV string( 'STATUS' ).
     DATA(old_status) = mv_status.
     DATA(changed) = collect_run_progress( ).
-    IF link-task_id <> mv_link_task.
+    IF link IS INITIAL AND zcl_ai_chat_async_pipe=>has_deep_link( ms_entry-conv_id ) = abap_true.
+      mv_busy = abap_false. mv_retry_available = abap_true. mv_link_restored = abap_true.
+      mv_status = '暂时无法读取查证状态。重试只会重新查询原任务。'.
+    ELSEIF link-task_id <> mv_link_task.
       " 另一个窗口可能已完成归档。当前窗口只重新读取，不再追加问题或结果。
       lcl_chat_store=>load( EXPORTING iv_id = ms_entry-conv_id IMPORTING es_entry = DATA(entry)
         es_snapshot = DATA(snapshot) ev_error = mv_status et_run_logs = DATA(logs) et_muted_deployments = DATA(muted) ).
@@ -1189,18 +1199,13 @@ CLASS lcl_chat_app IMPLEMENTATION.
           IF reconnect_error IS INITIAL. mv_status = '连接中断，正在接回原查证任务……'. ENDIF.
         ENDIF.
       ELSE.
-        " 没有可用检查点时保留已存的原问题，并释放此会话的发送入口。
-        DATA(discard_error) = lcl_chat_store=>discard_deep( is_entry = ms_entry iv_task = mv_link_task ).
-        IF discard_error IS INITIAL.
-          mv_busy = abap_false.
-          close_worker( ).
-          finish_ticket( ).
-          mv_status = '深度查证已中断，当前没有可用的检查点。原问题已保存。'.
-          patch = 'RESULT'.
-        ELSE.
-          mv_busy = abap_true.
-          mv_status = discard_error.
-        ENDIF.
+        " 空读可能来自锁竞争、旧格式或暂时不可见。保留关联，只允许重查状态。
+        mv_busy = abap_false.
+        close_worker( ).
+        mv_retry_available = abap_true.
+        mv_link_restored = abap_true.
+        mv_status = '暂未读到可用检查点。重试只查原任务状态，放弃重试前会再核对任务。'.
+        patch = 'RESULT'.
       ENDIF.
     ENDIF.
     IF iv_refresh = abap_true AND ( patch = 'RESULT' OR changed = abap_true OR mv_status <> old_status ).
@@ -1260,6 +1265,12 @@ CLASS lcl_chat_app IMPLEMENTATION.
         RETURN.
       WHEN 'RUN_RETRY'.
         CHECK mv_busy = abap_false AND mv_retry_available = abap_true.
+        IF mv_link_task IS NOT INITIAL AND mv_link_restored = abap_true.
+          CLEAR mv_retry_available.
+          poll_deep_link( iv_refresh = abap_false ).
+          refresh( iv_patch = 'RESULT' ).
+          RETURN.
+        ENDIF.
         DATA retry_error TYPE string.
         IF mv_run_prompt CP '/深度查证 *' AND mv_link_task IS INITIAL. retry_error = register_deep( ). ENDIF.
         IF retry_error IS INITIAL. retry_error = launch_run( mv_run_prompt ). ENDIF.
@@ -1591,8 +1602,13 @@ CLASS lcl_chat_app IMPLEMENTATION.
     IF mv_paused = abap_false.
       IF reply-error IS INITIAL.
         clear_attachment( ).
-        archive_run_log( ).
-        save_transcript( ).
+        " 记忆操作不占会话名额或问题序号，不触碰此前的存档和执行记录。
+        IF messages IS NOT INITIAL AND messages[ lines( messages ) ]-name = 'ZAI_MEMORY'.
+          ms_live_snapshot = ms_run_base.
+        ELSE.
+          archive_run_log( ).
+          save_transcript( ).
+        ENDIF.
         finish_ticket( ).
       ELSE.
         " 失败的会话可能保留部分本题回执。重试从接受本题前的快照开始，避免追加重复问题。

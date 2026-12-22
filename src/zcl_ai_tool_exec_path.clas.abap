@@ -9,15 +9,15 @@ CLASS zcl_ai_tool_exec_path IMPLEMENTATION.
   METHOD zif_llm_tool~get_tool_details.
     DATA input TYPE zcl_ai_code_trace=>ty_input.
     result-name = 'TRACE_EXECUTION_PATH'. result-type = zif_llm_tool=>type_function.
-    result-description = 'Trace a static ABAP procedure. Inspect guard_sites, named bindings, block_stops and bypasses. '
-      && 'Use physical anchors. A procedure CHECK differs from a loop CHECK. An exit can skip a later call. '
-      && 'Verify conditions and other procedures with READ_SOURCE. No runtime proof. Page by next_offset.'.
+    result-description = 'Static control flow. Anchor the target statement in its caller. Match event.path_id with paths.required and guard_sites. '
+      && 'FALSE negates a whole clause. prior_exits may bypass the target. Distinguish CHECK/CONTINUE, loop EXIT and RETURN. '
+      && 'Necessary conditions only, never runtime proof. Follow next_offset and READ_SOURCE for details.'.
     result-parameters-data_desc ?= cl_abap_typedescr=>describe_by_data( input ).
     result-parameters-descriptions = VALUE #(
       ( fieldname = 'object_type' description = 'PROG or INCL (physical source), METH or FUNC.' )
       ( fieldname = 'object_name' description = 'Exact active name. METH: CLASS=>METHOD or CLASS=>INTERFACE~METHOD.' )
       ( fieldname = 'package_name' description = 'Exact package if constrained, otherwise empty.' )
-      ( fieldname = 'anchor_line' description = 'Start near this physical line with guards. Use procedure start for omitted prefix, or 0 for a single procedure.' )
+      ( fieldname = 'anchor_line' description = 'Physical line of target for prior_exits. Zero for overview of a single procedure.' )
       ( fieldname = 'anchor_column' description = 'One-based physical column when needed. Otherwise zero.' )
       ( fieldname = 'symbol' description = 'Leave empty. Use TRACE_DATA_FLOW to focus on a variable.' )
       ( fieldname = 'offset' description = 'Zero to start, then next_offset with the same inputs.' )

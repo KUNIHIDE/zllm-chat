@@ -76,6 +76,7 @@ CLASS zcl_ai_enhancement DEFINITION PUBLIC CREATE PUBLIC.
              source_line TYPE i,
            END OF ty_find_input,
            BEGIN OF ty_site,
+             statement_index TYPE i, start_column TYPE i,
              object_type TYPE string,
              evidence_kind TYPE string,
              exit_id TYPE string,
@@ -102,6 +103,7 @@ CLASS zcl_ai_enhancement DEFINITION PUBLIC CREATE PUBLIC.
            END OF ty_found,
            BEGIN OF ty_attachment, name TYPE enhname, block_id TYPE i, END OF ty_attachment,
            BEGIN OF ty_option,
+             statement_index TYPE i, start_column TYPE i,
              kind TYPE string, name TYPE string, spots TYPE string_table,
              host TYPE progname, declaration_end TYPE i, end_marker TYPE i,
              original TYPE ty_read_args, attachment_status TYPE string, attachments_complete TYPE abap_bool,
@@ -116,13 +118,17 @@ CLASS zcl_ai_enhancement DEFINITION PUBLIC CREATE PUBLIC.
              direction TYPE string, formal TYPE string, actual TYPE string, line TYPE i,
            END OF ty_binding,
            BEGIN OF ty_nearby_control,
+             statement_index TYPE i, start_column TYPE i,
              line TYPE i, statement TYPE string,
            END OF ty_nearby_control,
            BEGIN OF ty_block_fact,
+             statement_index TYPE i, start_column TYPE i,
+             program TYPE progname,
              kind TYPE string, name TYPE string, line TYPE i, end_line TYPE i, statement TYPE string,
              bindings TYPE STANDARD TABLE OF ty_binding WITH EMPTY KEY,
              nearby_source TYPE ty_read_args,
              nearby_controls TYPE STANDARD TABLE OF ty_nearby_control WITH EMPTY KEY,
+             branch_limited TYPE abap_bool,
              branch_path TYPE STANDARD TABLE OF ty_nearby_control WITH EMPTY KEY,
            END OF ty_block_fact,
            BEGIN OF ty_find_result,
@@ -136,6 +142,7 @@ CLASS zcl_ai_enhancement DEFINITION PUBLIC CREATE PUBLIC.
              transaction_text TYPE tstct-ttext,
              effective_package TYPE devclass,
              block_name TYPE string,
+             block_first_statement TYPE i, block_last_statement TYPE i,
              block_start TYPE i,
              block_end TYPE i,
              block_facts TYPE STANDARD TABLE OF ty_block_fact WITH EMPTY KEY,
@@ -158,6 +165,7 @@ CLASS zcl_ai_enhancement DEFINITION PUBLIC CREATE PUBLIC.
     METHODS get_enhancement_info IMPORTING input TYPE ty_input RETURNING VALUE(result) TYPE ty_result.
   PROTECTED SECTION.
     TYPES: BEGIN OF ty_call,
+             statement_index TYPE i, start_column TYPE i,
              badi_statement TYPE string, handle_name TYPE string, declaration_line TYPE i,
              interface_method TYPE string, attribute TYPE abap_bool, declaration_program TYPE progname,
              is_customer_exit TYPE abap_bool,
@@ -180,7 +188,8 @@ CLASS zcl_ai_enhancement DEFINITION PUBLIC CREATE PUBLIC.
     METHODS can_display IMPORTING kind TYPE tadir-object name TYPE clike
                         RETURNING VALUE(allowed) TYPE abap_bool.
     METHODS locate_block IMPORTING source TYPE string_table source_line TYPE i
-      EXPORTING block_name TYPE string block_start TYPE i block_end TYPE i.
+      EXPORTING block_name TYPE string block_start TYPE i block_end TYPE i
+                first_statement TYPE i last_statement TYPE i.
     METHODS block_evidence IMPORTING source TYPE string_table request TYPE ty_find_input OPTIONAL
                            CHANGING result TYPE ty_find_result.
   PRIVATE SECTION.
@@ -191,6 +200,8 @@ CLASS zcl_ai_enhancement DEFINITION PUBLIC CREATE PUBLIC.
              subc TYPE trdir-subc,
            END OF ty_owner,
            ty_tokens TYPE STANDARD TABLE OF stokes WITH EMPTY KEY.
+    METHODS statement_view IMPORTING source TYPE string_table first TYPE stokes stmt TYPE sstmnt ordinal TYPE i
+                           RETURNING VALUE(view) TYPE ty_nearby_control.
     METHODS block_exits IMPORTING request TYPE ty_find_input tokens TYPE ty_tokens
                         CHANGING result TYPE ty_find_result.
     METHODS source_owner IMPORTING program TYPE progname RETURNING VALUE(owner) TYPE ty_owner.
@@ -371,6 +382,7 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
     CHECK sy-subrc <= 1.
     ok = abap_true.
     LOOP AT statements INTO stmt.
+      DATA(ordinal) = sy-tabix.
       READ TABLE tokens INDEX stmt-from INTO first.
       CHECK sy-subrc = 0.
       IF first-str = 'DEFINE'. macro = abap_true. CONTINUE. ENDIF.
@@ -441,6 +453,7 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
             call-definition = handle-type_name.
             call-declaration_line = handle-row.
           ENDIF.
+          call-statement_index = ordinal. call-start_column = first-col + 1.
           APPEND call TO calls.
           CONTINUE.
         ENDIF.
@@ -458,6 +471,7 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
             IF second-str = 'STATIC' OR second-str = 'INCLUDE' OR second-str = 'LOAD'. EXIT. ENDIF.
             APPEND second-str TO option-spots.
           ENDWHILE.
+          option-statement_index = ordinal. option-start_column = first-col + 1.
           option-kind = first-str.
           option-original-start_line = first-row.
           option-declaration_end = stmt-trow.
@@ -478,6 +492,7 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
           " 只接收静态名称。普通 FORM、动态 PERFORM 和宏内容不作为命名出口证据。
           CHECK second-str CP 'USEREXIT_*'.
           CLEAR: site, form_name.
+          site-statement_index = ordinal. site-start_column = first-col + 1.
           site-name_line = second-row.
           IF first-str = 'FORM'.
             FIND REGEX '^USEREXIT_[A-Z0-9_]+$' IN second-str.
@@ -593,7 +608,10 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
           IF call-call_line = 0.
             call = parse_instance( tokens = tokens stmt = stmt ).
           ENDIF.
-          IF call-call_line > 0. APPEND call TO calls. ENDIF.
+          IF call-call_line > 0.
+            call-statement_index = ordinal. call-start_column = first-col + 1.
+            APPEND call TO calls.
+          ENDIF.
       ENDCASE.
     ENDLOOP.
   ENDMETHOD.
@@ -730,6 +748,7 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
       kind = 'SXSD'.
       site-program = program.
       site-source_package = owner-package.
+      site-statement_index = call-statement_index. site-start_column = call-start_column.
       site-call_line = call-call_line.
       site-name_line = call-name_line.
       site-end_line = call-end_line.
@@ -1370,9 +1389,10 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
       IF sy-subrc = 0.
         IF req-source_line > 0.
           locate_block( EXPORTING source = source source_line = req-source_line
-            IMPORTING block_name = result-block_name block_start = result-block_start block_end = result-block_end ).
+            IMPORTING block_name = result-block_name block_start = result-block_start block_end = result-block_end
+                      first_statement = result-block_first_statement last_statement = result-block_last_statement ).
           IF result-block_start = 0.
-            result-message = 'The line is not inside a complete FORM, METHOD, FUNCTION or dialog MODULE in this active source.'.
+            result-message = 'The line must identify exactly one complete FORM, METHOD, FUNCTION or dialog MODULE in this active source.'.
             RETURN.
           ENDIF.
         ENDIF.
@@ -1387,9 +1407,10 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
           local_definition-program = current.
           APPEND local_definition TO anchor_definitions.
         ENDLOOP.
-        DELETE calls WHERE call_line < result-block_start OR call_line > result-block_end.
-        DELETE forms WHERE call_line < result-block_start OR call_line > result-block_end.
-        DELETE options WHERE declaration_end < result-block_start OR declaration_end > result-block_end.
+        " 同一物理行可能结束前一过程或开启后一过程，必须按语句范围筛选。
+        DELETE calls WHERE statement_index < result-block_first_statement OR statement_index > result-block_last_statement.
+        DELETE forms WHERE evidence_kind <> 'PERFORM_SITE' OR statement_index < result-block_first_statement OR statement_index > result-block_last_statement.
+        DELETE options WHERE statement_index < result-block_first_statement OR statement_index > result-block_last_statement.
       ENDIF.
       IF ok IS INITIAL.
         IF current = root.
@@ -1524,10 +1545,36 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
     result-elapsed_ms = ( finished - started ) DIV 1000.
   ENDMETHOD.
 
+  METHOD statement_view.
+    " SCAN 的列偏移从零起算。按语句截取，避免把同一行的其他调用或分支带入当前证据。
+    view-statement_index = ordinal.
+    view-line = first-row. view-start_column = first-col + 1.
+    CHECK first-row > 0 AND stmt-trow >= first-row AND stmt-trow <= lines( source ).
+    LOOP AT source INTO DATA(row) FROM first-row TO stmt-trow.
+      DATA(i) = sy-tabix.
+      DATA(off) = COND i( WHEN i = first-row THEN first-col ELSE 0 ).
+      DATA(stop) = strlen( row ).
+      IF i = stmt-trow. stop = nmin( val1 = stop val2 = stmt-tcol + 1 ). ENDIF.
+      CHECK off >= 0 AND stop > off.
+      DATA(part) = substring( val = row off = off len = stop - off ).
+      IF i <> first-row.
+        SHIFT part LEFT DELETING LEADING space.
+        view-statement = view-statement && ` `.
+      ENDIF.
+      view-statement = view-statement && part.
+      IF strlen( view-statement ) > 200.
+        view-statement = substring( val = view-statement len = 200 ) && `…`.
+        EXIT.
+      ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+
   METHOD block_evidence.
     DATA tokens TYPE ty_tokens.
     DATA statements TYPE STANDARD TABLE OF sstmnt WITH EMPTY KEY.
-    DATA anchors TYPE HASHED TABLE OF ty_block_fact WITH UNIQUE KEY line.
+    " 序号取自同一物理源码的两次相同 SCAN。没有精确坐标时不按行猜测归属。
+    DATA anchors TYPE HASHED TABLE OF ty_block_fact WITH UNIQUE KEY program statement_index line start_column.
+    DATA(unit_name) = COND progname( WHEN result-entry_include IS INITIAL THEN result-entry_program ELSE result-entry_include ).
     DATA fact TYPE ty_block_fact.
     DATA macro TYPE abap_bool.
     DATA controls TYPE i.
@@ -1536,28 +1583,36 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
     CLEAR result-block_bypasses.
     result-block_bypass_state = 'NOT_SCANNED'.
     TYPES: BEGIN OF ty_branch,
-             kind TYPE string, opener TYPE i, alternative TYPE i,
+             kind TYPE string, opener TYPE ty_nearby_control, alternative TYPE ty_nearby_control,
+             preceding TYPE STANDARD TABLE OF ty_nearby_control WITH EMPTY KEY, limited TYPE abap_bool,
            END OF ty_branch.
     DATA branches TYPE STANDARD TABLE OF ty_branch WITH EMPTY KEY.
     LOOP AT result-matches INTO DATA(match).
       LOOP AT match-sites INTO DATA(site) WHERE call_line > 0.
         DATA(name) = |{ match-info_args-object_name } { site-method_name }|.
         CONDENSE name.
-        INSERT VALUE #( kind = match-info_args-object_type name = name line = site-call_line ) INTO TABLE anchors.
+        INSERT VALUE #( kind = match-info_args-object_type name = name line = site-call_line
+          program = site-program statement_index = site-statement_index start_column = site-start_column ) INTO TABLE anchors.
       ENDLOOP.
     ENDLOOP.
     LOOP AT result-unresolved_calls INTO site WHERE call_line > 0.
-      INSERT VALUE #( kind = 'UNRESOLVED_CALL' name = site-object_type line = site-call_line ) INTO TABLE anchors.
+      INSERT VALUE #( kind = 'UNRESOLVED_CALL' name = site-object_type line = site-call_line
+        program = site-program statement_index = site-statement_index start_column = site-start_column ) INTO TABLE anchors.
     ENDLOOP.
     LOOP AT result-perform_sites INTO site.
-      INSERT VALUE #( kind = 'USER_EXIT' name = site-form_name line = site-call_line ) INTO TABLE anchors.
+      INSERT VALUE #( kind = 'USER_EXIT' name = site-form_name line = site-call_line
+        program = site-program statement_index = site-statement_index start_column = site-start_column ) INTO TABLE anchors.
     ENDLOOP.
     LOOP AT result-options INTO DATA(option).
-      INSERT VALUE #( kind = option-kind name = option-name line = option-declaration_end end_line = option-end_marker ) INTO TABLE anchors.
+      INSERT VALUE #( kind = option-kind name = option-name line = option-original-start_line end_line = option-end_marker
+        program = option-host statement_index = option-statement_index start_column = option-start_column ) INTO TABLE anchors.
     ENDLOOP.
     SCAN ABAP-SOURCE source TOKENS INTO tokens STATEMENTS INTO statements WITHOUT TRMAC.
     IF sy-subrc > 1. result-block_facts_limited = abap_true. RETURN. ENDIF.
     LOOP AT statements INTO DATA(stmt).
+      DATA(ordinal) = sy-tabix.
+      IF result-block_last_statement > 0 AND ordinal > result-block_last_statement. EXIT. ENDIF.
+      CHECK ordinal >= result-block_first_statement.
       READ TABLE tokens INDEX stmt-from INTO DATA(first).
       CHECK sy-subrc = 0.
       IF first-row > result-block_end. EXIT. ENDIF.
@@ -1576,10 +1631,25 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
       DATA(depth) = lines( branches ).
       CASE first-str.
         WHEN 'IF' OR 'CASE'.
-          APPEND VALUE #( kind = first-str opener = first-row ) TO branches.
+          APPEND VALUE #( kind = first-str opener = statement_view( source = source first = first stmt = stmt ordinal = ordinal ) ) TO branches.
         WHEN 'WHEN' OR 'ELSE' OR 'ELSEIF'.
           DATA(container) = COND string( WHEN first-str = 'WHEN' THEN 'CASE' ELSE 'IF' ).
-          IF depth > 0 AND branches[ depth ]-kind = container. branches[ depth ]-alternative = first-row. ENDIF.
+          IF depth > 0 AND branches[ depth ]-kind = container.
+            ASSIGN branches[ depth ] TO FIELD-SYMBOL(<level>).
+            " ELSEIF 和 ELSE 要求此前条件均不成立。保留先后次序，过长时标明缺口。
+            IF container = 'IF' AND <level>-alternative-line > 0.
+              IF lines( <level>-preceding ) < 4.
+                APPEND <level>-alternative TO <level>-preceding.
+              ELSE.
+                <level>-limited = abap_true.
+              ENDIF.
+            ENDIF.
+            <level>-alternative = statement_view( source = source first = first stmt = stmt ordinal = ordinal ).
+            IF first-str = 'WHEN' AND stmt-to > stmt-from.
+              DATA(when_idx) = stmt-from + 1.
+              IF tokens[ when_idx ]-str = 'OTHERS'. <level>-limited = abap_true. ENDIF.
+            ENDIF.
+          ENDIF.
         WHEN 'ENDIF' OR 'ENDCASE'.
           container = COND string( WHEN first-str = 'ENDCASE' THEN 'CASE' ELSE 'IF' ).
           IF depth > 0 AND branches[ depth ]-kind = container. DELETE branches INDEX depth. ENDIF.
@@ -1591,16 +1661,13 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
           IF lines( <branch>-nearby_controls ) >= 12.
             result-block_facts_limited = abap_true. CONTINUE.
           ENDIF.
-          DATA(control_text) = source[ first-row ].
-          CONDENSE control_text.
-          APPEND VALUE #( line = first-row statement = control_text ) TO <branch>-nearby_controls.
+          APPEND statement_view( source = source first = first stmt = stmt ordinal = ordinal ) TO <branch>-nearby_controls.
         ENDLOOP.
       ENDIF.
       CLEAR fact.
-      READ TABLE anchors WITH TABLE KEY line = first-row INTO fact.
-      IF sy-subrc <> 0 AND stmt-trow <> first-row.
-        READ TABLE anchors WITH TABLE KEY line = stmt-trow INTO fact.
-      ENDIF.
+      DATA(column) = first-col + 1.
+      READ TABLE anchors WITH TABLE KEY program = unit_name statement_index = ordinal
+        line = first-row start_column = column INTO fact.
       DATA(second_idx) = stmt-from + 1.
       IF fact-kind IS INITIAL.
         IF first-str = 'IF' AND previous_call > 0 AND first-row <= previous_call + 3.
@@ -1635,9 +1702,9 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
       IF lines( result-block_facts ) >= 80. result-block_facts_limited = abap_true. EXIT. ENDIF.
       fact-line = first-row.
       IF fact-end_line IS INITIAL. fact-end_line = stmt-trow. ENDIF.
-      fact-statement = source[ first-row ].
-      CONDENSE fact-statement.
-      IF strlen( fact-statement ) > 200. fact-statement = substring( val = fact-statement len = 200 ) && `…`. ENDIF.
+      fact-program = unit_name. fact-statement_index = ordinal. fact-start_column = column.
+      DATA(fragment) = statement_view( source = source first = first stmt = stmt ordinal = ordinal ).
+      fact-statement = fragment-statement.
       IF fact-kind = 'AFTER_CALL_IF'.
         fact-nearby_source = VALUE #( object_type = COND #( WHEN result-entry_include IS INITIAL THEN 'PROG' ELSE 'INCL' )
           object_name = COND #( WHEN result-entry_include IS INITIAL THEN result-entry_program ELSE result-entry_include )
@@ -1689,21 +1756,17 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
         previous_call = stmt-trow.
       ENDIF.
       IF fact-kind = 'STATIC_ATTRIBUTE_CALL' OR fact-kind = 'UPDATE_TASK' OR fact-kind = 'USER_EXIT'
+          OR fact-kind = 'ENHANCEMENT-POINT' OR fact-kind = 'ENHANCEMENT-SECTION'
           OR fact-kind = 'CLASSIC_BADI' OR fact-kind = 'NEW_BADI' OR fact-kind = 'CUSTOMER_EXIT' OR fact-kind = 'UNRESOLVED_CALL'.
         DATA(begin) = nmax( val1 = 1 val2 = lines( branches ) - 5 ).
-        IF begin > 1. result-block_facts_limited = abap_true. ENDIF.
+        IF begin > 1. fact-branch_limited = abap_true. ENDIF.
         LOOP AT branches INTO DATA(branch) FROM begin.
-          IF branch-opener > 0.
-            DATA(context) = VALUE ty_nearby_control( line = branch-opener statement = source[ branch-opener ] ).
-            CONDENSE context-statement.
-            APPEND context TO fact-branch_path.
-          ENDIF.
-          IF branch-alternative > 0.
-            context = VALUE #( line = branch-alternative statement = source[ branch-alternative ] ).
-            CONDENSE context-statement.
-            APPEND context TO fact-branch_path.
-          ENDIF.
+          IF branch-limited = abap_true. fact-branch_limited = abap_true. ENDIF.
+          IF branch-opener-line > 0. APPEND branch-opener TO fact-branch_path. ENDIF.
+          APPEND LINES OF branch-preceding TO fact-branch_path.
+          IF branch-alternative-line > 0. APPEND branch-alternative TO fact-branch_path. ENDIF.
         ENDLOOP.
+        IF fact-branch_limited = abap_true. result-block_facts_limited = abap_true. ENDIF.
       ENDIF.
       APPEND fact TO result-block_facts.
       IF fact-kind = 'STATIC_ATTRIBUTE_CALL'.
@@ -1717,6 +1780,7 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
         DATA(host) = COND progname( WHEN result-entry_include IS INITIAL THEN result-entry_program ELSE result-entry_include ).
         SPLIT fact-name AT '->' INTO DATA(handle) DATA(method).
         APPEND VALUE #( object_type = fact-kind evidence_kind = 'CALL_SITE' program = host source_package = result-effective_package
+          statement_index = ordinal start_column = column
           handle_name = handle method_name = method call_line = fact-line end_line = fact-end_line unresolved_reason = 'ATTRIBUTE_TYPE_UNVERIFIED'
           read_source_args = VALUE #( object_type = COND #( WHEN result-entry_include IS INITIAL THEN 'PROG' ELSE 'INCL' )
             object_name = host start_line = fact-line end_line = fact-end_line max_lines = 80 ) ) TO result-unresolved_calls.
@@ -1811,11 +1875,13 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
     DATA tokens TYPE ty_tokens.
     DATA statements TYPE STANDARD TABLE OF sstmnt WITH EMPTY KEY.
     DATA: opened_at TYPE i, closing TYPE string, name TYPE string, macro TYPE abap_bool.
-    CLEAR: block_name, block_start, block_end.
+    DATA opening TYPE i.
+    CLEAR: block_name, block_start, block_end, first_statement, last_statement.
     CHECK source_line > 0 AND source_line <= lines( source ).
     SCAN ABAP-SOURCE source TOKENS INTO tokens STATEMENTS INTO statements WITHOUT TRMAC.
     CHECK sy-subrc <= 1.
     LOOP AT statements INTO DATA(statement).
+      DATA(ordinal) = sy-tabix.
       READ TABLE tokens INDEX statement-from INTO DATA(first).
       CHECK sy-subrc = 0.
       IF first-row > source_line AND opened_at = 0. EXIT. ENDIF.
@@ -1824,10 +1890,16 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
       CHECK macro = abap_false.
       IF first-str = closing AND opened_at > 0.
         IF source_line BETWEEN opened_at AND statement-trow.
+          " 输入只有行号。同一行落入两个完整过程时不任意选其一。
+          IF first_statement > 0.
+            CLEAR: block_name, block_start, block_end, first_statement, last_statement.
+            RETURN.
+          ENDIF.
           block_name = name.
           block_start = opened_at.
           block_end = statement-trow.
-          RETURN.
+          first_statement = opening.
+          last_statement = ordinal.
         ENDIF.
         CLEAR: opened_at, name, closing.
       ELSEIF first-str = 'FORM' OR first-str = 'FUNCTION' OR first-str = 'METHOD' OR first-str = 'MODULE'.
@@ -1839,7 +1911,7 @@ CLASS zcl_ai_enhancement IMPLEMENTATION.
           ADD 1 TO next.
           IF tokens[ next ]-str = 'DEFINITION'. CONTINUE. ENDIF.
         ENDIF.
-        opened_at = first-row.
+        opened_at = first-row. opening = ordinal.
         name = |{ first-str } { identifier }|.
         closing = |END{ first-str }|.
       ENDIF.

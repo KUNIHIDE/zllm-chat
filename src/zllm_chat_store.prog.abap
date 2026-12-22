@@ -369,7 +369,7 @@ CLASS lcl_chat_store IMPLEMENTATION.
       WHERE relid = 'CH' AND owner = sy-uname AND srtf2 = 0 AND ( pinned = space OR pinned IS NULL )
       ORDER BY updated_at ASCENDING conv_id ASCENDING.
     LOOP AT candidates INTO DATA(candidate).
-      CHECK zcl_ai_chat_async_pipe=>read_deep_link( candidate ) IS INITIAL.
+      CHECK zcl_ai_chat_async_pipe=>has_deep_link( candidate ) = abap_false.
       APPEND candidate TO et_victims.
       IF lines( et_victims ) = lv_excess. EXIT. ENDIF.
     ENDLOOP.
@@ -410,17 +410,20 @@ CLASS lcl_chat_store IMPLEMENTATION.
           ENDIF.
         ENDIF.
         IF ev_error IS INITIAL.
-          DATA(link) = zcl_ai_chat_async_pipe=>read_deep_link( ls_next-conv_id ).
           IF iv_deep_result IS NOT INITIAL.
+            DATA(link) = zcl_ai_chat_async_pipe=>read_deep_link( ls_next-conv_id ).
             IF link-task_id <> iv_deep_result OR link-state <> 'D' OR link-revision <> ls_next-revision.
               ev_error = gc_conflict.
             ENDIF.
-          ELSEIF link IS NOT INITIAL.
+          ELSEIF zcl_ai_chat_async_pipe=>has_deep_link( ls_next-conv_id ) = abap_true.
             ev_error = gc_deep_pending.
           ENDIF.
         ENDIF.
         IF ev_error IS INITIAL.
           " 同一账号的新增、淘汰与置顶共享短锁；写入和淘汰必须同进同退。
+          IF lines( is_snapshot-messages ) >= 2 AND is_snapshot-messages[ 2 ]-role = 'M'.
+            ls_next-title = '个人记忆'.
+          ENDIF.
           GET TIME STAMP FIELD ls_next-updated_at.
           ADD 1 TO ls_next-revision.
           IF it_muted_deployments IS SUPPLIED.
@@ -461,6 +464,8 @@ CLASS lcl_chat_store IMPLEMENTATION.
     finish_write( ev_error ).
     IF ev_error IS INITIAL.
       cs_entry = ls_next.
+      " 原会话及附件已提交并解锁。临时任务清理使用独立事务，失败留待下次。
+      zcl_ai_chat_async_pipe=>sweep_checkpoints( apply = abap_true ).
     ENDIF.
   ENDMETHOD.
 
@@ -474,17 +479,26 @@ CLASS lcl_chat_store IMPLEMENTATION.
         ELSEIF zcl_ai_chat_async_pipe=>lock_deep_link( is_entry-conv_id ) <> abap_true.
           rv_error = '查证任务仍在处理，请稍候。'.
         ELSE.
+          DATA(locked) = zcl_ai_chat_async_pipe=>lock_checkpoint( iv_task ).
           TRY.
               link = zcl_ai_chat_async_pipe=>read_deep_link( is_entry-conv_id ).
-              IF link-task_id <> iv_task OR link-state = 'D'.
+              DATA(current) = read_header( is_entry-conv_id ).
+              IF locked = abap_false OR link-task_id <> iv_task OR link-revision <> is_entry-revision
+                OR current-revision <> link-revision OR link-state = 'D' OR link-state = 'P'
+                OR zcl_ai_chat_async_pipe=>queued_deep_link( link ) = abap_true.
                 rv_error = gc_conflict.
-              ELSE.
+              ELSEIF zcl_ai_chat_async_pipe=>has_checkpoint_rows( iv_task ) = abap_true.
+                rv_error = '已有检查点或模型回执，请重新打开会话核对状态。'.
+              ELSEIF link-state = 'E' OR link-state = 'Q' OR link-state = 'R'.
                 zcl_ai_chat_async_pipe=>delete_deep_link( is_entry-conv_id ).
+              ELSE.
+                rv_error = gc_conflict.
               ENDIF.
             CATCH cx_root.
               rv_error = '无法清理失效的任务关联。'.
           ENDTRY.
           finish_write( rv_error ).
+          IF locked = abap_true. zcl_ai_chat_async_pipe=>unlock_checkpoint( iv_task ). ENDIF.
           zcl_ai_chat_async_pipe=>unlock_deep_link( is_entry-conv_id ).
           RETURN.
         ENDIF.
@@ -502,7 +516,7 @@ CLASS lcl_chat_store IMPLEMENTATION.
         DATA(ls_current) = read_header( is_entry-conv_id ).
         IF ls_current-revision <= 0 OR ls_current-revision <> is_entry-revision.
           rv_error = gc_conflict.
-        ELSEIF zcl_ai_chat_async_pipe=>read_deep_link( is_entry-conv_id ) IS NOT INITIAL.
+        ELSEIF zcl_ai_chat_async_pipe=>has_deep_link( is_entry-conv_id ) = abap_true.
           rv_error = gc_deep_pending.
         ELSEIF ls_current-pinned = abap_true.
           rv_error = '置顶会话受保护，请先取消置顶。'.
@@ -533,7 +547,7 @@ CLASS lcl_chat_store IMPLEMENTATION.
         DATA(ls_current) = read_header( is_entry-conv_id ).
         IF ls_current-revision <= 0 OR ls_current-revision <> is_entry-revision.
           ev_error = gc_conflict.
-        ELSEIF zcl_ai_chat_async_pipe=>read_deep_link( is_entry-conv_id ) IS NOT INITIAL.
+        ELSEIF zcl_ai_chat_async_pipe=>has_deep_link( is_entry-conv_id ) = abap_true.
           ev_error = gc_deep_pending.
         ELSEIF ls_current-pinned <> iv_pinned.
           IF iv_pinned = abap_true.
@@ -575,7 +589,7 @@ CLASS lcl_chat_store IMPLEMENTATION.
         DATA(ls_current) = read_header( is_entry-conv_id ).
         IF ls_current-revision <= 0 OR ls_current-revision <> is_entry-revision.
           ev_error = gc_conflict.
-        ELSEIF zcl_ai_chat_async_pipe=>read_deep_link( is_entry-conv_id ) IS NOT INITIAL.
+        ELSEIF zcl_ai_chat_async_pipe=>has_deep_link( is_entry-conv_id ) = abap_true.
           ev_error = gc_deep_pending.
         ELSE.
           read_snapshot( EXPORTING iv_id = is_entry-conv_id IMPORTING es_snapshot = DATA(ls_snapshot) ev_error = ev_error ).
@@ -622,8 +636,12 @@ CLASS lcl_chat_store IMPLEMENTATION.
     CHECK is_snapshot-messages IS NOT INITIAL AND lines( is_snapshot-messages ) <= 1000.
     CHECK is_snapshot-messages[ 1 ]-role = 'U'.
     DATA lv_size TYPE i.
+    DATA previous_role TYPE c LENGTH 1.
     LOOP AT is_snapshot-messages ASSIGNING FIELD-SYMBOL(<ls_message>).
-      IF ( <ls_message>-role <> 'U' AND <ls_message>-role <> 'A' AND <ls_message>-role <> 'Q'
+      " 记忆回执只随紧邻的用户问题归档，保持独立角色以便重进时隔离模型历史。
+      IF <ls_message>-role = 'M' AND previous_role <> 'U'. RETURN. ENDIF.
+      previous_role = <ls_message>-role.
+      IF ( <ls_message>-role <> 'M' AND <ls_message>-role <> 'U' AND <ls_message>-role <> 'A' AND <ls_message>-role <> 'Q'
         AND <ls_message>-role <> 'R' AND <ls_message>-role <> 'P' AND <ls_message>-role <> 'E' AND <ls_message>-role <> 'F' )
         OR <ls_message>-content IS INITIAL.
         RETURN.
