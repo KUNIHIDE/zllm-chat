@@ -37,6 +37,30 @@ def error(code: str, status: int):
     return json_response({"error": {"code": code}}, status_code=status)
 
 
+def normalize_completion(data):
+    """只接受本次推理的结束字段，桥接状态不由上游指定。"""
+    choice = data["choices"][0]
+    message = choice["message"]
+    finish = choice.get("finish_reason")
+    data.pop("zai_state", None)
+    data.pop("zai_reason", None)
+    if finish == "length":
+        # 任何一项工具参数都可能未写完，不能把这批指令交给 SAP。
+        content = message.get("content")
+        if content is not None and not isinstance(content, str):
+            return error("INVALID_MODEL_RESPONSE", 502)
+        choice["message"] = {"role": "assistant", "content": content if content and content.strip() else ""}
+        data.update(zai_state="PARTIAL", zai_reason="OUTPUT_TOKEN_LIMIT")
+    elif (finish in ("stop", None, "") and not message.get("tool_calls")
+          and not message.get("function_call") and not message.get("refusal")):
+        content = message.get("content")
+        if content is not None and not isinstance(content, str):
+            return error("INVALID_MODEL_RESPONSE", 502)
+        if not content or not content.strip():
+            return error("MODEL_UNAVAILABLE", 502)
+    return json_response(data, headers={"Cache-Control": "no-store"})
+
+
 def valid_messages(messages) -> bool:
     if not isinstance(messages, list) or not messages:
         return False
@@ -278,6 +302,8 @@ class ZllmChatBridge(Star):
                 text = data["choices"][0]["message"].get("content")
                 if isinstance(text, str) and text.strip():
                     vision = text.strip()[:5500]
+                    if data.get("zai_reason") == "OUTPUT_TOKEN_LIMIT":
+                        vision = "图片识别内容已截断，未显示的部分无法核实。\n" + vision
             if vision:
                 evidence.append("图片观察（待核实）｜" + "、".join(image_names) + "\n" + vision)
             else:
@@ -359,7 +385,7 @@ class ZllmChatBridge(Star):
                         or not isinstance(choices[0], dict) or not isinstance(choices[0].get("message"), dict)
                         or choices[0]["message"].get("role") != "assistant"):
                     return error("INVALID_MODEL_RESPONSE", 502)
-                return json_response(data, headers={"Cache-Control": "no-store"})
+                return normalize_completion(data)
             except (TimeoutError, APITimeoutError):
                 return error("MODEL_TIMEOUT", 504)
             except APIStatusError as exc:

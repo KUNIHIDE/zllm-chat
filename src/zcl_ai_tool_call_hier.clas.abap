@@ -11,26 +11,28 @@ CLASS zcl_ai_tool_call_hier IMPLEMENTATION.
     DATA desc TYPE zif_llm_tool_parser=>def_description.
     result-name = 'GET_CALL_HIERARCHY'. result-type = zif_llm_tool=>type_function.
     result-description = 'Navigate verified static calls in either direction. Each contexts row is one call site with original arguments and enclosing clauses. '
-      && 'Compare sites separately. For FORM, parameters are positional only when matched. Guards are lexical, not proof of execution.'.
+      && 'For FORM PHYSICAL=>ROUTINE only, contexts list explicit statements in that FORM, without guards, bindings or target traversal. Use READ_SOURCE for surrounding logic. '
+      && 'Compare sites separately. For FORM, parameters are positional only when matched. Guards are lexical, not proof of execution. '
+      && 'Outgoing dynamic_sites are separate leads. Inspect operand, boundary, site and read_source_args. Only a literal method may have a candidate. No runtime target is asserted.'.
     result-parameters-data_desc ?= cl_abap_typedescr=>describe_by_data( input ).
     desc-fieldname = 'object_type'.
     desc-description = 'METH, FUNC, LOCAL_METH, FORM, MODULE (outgoing only), or PROG (incoming SUBMIT only).'.
     APPEND desc TO result-parameters-descriptions.
     desc-fieldname = 'object_name'.
-    desc-description = 'Exact function, OWNER=>METHOD, CLASS=>INTERFACE~METHOD, FORM name, or MODULE name[:INPUT/:OUTPUT]. Empty for local lookup by line.'.
+    desc-description = 'Exact function, OWNER=>METHOD, CLASS=>INTERFACE~METHOD, FORM name, MODULE name[:INPUT/:OUTPUT], or FORM PHYSICAL=>ROUTINE for local sites only. Empty for local lookup by line.'.
     APPEND desc TO result-parameters-descriptions.
     desc-fieldname = 'main_program'.
-    desc-description = 'Active host for FORM, MODULE or LOCAL_METH. Otherwise empty. A shared Include alone cannot identify the host.'.
+    desc-description = 'Host for bare FORM, MODULE or LOCAL_METH. For PHYSICAL=>ROUTINE leave all host, physical source, package and line selectors empty. A shared Include alone cannot identify the host.'.
     APPEND desc TO result-parameters-descriptions.
     desc-fieldname = 'physical_include'.
-    desc-description = 'Physical source of definition for MODULE or LOCAL_METH, or when using source_line. Optional for named FORM. Use main if defined there.'.
+    desc-description = 'Physical source of definition for MODULE or LOCAL_METH, or when using source_line. Optional for bare FORM. Empty for FORM PHYSICAL=>ROUTINE.'.
     APPEND desc TO result-parameters-descriptions.
     desc-fieldname = 'source_line'.
     desc-description = 'Physical line within the requested procedure, not its caller. Use 0 with an exact name.'.
     APPEND desc TO result-parameters-descriptions.
-    desc-fieldname = 'direction'. desc-description = 'INCOMING for callers, OUTGOING for callees.'. APPEND desc TO result-parameters-descriptions.
-    desc-fieldname = 'package_name'. desc-description = 'Exact package of the physical calling statement in either direction. Empty means all visible.'. APPEND desc TO result-parameters-descriptions.
-    desc-fieldname = 'depth'. desc-description = 'Levels in a single request: 1 by default, 2 maximum.'. APPEND desc TO result-parameters-descriptions.
+    desc-fieldname = 'direction'. desc-description = 'INCOMING for callers, OUTGOING for callees. FORM PHYSICAL=>ROUTINE permits OUTGOING or empty only.'. APPEND desc TO result-parameters-descriptions.
+    desc-fieldname = 'package_name'. desc-description = 'Exact package of the physical calling statement in either direction. Leave empty for FORM PHYSICAL=>ROUTINE.'. APPEND desc TO result-parameters-descriptions.
+    desc-fieldname = 'depth'. desc-description = 'Levels in a single request: 1 by default, 2 maximum. FORM PHYSICAL=>ROUTINE permits 0 or 1 only.'. APPEND desc TO result-parameters-descriptions.
     desc-fieldname = 'max_results'. desc-description = 'Shared limit of verified call sites, 1 to 100, default 20.'. APPEND desc TO result-parameters-descriptions.
   ENDMETHOD.
   METHOD zif_llm_tool~execute.

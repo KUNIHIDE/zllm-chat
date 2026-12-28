@@ -2,5 +2,5 @@ name: astrbot_plugin_zllm_chat_bridge
 display_name: ZLLM_CHAT 模型桥接
 desc: 处理 SAP 模型请求和附件，读取 SAP Help 官方正文，并连接 FengInfo 知识插件。
 author: ZLLM_CHAT
-version: 1.5.0
+version: 1.5.1
 astrbot_version: ">=4.28.0,<5.0.0"

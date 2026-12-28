@@ -9,7 +9,11 @@ from pathlib import Path
 
 
 DEFAULT_TASK_TIMEOUT = 1800
-RETRYABLE_ERRORS = {"MODEL_TIMEOUT", "MODEL_UNAVAILABLE"}
+DEFAULT_QUEUE_TIMEOUT = 180
+RETRYABLE_ERRORS = {"MODEL_TIMEOUT", "MODEL_UNAVAILABLE", "QUEUE_TIMEOUT"}
+OUTPUT_LIMIT = "OUTPUT_TOKEN_LIMIT"
+PARTIAL_REASONS = {"NO_NEW_EVIDENCE", "SAP_CALL_LIMIT", OUTPUT_LIMIT}
+FINAL_REASONS = PARTIAL_REASONS | {"FINALIZE"}
 
 
 def encode(value):
@@ -18,6 +22,14 @@ def encode(value):
 
 def fingerprint(value):
     return hashlib.sha256(encode(value).encode()).hexdigest()
+
+
+def final_reason(idle, rounds, calls):
+    if idle >= 3:
+        return "NO_NEW_EVIDENCE"
+    if rounds > 0 and calls >= 100:
+        return "SAP_CALL_LIMIT"
+    return "FINALIZE"
 
 
 def evidence(messages):
@@ -55,7 +67,8 @@ class TaskError(Exception):
 
 class Runner:
     def __init__(self, directory: Path, complete, *, clock=time.time,
-                 step_timeout=85, task_timeout=DEFAULT_TASK_TIMEOUT, workers=4):
+                 step_timeout=85, task_timeout=DEFAULT_TASK_TIMEOUT, workers=4,
+                 queue_timeout=DEFAULT_QUEUE_TIMEOUT):
         directory.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(directory / "steps.sqlite3")
         self.db.row_factory = sqlite3.Row
@@ -77,6 +90,7 @@ class Runner:
         self.complete = complete
         self.clock = clock
         self.step_timeout = step_timeout
+        self.queue_timeout = queue_timeout
         self.task_timeout = task_timeout
         self.slots = asyncio.Semaphore(workers)
         self.running = {}
@@ -91,7 +105,7 @@ class Runner:
     def get_step(self, task_id, step_id):
         return self.db.execute("SELECT * FROM step WHERE task_id=? AND id=?", (task_id, step_id)).fetchone()
 
-    def submit(self, task_id, owner, step_id, request, rounds, calls):
+    def submit(self, task_id, owner, step_id, request, rounds, calls, *, separate_queue=False):
         now = self.clock()
         digest = fingerprint(request)
         with self.db:
@@ -116,14 +130,16 @@ class Runner:
                 recent = set(evidence(request["messages"]))
                 idle = 0 if not task["current"] or recent - known else task["idle"] + 1
                 finalize = idle >= 3 or rounds > 0 and calls >= 100 or request.get("tool_choice") == "none"
-                reason = ("NO_NEW_EVIDENCE" if idle >= 3 else "SAP_CALL_LIMIT"
-                          if calls >= 100 and rounds > 0 else "FINALIZE")
+                reason = final_reason(idle, rounds, calls)
                 payload = request
                 if finalize:
                     payload = {key: value for key, value in request.items()
                                if key not in {"tools", "tool_choice", "parallel_tool_calls"}}
                     payload["messages"] = [*request["messages"], {"role": "user", "content":
                         "请结束查证，只根据已有工具回执作答。列出已核实的结论、证据位置、未覆盖范围和未完成项。"}]
+                # 能力随首个提交冻结，旧任务没有标记。内部标记不参与指纹，也不传入模型。
+                if separate_queue is True:
+                    payload = {**payload, "_zai_separate_queue": True}
                 self.db.execute("""INSERT INTO step(task_id,id,fingerprint,request,reason,final)
                                    VALUES(?,?,?,?,?,?)""",
                                 (task_id, step_id, digest, encode(payload), reason if finalize else None, finalize))
@@ -150,11 +166,17 @@ class Runner:
         if task["current"] != step_id:
             raise TaskError("STALE_STEP", 409)
         key = (task_id, step_id)
-        if key not in self.running and not self.closed:
+        pending = self.running.get(key)
+        if not self.closed and (pending is None or pending.done()):
             job = asyncio.create_task(self.run(task, step))
             self.running[key] = job
-            job.add_done_callback(lambda _: self.running.pop(key, None))
+            job.add_done_callback(lambda done: self.discard_job(key, done))
         return None
+
+    def discard_job(self, key, done):
+        # 同步请求可能在旧回调执行前就已恢复原步骤。
+        if self.running.get(key) is done:
+            del self.running[key]
 
     def resume(self, task_id, owner, step_id):
         task = self.get_task(task_id, owner)
@@ -165,7 +187,7 @@ class Runner:
                 with self.db:
                     self.db.execute("UPDATE step SET reply=NULL,reason=NULL WHERE task_id=? AND id=?",
                                     (task_id, step_id))
-                    self.db.execute("UPDATE task SET state='RUNNING' WHERE id=?", (task_id,))
+                    self.db.execute("UPDATE task SET state='RUNNING',updated=? WHERE id=?", (self.clock(), task_id))
         return self.poll(task_id, owner, step_id)
 
     def cancel(self, task_id, owner):
@@ -187,31 +209,71 @@ class Runner:
         reply = json.loads(step["reply"]) if step and step["reply"] else {}
         choices = reply.get("choices") or []
         message = choices[0].get("message", {}) if len(choices) == 1 else {}
-        if not message.get("content") or message.get("tool_calls"):
+        # 耗尽输出额度时，即使没有正文也要能按原步骤取回终止原因。
+        limited = step is not None and step["reason"] == OUTPUT_LIMIT
+        if (not message.get("content") and not limited) or message.get("tool_calls"):
             raise TaskError("RESULT_NOT_READY", 409)
         return reply
+
+    def success(self, task_id, owner, reply, step_id=None):
+        """只在 SAP 出站回执追加查证状态，历史回执按该步骤而非后续任务状态还原。"""
+        task = self.get_task(task_id, owner)
+        step = self.get_step(task_id, step_id or task["current"])
+        if step is None:
+            raise TaskError("STEP_NOT_FOUND", 404)
+        reason = step["reason"] if step["reason"] in FINAL_REASONS else ""
+        if step["final"] and not reason and step["id"] == task["current"]:
+            reason = final_reason(task["idle"], task["rounds"], task["calls"])
+        state = "WAITING_SAP" if reply["choices"][0]["message"].get("tool_calls") else (
+            "PARTIAL" if reason in PARTIAL_REASONS else "COMPLETED")
+        return {**reply, "zai_state": state, "zai_reason": reason}
 
     async def run(self, task, step):
         task_id, step_id = task["id"], step["id"]
         deadline = task["created"] + self.task_timeout
-        reason = step["reason"]
+        # 强制收尾时若上次超时，reason 暂存的是错误码。按已冻结的同一步计数还原。
+        reason = final_reason(task["idle"], task["rounds"], task["calls"]) if step["final"] else None
         state = "PARTIAL"
         request = json.loads(step["request"])
+        split = request.pop("_zai_separate_queue", False) is True
+        queued = split and step["reason"] != "MODEL_ACTIVE"
+        # 新协议在提交、明确重试和进入模型时记录阶段起点，重载不会重置阶段时限。
+        # 旧协议只从本次执行协程开始合计排队和推理，不扣提交或恢复的数据库写入时间。
+        stage_end = task["updated"] + (self.queue_timeout if queued else self.step_timeout)
+        window = None
         try:
-            remaining = deadline - self.clock()
+            now = self.clock()
+            remaining = (min(deadline, stage_end) - now if split
+                         else min(deadline - now, self.step_timeout))
             if remaining <= 0:
                 raise TimeoutError
-            async with asyncio.timeout(min(remaining, self.step_timeout)):
+            async with asyncio.timeout(remaining) as window:
                 async with self.slots:
-                    remaining = deadline - self.clock()
-                    if remaining <= 0:
+                    now = self.clock()
+                    if now >= deadline or (split and now >= stage_end):
                         raise TimeoutError
+                    if queued:
+                        queued = False
+                        stage_end = now + self.step_timeout
+                        window.reschedule(asyncio.get_running_loop().time() + min(deadline, stage_end) - now)
+                        # 不重写请求正文。插件重载时仍能识别正在推理的步骤和原开始时间。
+                        with self.db:
+                            self.db.execute("UPDATE step SET reason='MODEL_ACTIVE' WHERE task_id=? AND id=?",
+                                            (task_id, step_id))
+                            self.db.execute("UPDATE task SET updated=? WHERE id=?", (now, task_id))
                     reply = await self.complete(request)
-                    if self.clock() >= deadline:
+                    if window.expired() or self.clock() >= (min(deadline, stage_end) if split else deadline):
                         raise TimeoutError
             choices = reply.get("choices") or []
             if len(choices) != 1 or choices[0].get("message", {}).get("role") != "assistant":
                 raise ValueError("invalid model reply")
+            if choices[0].get("finish_reason") == "length":
+                # 仅信任模型协议的结束标记。整批工具指令可能截断，不能执行或在恢复时重放。
+                content = choices[0]["message"].get("content")
+                if content is not None and not isinstance(content, str):
+                    raise ValueError("invalid truncated response")
+                choices[0]["message"] = {"role": "assistant", "content": content if content and content.strip() else ""}
+                reason = OUTPUT_LIMIT
             message = choices[0]["message"]
             calls = message.get("tool_calls") or []
             if calls and step["final"]:
@@ -226,11 +288,13 @@ class Runner:
                 ids.add(call["id"])
                 # Model providers may reuse their own IDs across rounds. SAP requires an ID stable across retries.
                 call["id"] = f"dep_{step_id[:24]}_{index}"
-            state = "WAITING_SAP" if calls else ("PARTIAL" if reason in {"SAP_CALL_LIMIT", "NO_NEW_EVIDENCE"} else "COMPLETED")
-            if not calls and not str(message.get("content") or "").strip():
+            state = "WAITING_SAP" if calls else ("PARTIAL" if reason in PARTIAL_REASONS else "COMPLETED")
+            if not calls and reason != OUTPUT_LIMIT and not (message.get("content") or "").strip():
                 raise ValueError("empty model reply")
         except TimeoutError:
-            reason = "TASK_TIMEOUT" if self.clock() >= deadline else "MODEL_TIMEOUT"
+            reason = "QUEUE_TIMEOUT" if queued else "MODEL_TIMEOUT"
+            if self.clock() >= deadline or (split and window is not None and window.expired() and deadline <= stage_end):
+                reason = "TASK_TIMEOUT"
             state = "PARTIAL"
             reply = self.interrupted(reason)
         except asyncio.CancelledError:
@@ -239,6 +303,8 @@ class Runner:
             reason = "TASK_TIMEOUT" if self.clock() >= deadline else "MODEL_UNAVAILABLE"
             state = "PARTIAL"
             reply = self.interrupted(reason)
+        if self.closed:
+            return
         with self.db:
             active = self.db.execute("SELECT state,current FROM task WHERE id=?", (task_id,)).fetchone()
             if active is None or active["state"] != "RUNNING" or active["current"] != step_id:
@@ -258,4 +324,5 @@ class Runner:
         for job in jobs:
             job.cancel()
         await asyncio.gather(*jobs, return_exceptions=True)
+        self.running.clear()
         self.db.close()

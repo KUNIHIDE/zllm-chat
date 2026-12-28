@@ -17,9 +17,14 @@
     "default": ""
   },
   "step_timeout_seconds": {
-    "description": "等待一次模型推理的秒数",
+    "description": "单次推理时限（秒），旧 SAP 的排队时间仍计入此限额",
     "type": "int",
     "default": 85
+  },
+  "queue_timeout_seconds": {
+    "description": "单次排队时限（秒），仅用于 SAP 明确支持独立排队的步骤",
+    "type": "int",
+    "default": 180
   },
   "task_timeout_seconds": {
     "description": "整道深度查证的总执行秒数（含排队和断线时间，接回不重新计时）",

@@ -33,6 +33,11 @@ CLASS zcl_ai_tool_read_table_data DEFINITION PUBLIC FINAL CREATE PUBLIC.
              source_table TYPE tabname,
              source_field TYPE fieldname,
              source_alias TYPE string,
+             data_type TYPE dfies-datatype,
+             decimals TYPE i,
+             reference_table TYPE tabname,
+             reference_field TYPE fieldname,
+             reference_position TYPE i,
            END OF ty_result_column,
            ty_result_columns TYPE STANDARD TABLE OF ty_result_column WITH EMPTY KEY,
            BEGIN OF ty_cell,
@@ -63,6 +68,13 @@ CLASS zcl_ai_tool_read_table_data DEFINITION PUBLIC FINAL CREATE PUBLIC.
            END OF ty_result.
     METHODS execute_user_select IMPORTING sql TYPE string tool_call_id TYPE string
       RETURNING VALUE(result) TYPE zif_llm_tool=>tool_result.
+    TYPES: BEGIN OF ty_lookup,
+             table_name TYPE string,
+             filters TYPE ty_filters,
+           END OF ty_lookup,
+           ty_lookups TYPE STANDARD TABLE OF ty_lookup WITH EMPTY KEY.
+    CLASS-METHODS bind_lookups IMPORTING requested TYPE ty_lookups question TYPE string RETURNING VALUE(result) TYPE ty_lookups.
+    CLASS-METHODS guard_read IMPORTING input TYPE ty_input EXPORTING denied TYPE abap_bool missing TYPE string CHANGING limits TYPE ty_lookups.
   PRIVATE SECTION.
     CONSTANTS gc_default_rows TYPE i VALUE 50.
     CONSTANTS gc_max_rows TYPE i VALUE 100.
@@ -85,6 +97,7 @@ CLASS zcl_ai_tool_read_table_data DEFINITION PUBLIC FINAL CREATE PUBLIC.
              client_column TYPE fieldname,
              fields TYPE ty_definitions,
              aggregate_fields TYPE ty_definitions,
+             field_names TYPE HASHED TABLE OF fieldname WITH UNIQUE KEY table_line,
              definition_count TYPE i,
              preview_fields TYPE string_table,
              keys TYPE string_table,
@@ -146,9 +159,21 @@ CLASS zcl_ai_tool_read_table_data DEFINITION PUBLIC FINAL CREATE PUBLIC.
       CHANGING result TYPE ty_result RAISING cx_sql_exception cx_sy_struct_creation cx_sy_table_creation.
     CLASS-METHODS preview IMPORTING input TYPE ty_input RETURNING VALUE(result) TYPE ty_result.
     CLASS-METHODS filtered_read IMPORTING input TYPE ty_input RETURNING VALUE(result) TYPE ty_result.
+    CLASS-METHODS lookup_source IMPORTING name TYPE string alias TYPE string RETURNING VALUE(result) TYPE ty_source.
+    CLASS-METHODS normalize_filter IMPORTING filter TYPE ty_filter sources TYPE ty_sources EXPORTING result TYPE ty_filter table_name TYPE string.
+    CLASS-METHODS covers_filters IMPORTING needed TYPE ty_filters actual TYPE ty_filters RETURNING VALUE(yes) TYPE abap_bool.
     CLASS-METHODS structured_ref IMPORTING name TYPE string sources TYPE ty_sources
       allow_related_label TYPE abap_bool DEFAULT abap_false
       EXPORTING reference TYPE zcl_ai_table_select=>ty_ref error TYPE string.
+    CLASS-METHODS numeric_shape IMPORTING value TYPE string
+      EXPORTING whole_digits TYPE i scale TYPE i valid TYPE abap_bool.
+    CLASS-METHODS numeric_filter IMPORTING value TYPE string field TYPE dfies
+      EXPORTING error TYPE string.
+    CLASS-METHODS literal_for_filter IMPORTING value TYPE string field TYPE dfies numeric TYPE abap_bool
+      EXPORTING literal TYPE zcl_ai_table_select=>ty_literal error TYPE string.
+    CLASS-METHODS numeric_context IMPORTING sources TYPE ty_sources selections TYPE zcl_ai_table_select=>ty_columns
+      CHANGING result TYPE ty_result.
+    CLASS-METHODS cell_text IMPORTING value TYPE any RETURNING VALUE(result) TYPE string.
     CLASS-METHODS structured_literal IMPORTING value TYPE string field TYPE dfies
       EXPORTING literal TYPE string error TYPE string.
     CLASS-METHODS structured_join IMPORTING pairs TYPE ty_join_fields base TYPE ty_source related TYPE ty_source
@@ -180,10 +205,11 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
     APPEND description TO result-parameters-descriptions.
     description-fieldname = 'columns'.
     description-description = `FILTERED_READ projection. Technical names or exact DDIC labels. A~field means base table, B~field means joined table. ` &&
-      `An unqualified label can use the joined table only when the base table has no match. Empty uses default columns for a single table.`.
+      `An unqualified label can use the joined table only when the base table has no match. Select the DDIC unit or currency field with quantity or amount. Empty uses default columns for a single table.`.
     APPEND description TO result-parameters-descriptions.
     description-fieldname = 'filters'.
-    description-description = `FILTERED_READ AND conditions. op is EQ, NE, LT, LE, GT, GE, IN, CONTAINS, LIKE or NOT_LIKE. Use values for IN. Other values are strings. CONTAINS takes plain text. LIKE takes a SQL pattern.`.
+    description-description = `FILTERED_READ AND conditions. op is EQ, NE, LT, LE, GT, GE, IN, CONTAINS, LIKE or NOT_LIKE. Use values for IN. Other values are strings. ` &&
+      `Use plain decimal strings for stored DDIC numbers, without unit or currency conversion. CONTAINS takes plain text. LIKE takes a SQL pattern.`.
     APPEND description TO result-parameters-descriptions.
     description-fieldname = 'join_table'.
     description-description = `Optional exact right-hand SAP table for FILTERED_READ. Requires explicit projected columns, WHERE conditions and equality on the complete right-hand business key.`.
@@ -384,7 +410,9 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
       structured_ref( EXPORTING name = filter-field sources = sources IMPORTING reference = column error = issue ).
       IF issue IS NOT INITIAL. result-status = 'FIELD_UNRESOLVED'. result-message = issue. RETURN. ENDIF.
       DATA(source) = sources[ alias = column-qualifier ].
-      DATA(field) = source-fields[ fieldname = column-field_name ].
+      READ TABLE source-aggregate_fields WITH KEY fieldname = column-field_name INTO DATA(field).
+      DATA(numeric) = CONV abap_bool( boolc( sy-subrc = 0 ) ).
+      IF numeric = abap_false. field = source-fields[ fieldname = column-field_name ]. ENDIF.
       IF field-fieldname = source-client_column.
         result-message = '查询自动使用当前 SAP 客户端，请以业务字段筛选。'. RETURN.
       ENDIF.
@@ -397,6 +425,9 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
       IF predicate-operator IS INITIAL.
         result-message = '筛选操作支持 EQ、NE、LT、LE、GT、GE、IN、CONTAINS、LIKE 和 NOT_LIKE。'. RETURN.
       ENDIF.
+      IF numeric = abap_true AND ( predicate-operator = 'LIKE' OR predicate-operator = 'NOT_LIKE' ).
+        result-status = 'INVALID_FILTER_VALUE'. result-message = '数值字段请用数值比较或 IN，不能按文本匹配。'. RETURN.
+      ENDIF.
       IF op = 'IN'.
         IF filter-value IS NOT INITIAL OR filter-values IS INITIAL.
           result-message = 'IN 条件请使用非空的 values 字符串数组。'. RETURN.
@@ -406,9 +437,10 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
           result-status = 'LIMIT_EXCEEDED'. result-message = '筛选值总数超过查询上限。'. RETURN.
         ENDIF.
         LOOP AT filter-values INTO DATA(value).
-          structured_literal( EXPORTING value = value field = field IMPORTING literal = DATA(literal) error = issue ).
+          literal_for_filter( EXPORTING value = value field = field numeric = numeric
+            IMPORTING literal = DATA(item) error = issue ).
           IF issue IS NOT INITIAL. result-status = 'INVALID_FILTER_VALUE'. result-message = issue. RETURN. ENDIF.
-          APPEND literal TO predicate-literal_values.
+          APPEND item TO predicate-list_literals.
         ENDLOOP.
       ELSE.
         IF filter-values IS NOT INITIAL.
@@ -419,7 +451,7 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
           result-status = 'LIMIT_EXCEEDED'. result-message = '筛选值总数超过查询上限。'. RETURN.
         ENDIF.
         IF predicate-operator = 'LIKE' OR predicate-operator = 'NOT_LIKE'.
-          literal = filter-value.
+          DATA(literal) = filter-value.
           FIND REGEX '[[:cntrl:]]' IN literal.
           IF sy-subrc = 0 OR literal IS INITIAL OR strlen( literal ) > 254 OR literal CO space.
             result-status = 'INVALID_FILTER_VALUE'. result-message = '名称匹配需要非空且不含控制字符的短文本。'. RETURN.
@@ -431,11 +463,12 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
             literal = |%{ literal }%|.
             predicate-escape = '!'.
           ENDIF.
+          predicate-literal = VALUE #( kind = 'STRING' value = literal ).
         ELSE.
-          structured_literal( EXPORTING value = filter-value field = field IMPORTING literal = literal error = issue ).
+          literal_for_filter( EXPORTING value = filter-value field = field numeric = numeric
+            IMPORTING literal = predicate-literal error = issue ).
           IF issue IS NOT INITIAL. result-status = 'INVALID_FILTER_VALUE'. result-message = issue. RETURN. ENDIF.
         ENDIF.
-        predicate-literal = VALUE #( kind = 'STRING' value = literal ).
       ENDIF.
       APPEND predicate TO plan-filters.
       IF input-columns IS INITIAL AND NOT line_exists( plan-columns[ ref = column ] ).
@@ -456,6 +489,164 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
       APPEND VALUE #( ref-qualifier = 'A' ref-field_name = order_field ) TO plan-ordering.
     ENDLOOP.
     result = execute_plan( plan = plan mode = 'FILTERED_READ' max_rows = max_rows ).
+  ENDMETHOD.
+
+  METHOD lookup_source.
+    DATA(base) = to_upper( condense( name ) ).
+    CHECK base IS NOT INITIAL AND strlen( base ) <= 30 AND base CO gc_identifier_chars.
+    result = checked_source( CONV #( base ) ).
+    result-alias = alias.
+  ENDMETHOD.
+
+  METHOD normalize_filter.
+    result = filter.
+    result-op = to_upper( condense( filter-op ) ).
+    IF result-op IS INITIAL. result-op = 'EQ'. ENDIF.
+    structured_ref( EXPORTING name = filter-field sources = sources IMPORTING reference = DATA(ref) error = DATA(issue) ).
+    CLEAR result-field.
+    IF issue IS INITIAL.
+      result-field = ref-field_name.
+      DATA(origin) = sources[ alias = ref-qualifier ].
+      table_name = origin-name.
+      DATA(members) = result-values.
+      IF result-op <> 'IN'. members = VALUE #( ( result-value ) ). ENDIF.
+      IF result-op <> 'LIKE' AND result-op <> 'NOT_LIKE' AND result-op <> 'CONTAINS'.
+        LOOP AT members ASSIGNING FIELD-SYMBOL(<value>).
+          IF line_exists( origin-aggregate_fields[ fieldname = ref-field_name ] ).
+            numeric_shape( EXPORTING value = <value> IMPORTING valid = DATA(ok) ).
+            IF ok = abap_true. <value> = |{ CONV decfloat34( <value> ) NUMBER = RAW }|. ENDIF.
+          ELSEIF line_exists( origin-fields[ fieldname = ref-field_name ] ).
+            structured_literal( EXPORTING field = origin-fields[ fieldname = ref-field_name ] value = <value>
+              IMPORTING literal = DATA(internal) error = DATA(error) ).
+            IF error IS INITIAL. <value> = internal. ENDIF.
+          ENDIF.
+        ENDLOOP.
+      ENDIF.
+      IF result-op = 'IN'.
+        SORT members.
+        DELETE ADJACENT DUPLICATES FROM members.
+        IF lines( members ) = 1.
+          result-op = 'EQ'. result-value = members[ 1 ]. CLEAR result-values.
+        ELSE.
+          result-values = members.
+        ENDIF.
+      ELSE.
+        result-value = members[ 1 ].
+      ENDIF.
+    ELSE.
+      " 未知名称不能固定为字段。重试仍须保留值与比较符。
+      table_name = sources[ 1 ]-name.
+      IF lines( sources ) = 2 AND ( to_upper( filter-field ) CP 'B~*' OR to_upper( filter-field ) CP 'B.*' ).
+        table_name = sources[ 2 ]-name.
+      ENDIF.
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD covers_filters.
+    DATA(rest) = actual.
+    " 先核对已经解析的字段，防止一个条件同时匹配两个要求。
+    DATA(terms) = needed.
+    SORT terms STABLE BY field DESCENDING.
+    LOOP AT terms INTO DATA(term).
+      DATA(match) = 0.
+      LOOP AT rest INTO DATA(item).
+        IF term-field IS NOT INITIAL AND item-field <> term-field. CONTINUE. ENDIF.
+        IF term-op <> item-op OR term-value <> item-value OR strlen( term-value ) <> strlen( item-value )
+            OR term-values <> item-values. CONTINUE. ENDIF.
+        DATA(idx) = sy-tabix.
+        DATA(same) = abap_true.
+        LOOP AT term-values INTO DATA(val).
+          IF strlen( item-values[ sy-tabix ] ) <> strlen( val ). same = abap_false. EXIT. ENDIF.
+        ENDLOOP.
+        IF same = abap_true. match = idx. EXIT. ENDIF.
+      ENDLOOP.
+      IF match = 0. RETURN. ENDIF.
+      DELETE rest INDEX match.
+    ENDLOOP.
+    yes = abap_true.
+  ENDMETHOD.
+
+  METHOD bind_lookups.
+    " 路由只表达用户明确给出的独立子查询。允许同表多个目标，不能借路由新增表权限。
+    LOOP AT requested INTO DATA(group).
+      group-table_name = to_upper( condense( group-table_name ) ).
+      CHECK group-table_name IS NOT INITIAL AND strlen( group-table_name ) <= 30
+        AND group-table_name CO gc_identifier_chars AND to_upper( question ) CS group-table_name.
+      CHECK group-filters IS NOT INITIAL AND lines( group-filters ) <= gc_structured_filters.
+      DATA(source) = lookup_source( name = group-table_name alias = 'A' ).
+      CHECK source-status = 'OK'.
+      DATA(sources) = VALUE ty_sources( ( source ) ).
+      DATA(rule) = VALUE ty_lookup( table_name = group-table_name ).
+      LOOP AT group-filters INTO DATA(filter).
+        normalize_filter( EXPORTING filter = filter sources = sources IMPORTING result = DATA(term) table_name = DATA(owner) ).
+        APPEND term TO rule-filters.
+      ENDLOOP.
+      IF NOT line_exists( result[ table_name = rule-table_name filters = rule-filters ] ).
+        APPEND rule TO result.
+      ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD guard_read.
+    " 只核对实际执行的类型化参数。先构造整条请求的候选状态，任一来源拒绝时不更新状态。
+    CLEAR: denied, missing.
+    IF to_upper( condense( input-mode ) ) = 'SOURCE_SELECT'.
+      IF limits IS NOT INITIAL. denied = abap_true. ENDIF.
+      RETURN.
+    ENDIF.
+    DATA(base) = lookup_source( name = input-table_name alias = 'A' ).
+    IF base-status <> 'OK'. RETURN. ENDIF.
+    DATA(sources) = VALUE ty_sources( ( base ) ).
+    IF input-join_table IS NOT INITIAL.
+      DATA(other) = lookup_source( name = input-join_table alias = 'B' ).
+      IF other-status <> 'OK'. RETURN. ENDIF.
+      APPEND other TO sources.
+    ENDIF.
+    IF lines( input-filters ) > gc_structured_filters. denied = abap_true. RETURN. ENDIF.
+    DATA(proposed) = limits.
+    DATA observed TYPE ty_lookups.
+    LOOP AT sources INTO DATA(source).
+      APPEND VALUE #( table_name = source-name ) TO observed.
+    ENDLOOP.
+    LOOP AT input-filters INTO DATA(filter).
+      IF strlen( filter-value ) > 512 OR lines( filter-values ) > gc_structured_in_values.
+        denied = abap_true. RETURN.
+      ENDIF.
+      LOOP AT filter-values INTO DATA(part).
+        IF strlen( part ) > 512. denied = abap_true. RETURN. ENDIF.
+      ENDLOOP.
+      normalize_filter( EXPORTING filter = filter sources = sources IMPORTING result = DATA(term) table_name = DATA(owner) ).
+      READ TABLE observed WITH KEY table_name = owner ASSIGNING FIELD-SYMBOL(<observed>).
+      IF sy-subrc <> 0. denied = abap_true. RETURN. ENDIF.
+      APPEND term TO <observed>-filters.
+    ENDLOOP.
+    LOOP AT observed INTO DATA(actual).
+      DATA(accepted) = abap_false.
+      DATA(candidates) = 0.
+      LOOP AT proposed ASSIGNING FIELD-SYMBOL(<rule>) WHERE table_name = actual-table_name.
+        ADD 1 TO candidates.
+        IF covers_filters( needed = <rule>-filters actual = actual-filters ) = abap_true.
+          accepted = abap_true. EXIT.
+        ENDIF.
+      ENDLOOP.
+      IF candidates > 0 AND accepted = abap_false.
+        denied = abap_true. missing = actual-table_name. RETURN.
+      ENDIF.
+      IF actual-filters IS INITIAL. CONTINUE. ENDIF.
+      IF candidates = 0.
+        APPEND actual TO proposed.
+      ELSEIF line_exists( <rule>-filters[ field = '' ] ).
+        " 只补足未知名称，不把额外的探索性条件永久提升为用户要求。
+        LOOP AT <rule>-filters ASSIGNING FIELD-SYMBOL(<unbound>) WHERE field IS INITIAL.
+          LOOP AT actual-filters INTO DATA(resolved) WHERE op = <unbound>-op AND value = <unbound>-value AND values = <unbound>-values.
+            IF resolved-field IS NOT INITIAL AND NOT line_exists( <rule>-filters[ field = resolved-field op = resolved-op value = resolved-value ] ).
+              <unbound>-field = resolved-field. EXIT.
+            ENDIF.
+          ENDLOOP.
+        ENDLOOP.
+      ENDIF.
+    ENDLOOP.
+    limits = proposed.
   ENDMETHOD.
 
   METHOD structured_ref.
@@ -485,7 +676,8 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
       DATA(technical) = to_upper( condense( label ) ).
       " 筛选仅沿用原有的技术字段回退；只有返回列可按已关联表的描述匹配。
       IF strlen( technical ) <= 30 AND technical CO gc_identifier_chars
-        AND line_exists( related-fields[ fieldname = technical ] ).
+        AND ( line_exists( related-fields[ fieldname = technical ] )
+           OR line_exists( related-aggregate_fields[ fieldname = technical ] ) ).
         reference-field_name = technical.
         qualifier = related-alias.
         CLEAR error.
@@ -499,6 +691,106 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
       ENDIF.
     ENDIF.
     reference-qualifier = qualifier.
+  ENDMETHOD.
+
+  METHOD numeric_shape.
+    " SQL 参数采用可无损表示的 packed 数，保留输入小数位，拒绝指数、千位符和尾随符号。
+    CLEAR: valid, whole_digits, scale.
+    CHECK value IS NOT INITIAL AND strlen( value ) <= 40 AND value CO '+-0123456789.'.
+    FIND REGEX '^[+-]?([0-9]+)([.][0-9]+)?$' IN value
+      SUBMATCHES DATA(whole) DATA(fraction).
+    CHECK sy-subrc = 0.
+    SHIFT whole LEFT DELETING LEADING '0'.
+    whole_digits = strlen( whole ).
+    IF fraction IS NOT INITIAL. scale = strlen( fraction ) - 1. ENDIF.
+    CHECK scale <= 14 AND whole_digits + scale <= 31.
+    valid = abap_true.
+  ENDMETHOD.
+
+  METHOD numeric_filter.
+    error = |字段 { field-fieldname } 需要有效十进制数，不支持分组符、单位或指数。|.
+    numeric_shape( EXPORTING value = value IMPORTING whole_digits = DATA(whole) scale = DATA(scale) valid = DATA(valid) ).
+    CHECK valid = abap_true.
+    error = |字段 { field-fieldname } 的值越界或小数位过多。请按 DDIC 存储精度提供。|.
+    CHECK scale <= field-decimals AND whole <= field-leng - field-decimals.
+    CASE field-datatype.
+      WHEN 'INT1' OR 'INT2' OR 'INT4' OR 'INT8'.
+        CHECK scale = 0.
+        DATA(number) = CONV decfloat34( value ).
+        CASE field-datatype.
+          WHEN 'INT1'. CHECK number BETWEEN 0 AND 255.
+          WHEN 'INT2'. CHECK number BETWEEN -32768 AND 32767.
+          WHEN 'INT4'. CHECK number BETWEEN CONV decfloat34( '-2147483648' ) AND 2147483647.
+          WHEN 'INT8'. CHECK number BETWEEN CONV decfloat34( '-9223372036854775808' ) AND CONV decfloat34( '9223372036854775807' ).
+        ENDCASE.
+    ENDCASE.
+    CLEAR error.
+  ENDMETHOD.
+
+  METHOD literal_for_filter.
+    CLEAR: literal, error.
+    IF numeric = abap_true.
+      numeric_filter( EXPORTING value = value field = field IMPORTING error = error ).
+      IF error IS INITIAL. literal = VALUE #( kind = 'NUMBER' value = value ). ENDIF.
+    ELSE.
+      literal-kind = 'STRING'.
+      structured_literal( EXPORTING value = value field = field IMPORTING literal = literal-value error = error ).
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD cell_text.
+    " 字符类字段（含 NUMC）原样保留。数字统一使用前置符号和原始小数精度。
+    DATA kind TYPE c LENGTH 1.
+    DATA digits TYPE i.
+    DESCRIBE FIELD value TYPE kind DECIMALS digits.
+    IF kind = 'P' OR kind = 'I' OR kind = 'b' OR kind = 's' OR kind = '8'.
+      DATA(amount) = CONV decfloat34( value ).
+      result = |{ amount NUMBER = RAW DECIMALS = digits }|.
+    ELSE.
+      result = CONV string( value ).
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD numeric_context.
+    " 不增加投影列，不跟随外表。只在同一个别名且明确返回字典参考字段时关联其位置。
+    CHECK result-mode = 'FILTERED_READ' OR result-mode = 'SELECT'.
+    DATA: has_quantity TYPE abap_bool, has_amount TYPE abap_bool, missing TYPE abap_bool.
+    LOOP AT result-columns ASSIGNING FIELD-SYMBOL(<column>).
+      DATA(pos) = sy-tabix.
+      READ TABLE selections INDEX pos ASSIGNING FIELD-SYMBOL(<selection>).
+      CHECK sy-subrc = 0 AND <selection>-aggregate IS INITIAL.
+      READ TABLE sources WITH KEY alias = <column>-source_alias ASSIGNING FIELD-SYMBOL(<src>).
+      CHECK sy-subrc = 0.
+      READ TABLE <src>-aggregate_fields WITH KEY fieldname = <column>-source_field INTO DATA(field).
+      CHECK sy-subrc = 0.
+      <column>-data_type = field-datatype.
+      <column>-decimals = field-decimals.
+      CHECK field-datatype = 'QUAN' OR field-datatype = 'CURR'.
+      IF field-datatype = 'QUAN'. has_quantity = abap_true. ELSE. has_amount = abap_true. ENDIF.
+      <column>-reference_table = field-reftable.
+      <column>-reference_field = field-reffield.
+      IF field-reftable = <src>-name AND field-reffield IS NOT INITIAL.
+        DATA(expected) = COND string( WHEN field-datatype = 'QUAN' THEN 'UNIT' ELSE 'CUKY' ).
+        IF line_exists( <src>-fields[ fieldname = field-reffield datatype = expected ] ).
+          LOOP AT result-columns ASSIGNING FIELD-SYMBOL(<other>) WHERE source_alias = <src>-alias AND source_field = field-reffield.
+            DATA(idx) = sy-tabix.
+            CHECK selections[ idx ]-aggregate IS INITIAL.
+            <column>-reference_position = idx. EXIT.
+          ENDLOOP.
+        ENDIF.
+      ENDIF.
+      IF <column>-reference_position IS INITIAL. missing = abap_true. ENDIF.
+    ENDLOOP.
+    CHECK has_quantity = abap_true OR has_amount = abap_true.
+    DATA(note) = CONV string( '数量和金额为 DDIC 存储值，未做单位、币种或货币小数位换算。' ).
+    IF missing = abap_true.
+      note = note && '部分列没有同表参考列，单位或币种未核实。'.
+    ENDIF.
+    IF result-mode = 'FILTERED_READ'.
+      result-message = result-message && note.
+    ELSE.
+      result-projection_note = result-projection_note && note.
+    ENDIF.
   ENDMETHOD.
 
   METHOD structured_literal.
@@ -653,8 +945,9 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
       DATA(field_name) = CONV string( field-fieldname ).
       IF field-position > 0 AND field_name IS NOT INITIAL AND field_name NP '.*'.
         ADD 1 TO result-definition_count.
+        INSERT field-fieldname INTO TABLE result-field_names.
       ENDIF.
-      " 数值列供显式 SQL 和聚合使用，仍走同一表授权与字段策略，不加入预览列目录。
+      " 数值列可按名称查询或聚合，仍走同一表授权与字段策略，不加入预览列目录。
       IF field_name IS NOT INITIAL AND field_name CO gc_identifier_chars AND field-leng BETWEEN 1 AND 31
         AND field-decimals <= 14 AND ( field-datatype = 'INT1' OR field-datatype = 'INT2'
           OR field-datatype = 'INT4' OR field-datatype = 'INT8' OR field-datatype = 'DEC'
@@ -722,8 +1015,10 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
     error = |表 { source-name } 中没有匹配的可查询字段。请指定技术字段名。|.
     CHECK source-status = 'OK' AND source-fields IS NOT INITIAL.
 
+    DATA(eligible) = source-fields.
+    APPEND LINES OF source-aggregate_fields TO eligible.
     DATA(match) = zcl_ai_field_matcher=>match_ddic(
-      object_name = source-name label = label eligible = source-fields ).
+      object_name = source-name label = label eligible = eligible ).
     match_status = match-status.
     CASE match_status.
       WHEN 'EXACT' OR 'UNIQUE'.
@@ -843,14 +1138,14 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
       OR field-data_type = 'INT4' OR field-data_type = 'INT8' OR field-data_type = 'DEC'
       OR field-data_type = 'CURR' OR field-data_type = 'QUAN'.
       CHECK literal-kind = 'NUMBER'.
-      FIND REGEX '^[+-]?[0-9]{1,20}(\.[0-9]{1,8})?$' IN literal-value.
-      CHECK sy-subrc = 0.
+      numeric_shape( EXPORTING value = literal-value IMPORTING valid = DATA(valid) scale = DATA(scale) ).
+      CHECK valid = abap_true.
       IF open_sql = abap_true.
         expression = literal-value.
         RETURN.
       ENDIF.
       DATA parameter TYPE REF TO data.
-      CREATE DATA parameter TYPE p LENGTH 16 DECIMALS 8.
+      CREATE DATA parameter TYPE p LENGTH 16 DECIMALS scale.
       ASSIGN parameter->* TO FIELD-SYMBOL(<number>).
       <number> = literal-value.
       APPEND parameter TO bindings.
@@ -1029,9 +1324,9 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
     DATA group_sql TYPE string_table.
     DATA order_sql TYPE string_table.
     DATA projected TYPE string_table.
-    DATA(allow_numeric) = CONV abap_bool( boolc( mode = 'SELECT' ) ).
+    DATA(allow_numeric) = CONV abap_bool( boolc( mode = 'SELECT' OR mode = 'FILTERED_READ' ) ).
     result-status = 'UNSUPPORTED_SQL'.
-    result-message = '列引用、关联条件或比较值无法规划，请用受支持的活动 DDIC 字符列和带引号的文本条件。'.
+    result-message = '列引用、关联条件或比较值无法规划。文本条件需引号，数值条件请使用受支持的十进制数。'.
     TRY.
         LOOP AT plan-sources INTO DATA(requested).
           DATA(source_index) = sy-tabix.
@@ -1062,6 +1357,15 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
         DATA(base) = sources[ 1 ].
         DATA(selections) = plan-columns.
         DATA(ordering) = plan-ordering.
+        " 直接 SELECT 兼容裸别名。若另一种合法解释是取真实字段，拒绝静默改列名。
+        LOOP AT selections INTO DATA(item) WHERE implicit_alias = abap_true AND aggregate IS INITIAL.
+          LOOP AT sources ASSIGNING FIELD-SYMBOL(<origin>).
+            IF line_exists( <origin>-field_names[ table_line = item-alias ] ).
+              result-message = |{ item-alias } 也是来源表字段。多列请用逗号分隔，别名请显式写 AS。|.
+              RETURN.
+            ENDIF.
+          ENDLOOP.
+        ENDLOOP.
         IF mode = 'PREVIEW' OR ( mode = 'SOURCE_SELECT' AND plan-star_projection = abap_true ).
           " 默认列按活动 DDIC 识别，源码 SELECT * 保留原来的过滤条件。
           LOOP AT base-preview_fields INTO DATA(field_name).
@@ -1103,6 +1407,7 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
             IF expanded = abap_true AND projection_limited = abap_true.
               result-projection_note = |星号按活动 DDIC 展开，部分字段已省略，共返回 { lines( result-columns ) } 列。|.
             ENDIF.
+            numeric_context( EXPORTING sources = sources selections = selections CHANGING result = result ).
           ENDIF.
           RETURN.
         ENDIF.
@@ -1223,6 +1528,7 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
         ELSE.
           result-status = 'OK'. CLEAR result-message.
         ENDIF.
+        numeric_context( EXPORTING sources = sources selections = selections CHANGING result = result ).
       CATCH cx_root.
         CLEAR: result-columns, result-rows, result-more_rows.
         result-status = 'EXECUTION_ERROR'. result-message = '数据查询未能完成，请检查目标系统的表定义与查询环境。'.
@@ -1238,7 +1544,7 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
     ENDLOOP.
 
     DATA(sources) = VALUE ty_sources( ( source ) ).
-    DATA(allow_numeric) = CONV abap_bool( boolc( result-mode = 'SELECT' ) ).
+    DATA(allow_numeric) = CONV abap_bool( boolc( result-mode = 'SELECT' OR result-mode = 'FILTERED_READ' ) ).
     DATA columns TYPE ty_result_columns.
     LOOP AT selections INTO DATA(selection).
       resolve_projection( EXPORTING selection = selection sources = sources allow_numeric = allow_numeric
@@ -1300,7 +1606,7 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
       CLEAR row.
       LOOP AT columns INTO DATA(column).
         ASSIGN COMPONENT column-source_field OF STRUCTURE <record> TO FIELD-SYMBOL(<value>).
-        APPEND VALUE #( value = CONV string( <value> ) ) TO row-cells.
+        APPEND VALUE #( value = cell_text( <value> ) ) TO row-cells.
       ENDLOOP.
       APPEND row TO result-rows.
     ENDLOOP.
@@ -1387,7 +1693,7 @@ CLASS zcl_ai_tool_read_table_data IMPLEMENTATION.
           APPEND VALUE #( is_null = abap_true ) TO row-cells.
         ELSE.
           ASSIGN COMPONENT |C{ pos }| OF STRUCTURE <record> TO FIELD-SYMBOL(<value>).
-          APPEND VALUE #( value = CONV string( <value> ) ) TO row-cells.
+          APPEND VALUE #( value = cell_text( <value> ) ) TO row-cells.
         ENDIF.
       ENDDO.
       APPEND row TO result-rows.

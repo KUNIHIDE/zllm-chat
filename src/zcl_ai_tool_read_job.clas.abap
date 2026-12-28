@@ -10,7 +10,8 @@ CLASS zcl_ai_tool_read_job IMPLEMENTATION.
     DATA input TYPE zcl_ai_job_reader=>ty_input.
     result-name = 'READ_JOB'. result-type = zif_llm_tool=>type_function.
     result-description = 'Read SM37 job headers and configured ABAP steps in the current client. '
-      && 'Combine date, job status, scheduler and step program. Step configuration does not prove execution.'.
+      && 'Combine date, status, scheduler and step program. For current waiting states omit dates. '
+      && 'Step configuration does not prove execution. Check coverage_reasons and per-job matched_steps_status for truncation.'.
     result-parameters-data_desc ?= cl_abap_typedescr=>describe_by_data( input ).
     APPEND VALUE #( fieldname = 'job_name' description = 'Exact SM37 job name, optional for lists and required with job_count.' ) TO result-parameters-descriptions.
     APPEND VALUE #( fieldname = 'job_count' description = 'Exact eight-character SAP run number, which may contain letters. Keep leading zeros. Empty for a list.' )
@@ -22,7 +23,7 @@ CLASS zcl_ai_tool_read_job IMPLEMENTATION.
     APPEND VALUE #( fieldname = 'date_from' description = 'First inclusive day, YYYY-MM-DD or YYYYMMDD. Send both dates or neither.' )
       TO result-parameters-descriptions.
     APPEND VALUE #( fieldname = 'date_to' description = 'Last inclusive day, YYYY-MM-DD or YYYYMMDD.' ) TO result-parameters-descriptions.
-    APPEND VALUE #( fieldname = 'time_basis' description = 'ACTUAL_START for started, PLANNED_START for scheduled, RUN_OVERLAP for ran during. Empty uses the default.' )
+    APPEND VALUE #( fieldname = 'time_basis' description = 'ACTUAL_START, PLANNED_START or RUN_OVERLAP. With dates, waiting states default to PLANNED_START, others to ACTUAL_START.' )
       TO result-parameters-descriptions.
     APPEND VALUE #( fieldname = 'program' description = 'Full or partial ABAP step program name. Empty skips the program filter.' )
       TO result-parameters-descriptions.
@@ -32,7 +33,7 @@ CLASS zcl_ai_tool_read_job IMPLEMENTATION.
       TO result-parameters-descriptions.
     APPEND VALUE #( fieldname = 'all_visible' description = 'True only when the user requests all visible schedulers. Leave scheduler empty.' )
       TO result-parameters-descriptions.
-    APPEND VALUE #( fieldname = 'status' description = 'Current state: ALL, ACTIVE, NON_ACTIVE, NOT_STARTED, SCHEDULED, RELEASED, READY, FINISHED, CANCELED.' )
+    APPEND VALUE #( fieldname = 'status' description = 'Current: ALL, ACTIVE, NON_ACTIVE, FINISHED, CANCELED. Waiting: SCHEDULED, RELEASED, READY, NOT_STARTED (also checks missing start). No default dates for ACTIVE or waiting.' )
       TO result-parameters-descriptions.
   ENDMETHOD.
   METHOD zif_llm_tool~execute.
@@ -51,4 +52,3 @@ CLASS zcl_ai_tool_read_job IMPLEMENTATION.
     result = last_result.
   ENDMETHOD.
 ENDCLASS.
-

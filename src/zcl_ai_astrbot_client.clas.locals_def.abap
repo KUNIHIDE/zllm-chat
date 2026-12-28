@@ -3,7 +3,7 @@ CLASS lcl_astrbot_http DEFINITION FINAL.
     INTERFACES zif_llm_http_client_wrapper.
     METHODS constructor IMPORTING destination TYPE rfcdest.
     METHODS cancel_task IMPORTING id TYPE sysuuid_c32 RETURNING VALUE(canceled) TYPE abap_bool.
-    METHODS recover_task IMPORTING id TYPE sysuuid_c32 RETURNING VALUE(answer) TYPE string.
+    METHODS recover_task IMPORTING id TYPE sysuuid_c32 EXPORTING answer TYPE string reason TYPE string.
   PRIVATE SECTION.
     CONSTANTS gc_model_path TYPE string VALUE '/api/v1/webhooks/platforms/zllm-chat-model'.
     CONSTANTS gc_task_path TYPE string VALUE '/api/v1/webhooks/platforms/zllm-chat-deep'.

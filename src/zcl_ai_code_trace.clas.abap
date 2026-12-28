@@ -52,6 +52,8 @@ CLASS zcl_ai_code_trace DEFINITION PUBLIC FINAL CREATE PUBLIC.
            END OF ty_write,
            ty_writes TYPE STANDARD TABLE OF ty_write WITH EMPTY KEY,
            BEGIN OF ty_hop,
+             " 非零仅表示调用点属于目标入值的可能来源，不能据此断言子过程执行或改值。
+             entry_origin_id TYPE i,
              write_guards TYPE ty_conditions, source_sha256 TYPE string, writes TYPE ty_writes, writeback TYPE string,
              after_call TYPE ty_event, entry_may_survive TYPE abap_bool,
              call_line TYPE i, call_col TYPE i, binding_line TYPE i, formal TYPE string, actual TYPE string,
@@ -75,6 +77,15 @@ CLASS zcl_ai_code_trace DEFINITION PUBLIC FINAL CREATE PUBLIC.
              prior_exits TYPE ty_obstacles, exits_partial TYPE abap_bool,
              paths TYPE ty_paths, hops TYPE ty_hops, block_stops TYPE ty_stops, facts_partial TYPE abap_bool,
            END OF ty_result.
+    TYPES: BEGIN OF ty_site,
+             physical_line TYPE i, col TYPE i, action TYPE string, operand TYPE string, sender TYPE string,
+             activation TYPE string, prior_call_line TYPE i,
+           END OF ty_site,
+           ty_sites TYPE STANDARD TABLE OF ty_site WITH EMPTY KEY,
+           BEGIN OF ty_index,
+             basis TYPE string, sites TYPE ty_sites, truncated TYPE abap_bool,
+           END OF ty_index.
+    CLASS-METHODS source_index IMPORTING page TYPE zcl_ai_repository=>ty_read_result RETURNING VALUE(result) TYPE ty_index.
     METHODS trace IMPORTING input TYPE ty_input flow TYPE abap_bool RETURNING VALUE(result) TYPE ty_result.
   PRIVATE SECTION.
     TYPES: BEGIN OF ty_block,
@@ -108,10 +119,16 @@ CLASS zcl_ai_code_trace DEFINITION PUBLIC FINAL CREATE PUBLIC.
            END OF ty_link.
     DATA local_only TYPE abap_bool.
     METHODS follow_calls.
+    " 仅在目标语句的入值集合内认定为候选回写，坐标属于当前过程和同一源码版本。
+    DATA entry_calls TYPE ty_ids.
+    DATA target_call TYPE i.
+    METHODS index_entry_calls IMPORTING before TYPE ty_route.
+    METHODS entry_bindings.
     DATA conditions TYPE ty_conditions.
     METHODS binding_map IMPORTING step TYPE ty_step.
     METHODS record_context IMPORTING guards TYPE string.
     METHODS partial IMPORTING reason TYPE string.
+    METHODS site IMPORTING w TYPE string_table RETURNING VALUE(item) TYPE ty_site.
     METHODS facts CHANGING step TYPE ty_step.
     DATA doc TYPE zcl_ai_call_hierarchy=>ty_unit.
     DATA options TYPE ty_input.
@@ -123,6 +140,8 @@ CLASS zcl_ai_code_trace DEFINITION PUBLIC FINAL CREATE PUBLIC.
     DATA block TYPE ty_block.
     DATA watched TYPE STANDARD TABLE OF ty_link WITH EMPTY KEY.
     METHODS issue IMPORTING reason TYPE string.
+    METHODS load_form.
+    DATA source_offset TYPE i.
     METHODS locate.
     " 过程内按语句序号做前向分析。正负编号分别表示整条判断成立和不成立。
     DATA current_path TYPE ty_route.
@@ -168,7 +187,7 @@ ENDCLASS.
 
 CLASS zcl_ai_code_trace IMPLEMENTATION.
   METHOD trace.
-    CLEAR: forms, aliases, return_values, conditions, doc, answer, blocks, frames, steps, skip, block, watched.
+    CLEAR: source_offset, target_call, entry_calls, forms, aliases, return_values, conditions, doc, answer, blocks, frames, steps, skip, block, watched.
     options = input.
     options-object_type = to_upper( condense( input-object_type ) ).
     options-package_name = to_upper( condense( input-package_name ) ).
@@ -191,52 +210,173 @@ CLASS zcl_ai_code_trace IMPLEMENTATION.
       result-message = 'Use TRACE_DATA_FLOW for a symbol, or omit symbol for a path.'. RETURN.
     ENDIF.
     CASE options-object_type.
-      WHEN 'PROG' OR 'INCL' OR 'FUNC' OR 'METH'.
-      WHEN OTHERS. result-message = 'Supported objects: PROG, INCL, FUNC, METH.'. RETURN.
+      WHEN 'PROG' OR 'INCL' OR 'FUNC' OR 'METH' OR 'FORM'.
+      WHEN OTHERS. result-message = 'Supported objects: PROG, INCL, FUNC, METH, FORM (PHYSICAL=>FORM_NAME).'. RETURN.
     ENDCASE.
-    DATA(repo) = NEW zcl_ai_repository( ).
-    DATA(found) = repo->get_object_info( VALUE #( object_type = options-object_type object_name = input-object_name
-                                                 package_name = options-package_name ) ).
-    IF found-status <> 'OK' OR lines( found-objects ) <> 1.
-      result-status = found-status. result-message = found-message. RETURN.
+    IF options-object_type = 'FORM'.
+      load_form( ).
+      IF answer-status <> 'OK'. result = answer. RETURN. ENDIF.
+    ELSE.
+      DATA(repo) = NEW zcl_ai_repository( ).
+      DATA(found) = repo->get_object_info( VALUE #( object_type = options-object_type object_name = input-object_name
+                                                   package_name = options-package_name ) ).
+      IF found-status <> 'OK' OR lines( found-objects ) <> 1.
+        result-status = found-status. result-message = found-message. RETURN.
+      ENDIF.
+      DATA(root) = found-objects[ 1 ].
+      IF root-source_status <> 'READABLE'.
+        result-status = 'SOURCE_UNAVAILABLE'. result-message = root-source_status. RETURN.
+      ENDIF.
+      DATA phys TYPE progname.
+      phys = root-physical_include.
+      IF phys IS INITIAL. phys = root-object_name. ENDIF.
+      DATA(master) = phys.
+      IF root-owner_type = 'CLAS'.
+        master = cl_oo_classname_service=>get_classpool_name( CONV #( root-owner_name ) ).
+      ELSEIF root-owner_type = 'PROG' AND root-owner_name IS NOT INITIAL.
+        master = root-owner_name.
+      ENDIF.
+      DATA(kind) = CONV string( 'INCL' ).
+      IF root-object_type = 'PROG'. kind = 'PROG'. ENDIF.
+      DATA(scanner) = NEW zcl_ai_call_hierarchy( ).
+      doc = scanner->scan_unit( physical = phys master = master kind = kind package_name = options-package_name lexical_only = abap_true ).
+      " 本地类的实现可能在另一物理单元。目录归属不一定是编译宿主。
+      IF kind = 'INCL' AND root-owner_type <> 'CLAS' AND
+          line_exists( doc-issues[ reason = 'LOCAL_CLASS_DECLARATION_UNVERIFIED' ] ).
+        DATA hosts TYPE STANDARD TABLE OF progname WITH EMPTY KEY.
+        SELECT DISTINCT master INTO TABLE hosts UP TO 2 ROWS FROM d010inc WHERE include = phys ORDER BY master.
+        IF lines( hosts ) = 1 AND hosts[ 1 ] <> master.
+          DATA(owner) = repo->get_object_info( VALUE #( object_type = 'PROG' object_name = hosts[ 1 ]
+                                                       package_name = options-package_name ) ).
+          IF owner-status = 'OK' AND lines( owner-objects ) = 1 AND owner-objects[ 1 ]-source_status = 'READABLE'.
+            DATA(retry) = scanner->scan_unit( physical = phys master = hosts[ 1 ] kind = kind
+                                              package_name = options-package_name lexical_only = abap_true ).
+            IF retry-source = doc-source AND retry-source IS NOT INITIAL.
+              doc = retry.
+            ELSE.
+              answer-status = 'SOURCE_UNAVAILABLE'. issue( 'SOURCE_CONTEXT_CHANGED' ). result = answer. RETURN.
+            ENDIF.
+          ENDIF.
+        ELSEIF lines( hosts ) > 1.
+          issue( 'NO_UNIQUE_COMPILER_CONTEXT' ).
+        ENDIF.
+      ENDIF.
+      LOOP AT doc-issues INTO DATA(problem). issue( problem-reason ). ENDLOOP.
+      IF doc-source IS INITIAL.
+        answer-status = 'SOURCE_UNAVAILABLE'. result = answer. RETURN.
+      ENDIF.
+      answer-physical_include = phys. answer-package_name = root-package_name.
+      skip = doc-test_ranges. APPEND LINES OF doc-macro_ranges TO skip.
+      TRY.
+          cl_abap_message_digest=>calculate_hash_for_char(
+            EXPORTING if_algorithm = 'SHA256' if_data = concat_lines_of( table = doc-source sep = cl_abap_char_utilities=>newline )
+            IMPORTING ef_hashstring = DATA(digest) ).
+          answer-source_sha256 = to_lower( digest ).
+        CATCH cx_root. partial( 'SOURCE_DIGEST_UNAVAILABLE' ).
+      ENDTRY.
     ENDIF.
-    DATA(root) = found-objects[ 1 ].
-    IF root-source_status <> 'READABLE'.
-      result-status = 'SOURCE_UNAVAILABLE'. result-message = root-source_status. RETURN.
-    ENDIF.
-    DATA phys TYPE progname.
-    phys = root-physical_include.
-    IF phys IS INITIAL. phys = root-object_name. ENDIF.
-    DATA(master) = phys.
-    IF root-owner_type = 'CLAS'.
-      master = cl_oo_classname_service=>get_classpool_name( CONV #( root-owner_name ) ).
-    ELSEIF root-owner_type = 'PROG' AND root-owner_name IS NOT INITIAL.
-      master = root-owner_name.
-    ENDIF.
-    DATA(kind) = CONV string( 'INCL' ).
-    IF root-object_type = 'PROG'. kind = 'PROG'. ENDIF.
-    DATA(scanner) = NEW zcl_ai_call_hierarchy( ).
-    doc = scanner->scan_unit( physical = phys master = master kind = kind package_name = options-package_name lexical_only = abap_true ).
-    LOOP AT doc-issues INTO DATA(problem). issue( problem-reason ). ENDLOOP.
-    IF doc-source IS INITIAL.
-      answer-status = 'SOURCE_UNAVAILABLE'. result = answer. RETURN.
-    ENDIF.
-    answer-physical_include = phys. answer-package_name = root-package_name.
-    skip = doc-test_ranges. APPEND LINES OF doc-macro_ranges TO skip.
-    TRY.
-        cl_abap_message_digest=>calculate_hash_for_char(
-          EXPORTING if_algorithm = 'SHA256' if_data = concat_lines_of( table = doc-source sep = cl_abap_char_utilities=>newline )
-          IMPORTING ef_hashstring = DATA(digest) ).
-        answer-source_sha256 = to_lower( digest ).
-      CATCH cx_root. partial( 'SOURCE_DIGEST_UNAVAILABLE' ).
-    ENDTRY.
     locate( ).
     IF answer-status = 'OK'. collect( ). ENDIF.
     IF answer-status = 'OK' AND local_only = abap_false. focus( ). ENDIF.
-    IF answer-status = 'OK'. filter( flow ). ENDIF.
+    IF answer-status = 'OK'.
+      IF target_call > 0 AND steps[ target_call ]-words[ 1 ] <> 'PERFORM'.
+        binding_map( steps[ target_call ] ).
+      ENDIF.
+      IF entry_calls IS NOT INITIAL. entry_bindings( ). ENDIF.
+      filter( flow ).
+    ENDIF.
     IF answer-status = 'OK'. bypasses( ). path_hint( ). ENDIF.
-    IF answer-status = 'OK' AND flow = abap_true AND local_only = abap_false. link_forms( ). follow_calls( ). ENDIF.
+    " 限定 FORM 时保留本过程的锚点、前置退出和入值分析，不解析调用目标。
+    IF answer-status = 'OK' AND flow = abap_true AND local_only = abap_false AND options-object_type <> 'FORM'.
+      link_forms( ). follow_calls( ).
+    ENDIF.
     result = answer.
+  ENDMETHOD.
+
+  METHOD load_form.
+    " 不经过整单元扫描、编译上下文探测或跨 Include 的 PERFORM 解析。
+    DATA(key) = to_upper( condense( options-object_name ) ).
+    answer-status = 'INVALID_INPUT'.
+    answer-message = 'Use one physical program or Include and one exact routine: PHYSICAL=>FORM_NAME.'.
+    SPLIT key AT '=>' INTO TABLE DATA(parts).
+    CHECK lines( parts ) = 2.
+    DATA(physical) = parts[ 1 ].
+    DATA(routine) = parts[ 2 ].
+    CHECK physical IS NOT INITIAL AND strlen( physical ) <= 40 AND physical CO 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_/$'
+      AND routine IS NOT INITIAL AND strlen( routine ) <= 30 AND routine CO 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_/$%-'
+      AND key = |{ physical }=>{ routine }|.
+
+    " 只确认同一物理对象的实际类型、包和显示权限。对象类型留空会探测同名的其他类型。
+    answer-status = 'NOT_FOUND'.
+    answer-message = 'No visible active physical source in the requested scope.'.
+    DATA subc TYPE trdir-subc.
+    SELECT SINGLE subc FROM trdir INTO subc WHERE name = physical.
+    CHECK sy-subrc = 0.
+    DATA(repo) = NEW zcl_ai_repository( ).
+    DATA(kind) = COND string( WHEN subc = 'I' THEN 'INCL' ELSE 'PROG' ).
+    DATA(found) = repo->get_object_info( VALUE #( object_type = kind object_name = physical package_name = options-package_name ) ).
+    CHECK found-status = 'OK' AND lines( found-objects ) = 1.
+    DATA(info) = found-objects[ 1 ].
+    CHECK info-source_status = 'READABLE' AND info-object_name = physical AND info-object_type = kind
+      AND ( options-package_name IS INITIAL OR options-package_name = info-package_name ).
+
+    " 同次读取取得完整例程和物理源码指纹。残页、边界不明或无权时均不补读其他来源。
+    DATA(page) = repo->read_object( iv_object_type = 'FORM' iv_object_name = key iv_max_lines = zcl_ai_repository=>gc_hard_max_lines ).
+    answer-status = 'SOURCE_UNAVAILABLE'. answer-message = page-message.
+    CHECK page-success = abap_true.
+    IF page-truncated = abap_true OR page-range_complete <> abap_true OR page-next_start_line > 0.
+      answer-status = 'SCOPE_LIMIT'. answer-message = 'FORM exceeds one complete source page. Use READ_SOURCE with the same FORM key.'.
+      RETURN.
+    ENDIF.
+    answer-message = 'Could not verify a single complete FORM in the authorized physical source.'.
+    CHECK page-object_type = 'FORM' AND page-object_name = key AND page-physical_include = physical
+      AND page-source_sha256 IS NOT INITIAL AND page-start_line > 0 AND page-start_line = page-physical_start_line
+      AND page-end_line = page-physical_end_line AND page-returned_lines > 0
+      AND page-end_line - page-start_line + 1 = page-returned_lines.
+    IF options-anchor_line > 0 AND ( options-anchor_line < page-start_line OR options-anchor_line > page-end_line ).
+      answer-status = 'NOT_FOUND'. answer-message = 'Physical anchor outside the named FORM.'. RETURN.
+    ENDIF.
+
+    " 只保留该例程的行表。扫描后立即还原物理坐标，所有分支、变量来源和实参位置共用同一行号。
+    source_offset = page-start_line - 1.
+    SPLIT page-source AT cl_abap_char_utilities=>newline INTO TABLE doc-source.
+    CHECK lines( doc-source ) = page-returned_lines.
+    LOOP AT doc-source ASSIGNING FIELD-SYMBOL(<row>).
+      DATA(prefix) = |{ source_offset + sy-tabix } \||.
+      DATA(len) = strlen( prefix ).
+      IF strlen( <row> ) < len OR <row>(len) <> prefix. RETURN. ENDIF.
+      <row> = <row>+len.
+      IF <row> IS NOT INITIAL.
+        IF <row>(1) <> ` `. RETURN. ENDIF.
+        <row> = <row>+1.
+      ENDIF.
+    ENDLOOP.
+    SCAN ABAP-SOURCE doc-source TOKENS INTO doc-tokens STATEMENTS INTO doc-statements WITHOUT TRMAC.
+    CHECK sy-subrc = 0 AND lines( doc-statements ) >= 2.
+    LOOP AT doc-statements ASSIGNING FIELD-SYMBOL(<st>).
+      DATA(idx) = sy-tabix.
+      IF <st>-from < 1 OR <st>-to < <st>-from OR <st>-to > lines( doc-tokens ). RETURN. ENDIF.
+      DATA(head) = doc-tokens[ <st>-from ].
+      IF idx = 1.
+        IF head-row <> 1 OR head-str <> 'FORM' OR <st>-from = <st>-to OR <st>-terminator <> '.'
+          OR doc-tokens[ <st>-from + 1 ]-str <> routine. RETURN. ENDIF.
+      ELSEIF idx = lines( doc-statements ).
+        IF head-str <> 'ENDFORM' OR <st>-from <> <st>-to OR <st>-terminator <> '.' OR <st>-trow <> page-returned_lines. RETURN. ENDIF.
+      ELSE.
+        CASE head-str.
+          WHEN 'FORM' OR 'ENDFORM' OR 'DEFINE' OR 'END-OF-DEFINITION' OR 'TEST-SEAM' OR 'TEST-INJECTION' OR 'INCLUDE'.
+            answer-message = 'Unsupported source boundary inside FORM. Use READ_SOURCE on this FORM only.'. RETURN.
+        ENDCASE.
+      ENDIF.
+      ADD source_offset TO <st>-trow.
+    ENDLOOP.
+    LOOP AT doc-tokens ASSIGNING FIELD-SYMBOL(<token>).
+      ADD source_offset TO <token>-row.
+    ENDLOOP.
+    answer-physical_include = physical. answer-package_name = info-package_name.
+    answer-source_sha256 = page-source_sha256.
+    answer-status = 'OK'. CLEAR answer-message.
+    issue( 'FORM_ONLY_NO_CALL_EXPANSION' ).
   ENDMETHOD.
 
   METHOD issue.
@@ -301,6 +441,10 @@ CLASS zcl_ai_code_trace IMPLEMENTATION.
       CHECK start-from > 0 AND finish-to >= start-from.
       DATA(first) = doc-tokens[ start-from ].
       " 精确具名过程已唯一解析时，错用文档行不应掩盖整个过程。
+      IF options-object_type = 'FORM'.
+        CHECK candidate-kind = 'FORM' AND candidate-first = 1 AND candidate-last = lines( doc-statements )
+          AND |{ answer-physical_include }=>{ candidate-name }| = to_upper( condense( options-object_name ) ).
+      ENDIF.
       IF options-object_type = 'FUNC'.
         CHECK ( candidate-kind = 'FUNC' OR candidate-kind = 'FUNCTION' ) AND candidate-name = to_upper( condense( options-object_name ) ).
       ENDIF.
@@ -544,11 +688,12 @@ CLASS zcl_ai_code_trace IMPLEMENTATION.
     " STOKES 可能截短长操作数，按物理行列取整条条件。链式语句不拼出虚假的判定式。
     CHECK st-terminator = '.' AND st-from > 0 AND st-from <= lines( doc-tokens ).
     DATA(head) = doc-tokens[ st-from ].
-    CHECK head-row > 0 AND st-trow >= head-row AND st-trow <= lines( doc-source ) AND st-trow - head-row < 40.
+    CHECK head-row > source_offset AND st-trow >= head-row AND st-trow <= source_offset + lines( doc-source )
+      AND st-trow - head-row < 40.
     DATA buf TYPE string.
     DO st-trow - head-row + 1 TIMES.
       DATA(row) = head-row + sy-index - 1.
-      DATA(line) = CONV string( doc-source[ row ] ).
+      DATA(line) = CONV string( doc-source[ row - source_offset ] ).
       DATA(lo) = COND i( WHEN row = head-row THEN head-col ELSE 0 ).
       DATA(hi) = COND i( WHEN row = st-trow THEN st-tcol + 1 ELSE strlen( line ) ).
       IF lo < 0 OR hi < lo OR hi > strlen( line ) OR strlen( buf ) + hi - lo > 1000. RETURN. ENDIF.
@@ -588,6 +733,25 @@ CLASS zcl_ai_code_trace IMPLEMENTATION.
     answer-message = hint && ' ' && answer-message.
   ENDMETHOD.
 
+  METHOD index_entry_calls.
+    CHECK before-live = abap_true.
+    LOOP AT before-vals-ids INTO DATA(n).
+      CHECK n > 0.
+      READ TABLE steps INDEX n ASSIGNING FIELD-SYMBOL(<s>).
+      CHECK sy-subrc = 0 AND <s>-event-kind = 'CALL' AND <s>-write_kind = 'POSSIBLE_WRITEBACK'.
+      INSERT n INTO TABLE entry_calls.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD entry_bindings.
+    " 不改事件页、计数和续页位置。预留入值调用的实参，防止早期事件占满绑定窗口。
+    LOOP AT entry_calls INTO DATA(idx).
+      ASSIGN steps[ idx ] TO FIELD-SYMBOL(<s>).
+      CHECK <s>-words[ 1 ] <> 'PERFORM'.
+      binding_map( <s> ).
+    ENDLOOP.
+  ENDMETHOD.
+
   METHOD focus.
     " 目标一定要落在实际语句内。列未知且同一行有多句时不猜测。
     CHECK options-anchor_line > 0.
@@ -607,7 +771,13 @@ CLASS zcl_ai_code_trace IMPLEMENTATION.
     answer-anchor_status = 'EXACT_EVENT'. answer-target_event = <target>-event.
     answer-target_event-path_id = expose_path( <target>-route ).
     record_context( <target>-event-guards ).
-    IF answer-symbol IS NOT INITIAL. expose_state( pos = target at_target = abap_true ). ENDIF.
+    IF answer-symbol IS NOT INITIAL.
+      expose_state( pos = target at_target = abap_true ).
+      index_entry_calls( <target>-route ).
+      IF <target>-event-kind = 'CALL' OR <target>-event-kind = 'SPECIAL_CALL' OR <target>-event-kind = 'DEFERRED_CALL'.
+        target_call = target.
+      ENDIF.
+    ENDIF.
     CHECK block-kind <> 'FRAGMENT' AND NOT line_exists( answer-issues[ table_line = 'UNBALANCED_CONTROL_CONTEXT' ] ).
     " 候选退出按同一轮内的先后及分支筛选。嵌套条件合在一起约束退出，不能分别取反。
     DATA(idx) = target.
@@ -1047,18 +1217,28 @@ CLASS zcl_ai_code_trace IMPLEMENTATION.
     step-event-relation = condense( hint ). step-event-kind = kind.
   ENDMETHOD.
   METHOD link_forms.
-    " 先匹配本页实际出现的实参。优先核对目标之前最接近的调用，随后按页中顺序补充。
+    " 入值来源优先，随后按原页规则补充其他调用。保留位置参数顺序，不猜测同名形参。
     CHECK answer-symbol <> 'SY-SUBRC' AND answer-symbol <> 'SYST-SUBRC'.
     DATA candidates TYPE STANDARD TABLE OF i WITH EMPTY KEY.
+    DATA preferred LIKE candidates.
     LOOP AT steps ASSIGNING FIELD-SYMBOL(<s>) WHERE event-kind = 'CALL' AND write_kind = 'POSSIBLE_WRITEBACK'.
       DATA(pos) = sy-tabix.
       CHECK <s>-words[ 1 ] = 'PERFORM' AND <s>-dynamic IS INITIAL.
+      IF pos = target_call. CONTINUE. ENDIF.
+      IF line_exists( entry_calls[ table_line = pos ] ).
+        INSERT pos INTO preferred INDEX 1. CONTINUE.
+      ENDIF.
       CHECK line_exists( answer-events[ line = <s>-event-line col = <s>-event-col ] ).
       IF answer-anchor_status = 'EXACT_EVENT' AND <s>-event-line <= answer-target_event-line.
         INSERT pos INTO candidates INDEX 1.
       ELSE. APPEND pos TO candidates. ENDIF.
     ENDLOOP.
-    LOOP AT candidates INTO pos.
+    IF target_call > 0 AND steps[ target_call ]-words[ 1 ] = 'PERFORM'
+      AND steps[ target_call ]-dynamic IS INITIAL AND steps[ target_call ]-write_kind = 'POSSIBLE_WRITEBACK'.
+      INSERT target_call INTO preferred INDEX 1.
+    ENDIF.
+    APPEND LINES OF candidates TO preferred.
+    LOOP AT preferred INTO pos.
       IF sy-tabix > 6. state_gap( 'FORM_SITES_LIMIT_PAGE_OR_NARROW' ). EXIT. ENDIF.
       ASSIGN steps[ pos ] TO <s>.
       DATA ctx TYPE zcl_ai_call_hierarchy=>ty_context. CLEAR ctx.
@@ -1170,7 +1350,7 @@ CLASS zcl_ai_code_trace IMPLEMENTATION.
     DATA cache TYPE HASHED TABLE OF ty_seen WITH UNIQUE KEY obj formal direction.
     DATA selected TYPE ty_bindings.
     LOOP AT answer-bindings INTO DATA(b) WHERE on_symbol = abap_true.
-      CHECK b-transfer = 'POSITIONAL_BY_REFERENCE' OR b-direction = 'CHANGING' OR b-direction = 'IMPORTING'.
+      CHECK b-transfer = 'POSITIONAL_BY_REFERENCE' OR b-transfer = 'BIDIRECTIONAL' OR b-transfer = 'TO_CALLER'.
       APPEND b TO selected.
     ENDLOOP.
     IF answer-anchor_status = 'EXACT_EVENT' AND lines( selected ) > 1.
@@ -1182,10 +1362,20 @@ CLASS zcl_ai_code_trace IMPLEMENTATION.
       SORT selected BY call_line call_col.
       LOOP AT selected INTO pre WHERE call_line > answer-target_event-line
         OR ( call_line = answer-target_event-line AND call_col > answer-target_event-col ). APPEND pre TO ranked. ENDLOOP.
-      selected = ranked.
+      CLEAR selected.
+      DATA others TYPE ty_bindings.
+      LOOP AT ranked INTO pre.
+        DATA(site_id) = line_index( steps[ event-line = pre-call_line event-col = pre-call_col ] ).
+        IF line_exists( entry_calls[ table_line = site_id ] ) AND clean( pre-actual ) = answer-symbol.
+          APPEND pre TO selected.
+        ELSE.
+          APPEND pre TO others.
+        ENDIF.
+      ENDLOOP.
+      APPEND LINES OF others TO selected.
     ENDIF.
     LOOP AT answer-bindings INTO b WHERE on_symbol = abap_true.
-      CHECK b-transfer <> 'POSITIONAL_BY_REFERENCE' AND b-direction <> 'CHANGING' AND b-direction <> 'IMPORTING'.
+      CHECK b-transfer <> 'POSITIONAL_BY_REFERENCE' AND b-transfer <> 'BIDIRECTIONAL' AND b-transfer <> 'TO_CALLER'.
       APPEND b TO selected.
     ENDLOOP.
     LOOP AT selected INTO b.
@@ -1254,6 +1444,11 @@ CLASS zcl_ai_code_trace IMPLEMENTATION.
       ENDIF.
       IF hop-status <> 'STATIC_REFERENCE'. state_gap( 'CALL_TARGET_PARTIAL' ). hop-partial = abap_true.
       ELSEIF hop-partial = abap_true. state_gap( 'CALLEE_FACTS_PARTIAL' ). ENDIF.
+      " cache 只复用被调过程内部的证据。每个调用在调用方单独关联，绝不复用另一处的编号。
+      IF pos > 0 AND line_exists( entry_calls[ table_line = pos ] ) AND clean( b-actual ) = answer-symbol
+        AND b-transfer <> 'TO_CALLEE' AND NOT <site>-shared_row = abap_true.
+        hop-entry_origin_id = pos.
+      ENDIF.
       APPEND hop TO answer-hops.
     ENDLOOP.
   ENDMETHOD.
@@ -1353,6 +1548,8 @@ CLASS zcl_ai_code_trace IMPLEMENTATION.
       maybe = abap_true. <s>-write_kind = 'PARTIAL_UPDATE'.
     ELSEIF kind = 'CALL' OR kind = 'DEFERRED_CALL' OR kind = 'SPECIAL_CALL'.
       DATA section TYPE string.
+      " 简写的方法调用省略 EXPORTING 时，顶层具名入参不作为显式回写。
+      IF op CP '*(' AND <s>-dynamic IS INITIAL. section = 'EXPORTING'. ENDIF.
       LOOP AT w INTO DATA(token) FROM 2.
         DATA(index) = sy-tabix.
         IF token = 'EXCEPTIONS'. EXIT. ENDIF.
@@ -1365,12 +1562,21 @@ CLASS zcl_ai_code_trace IMPLEMENTATION.
         IF kind <> 'CALL'.
           current_path-vals-gap = abap_true. EXIT.
         ENDIF.
-        IF section = 'EXPORTING' AND <s>-dynamic IS INITIAL. CONTINUE. ENDIF.
+        IF section = 'EXPORTING' AND <s>-dynamic IS INITIAL.
+          IF token CP '*(' OR ( index > 2 AND w[ index - 1 ] <> '=' AND op CP '*(' ).
+            current_path-vals-gap = abap_true.
+          ENDIF.
+          CONTINUE.
+        ENDIF.
         " 别名实参可以回写，但不借此伪造原变量和形参的直接绑定。
         maybe = abap_true.
         <s>-write_kind = COND #( WHEN indirect = abap_true THEN 'POSSIBLE_ALIAS_WRITE' ELSE 'POSSIBLE_WRITEBACK' ).
         EXIT.
       ENDLOOP.
+      " 内部子例程还可通过全局变量产生影响。没有形参关系时只保留缺口，不造一个回写点。
+      IF op = 'PERFORM' AND maybe IS INITIAL AND kind = 'CALL'.
+        current_path-vals-gap = abap_true.
+      ENDIF.
     ELSEIF kind = 'REFERENCE'.
       CASE op.
         WHEN 'ADD'. dst = after( words = w marker = 'TO' ).
@@ -1504,10 +1710,124 @@ CLASS zcl_ai_code_trace IMPLEMENTATION.
     ENDLOOP.
   ENDMETHOD.
 
+  METHOD site.
+    " 只给已有语句定位。注册并不证明回调执行，发出事件也不能证明收件人。
+    CHECK lines( w ) >= 2 AND w[ 2 ] <> '=' AND w[ 2 ] <> '?='.
+    CASE w[ 1 ].
+      WHEN 'SET'.
+        IF w[ 2 ] = 'HANDLER' AND lines( w ) >= 3.
+          item-action = 'REGISTER_HANDLER'. DATA(extent) = lines( w ).
+          DATA(act) = line_index( w[ table_line = 'ACTIVATION' ] ).
+          IF act >= 4 AND act < extent.
+            item-activation = w[ act + 1 ]. extent = act - 1.
+            CASE item-activation.
+              WHEN 'ABAP_FALSE' OR 'SPACE'. item-action = 'DEREGISTER_HANDLER'.
+              WHEN 'ABAP_TRUE'.
+              WHEN OTHERS. item-action = 'HANDLER_BY_ACTIVATION'.
+            ENDCASE.
+          ENDIF.
+          DATA(at_for) = line_index( w[ table_line = 'FOR' ] ).
+          IF at_for >= 4 AND at_for < extent.
+            item-sender = w[ at_for + 1 ].
+            IF item-sender = 'ALL' AND part( words = w pos = at_for + 2 ) = 'INSTANCES'.
+              item-sender = 'ALL INSTANCES'.
+            ENDIF.
+            extent = at_for - 1.
+          ENDIF.
+          LOOP AT w INTO DATA(handler) FROM 3 TO extent.
+            item-operand = condense( |{ item-operand } { handler }| ).
+            IF strlen( item-operand ) > 160. item-operand = 'MULTIPLE_SEE_SOURCE'. EXIT. ENDIF.
+          ENDLOOP.
+        ELSEIF w[ 2 ] = 'PF-STATUS' AND lines( w ) >= 3.
+          item-action = 'GUI_STATUS_SELECTION'. item-operand = w[ 3 ].
+        ELSEIF w[ 2 ] = 'SCREEN' AND lines( w ) >= 3.
+          item-action = 'SET_NEXT_SCREEN'. item-operand = w[ 3 ].
+        ENDIF.
+      WHEN 'RAISE'.
+        IF w[ 2 ] = 'EVENT' AND lines( w ) >= 3.
+          item-action = 'RAISE_EVENT'. item-operand = w[ 3 ].
+        ELSEIF w[ 2 ] <> 'RESUMABLE' AND w[ 2 ] <> 'SHORTDUMP'.
+          item-action = 'EXCEPTION_NO_NORMAL_FALLTHROUGH'. item-operand = w[ 2 ].
+        ENDIF.
+      WHEN 'MESSAGE'.
+        DATA(n) = lines( w ).
+        IF n >= 4 AND w[ n - 1 ] = 'RAISING' AND w[ n - 2 ] <> 'WITH'.
+          item-action = 'MESSAGE_RAISING_CHECK_CALLER'. item-operand = w[ n ].
+        ENDIF.
+      WHEN 'CALL'.
+        CHECK lines( w ) >= 3.
+        CASE w[ 2 ].
+          WHEN 'SCREEN' OR 'SUBSCREEN' OR 'BADI' OR 'CUSTOMER-FUNCTION'.
+            item-action = |CALL_{ w[ 2 ] }|. item-operand = w[ 3 ].
+        ENDCASE.
+    ENDCASE.
+  ENDMETHOD.
+
+  METHOD source_index.
+    " 只索引已获准返回的一个完整方法或函数，不读其它对象或补全残页。
+    CHECK page-success = abap_true AND ( page-object_type = 'METH' OR page-object_type = 'FUNC' )
+      AND page-start_line = 1 AND page-returned_lines = page-total_lines AND page-end_line = page-total_lines
+      AND page-physical_include IS NOT INITIAL AND page-source_sha256 IS NOT INITIAL
+      AND page-physical_start_line > 0 AND page-physical_end_line - page-physical_start_line + 1 = page-returned_lines
+      AND page-returned_lines BETWEEN 1 AND 600 AND strlen( page-source ) <= 72000.
+    DATA source TYPE string_table.
+    SPLIT page-source AT cl_abap_char_utilities=>newline INTO TABLE source.
+    CHECK lines( source ) = page-returned_lines.
+    LOOP AT source ASSIGNING FIELD-SYMBOL(<row>).
+      DATA(prefix) = |{ sy-tabix } \| |.
+      DATA(len) = strlen( prefix ).
+      IF strlen( <row> ) < len OR <row>(len) <> prefix. RETURN. ENDIF.
+      <row> = <row>+len.
+    ENDLOOP.
+    DATA tokens TYPE zcl_ai_call_hierarchy=>ty_tokens.
+    DATA st TYPE zcl_ai_call_hierarchy=>ty_statements.
+    SCAN ABAP-SOURCE source TOKENS INTO tokens STATEMENTS INTO st WITHOUT TRMAC.
+    CHECK sy-subrc = 0 AND lines( tokens ) <= 12000 AND lines( st ) >= 2.
+    DATA(parser) = NEW zcl_ai_code_trace( ).
+    DATA: w TYPE string_table, previous TYPE string_table, prev_line TYPE i.
+    LOOP AT st INTO DATA(s).
+      IF s-from < 1 OR s-to < s-from OR s-to > lines( tokens ). CLEAR result. RETURN. ENDIF.
+      CLEAR w.
+      LOOP AT tokens ASSIGNING FIELD-SYMBOL(<token>) FROM s-from TO s-to.
+        APPEND <token>-str TO w.
+      ENDLOOP.
+      IF w[ 1 ] = 'EXEC' OR w[ 1 ] = 'DEFINE' OR w[ 1 ] = 'TEST-SEAM' OR w[ 1 ] = 'TEST-INJECTION'.
+        CLEAR result. RETURN.
+      ENDIF.
+      DATA(item) = parser->site( w ).
+      " 只连词法上紧邻的显式实参。无子过程证据时保留可能性，不能宣称已改值。
+      IF w[ 1 ] = 'CHECK' AND lines( w ) >= 3 AND w[ 2 ] <> '=' AND w[ 2 ] <> '?='
+        AND w[ 2 ] <> 'NOT' AND w[ 2 ] NS '(' AND w[ 2 ] NS ')'.
+        item-action = 'CHECK_CURRENT_VALUE'. item-operand = w[ 2 ].
+        IF lines( previous ) >= 4 AND previous[ 1 ] = 'PERFORM'.
+          DATA(change) = line_index( previous[ table_line = 'CHANGING' ] ).
+          IF change >= 3.
+            LOOP AT previous INTO DATA(actual) FROM change.
+              IF actual = w[ 2 ].
+                item-prior_call_line = prev_line. item-action = 'CHECK_AFTER_POSSIBLE_WRITE'. EXIT.
+              ENDIF.
+            ENDLOOP.
+          ENDIF.
+        ENDIF.
+      ENDIF.
+      previous = w. prev_line = page-physical_start_line + tokens[ s-from ]-row - 1.
+      CHECK item-action IS NOT INITIAL.
+      IF lines( result-sites ) >= 16. result-truncated = abap_true. EXIT. ENDIF.
+      item-physical_line = prev_line. item-col = tokens[ s-from ]-col + 1.
+      APPEND item TO result-sites.
+    ENDLOOP.
+    IF result-sites IS NOT INITIAL. result-basis = 'STATIC_SITES_ONLY_NOT_RUNTIME_OR_NORMAL_RETURN'. ENDIF.
+  ENDMETHOD.
+
   METHOD facts.
     " 词法事实与推测的值传播分开。只记录能判定的直接操作，不把前一步赋值当成唯一写入分量。
     ASSIGN step-event TO FIELD-SYMBOL(<e>).
     DATA(w) = step-words.
+    DATA(link) = site( w ).
+    IF link-action IS NOT INITIAL AND link-action <> 'EXCEPTION_NO_NORMAL_FALLTHROUGH'.
+      <e>-effect = link-action. <e>-source_operand = link-sender. <e>-target_operand = link-operand.
+      IF link-activation IS NOT INITIAL. <e>-relation = |ACTIVATION { link-activation }|. ENDIF.
+    ENDIF.
     CASE <e>-kind.
       WHEN 'CHECK_FALSE'.
         IF line_exists( frames[ loop = abap_true ] ). <e>-effect = 'NEXT_ITERATION_IF_FALSE'.
@@ -1552,7 +1872,7 @@ CLASS zcl_ai_code_trace IMPLEMENTATION.
         ENDIF.
       WHEN 'MESSAGE'.
         IF line_exists( w[ table_line = 'INTO' ] ). <e>-effect = 'FORMAT_INTO'. <e>-target_operand = step-dst.
-        ELSE. <e>-effect = 'REQUIRES_PROCESSING_CONTEXT'. ENDIF.
+        ELSEIF link-action IS INITIAL. <e>-effect = 'REQUIRES_PROCESSING_CONTEXT'. ENDIF.
       WHEN 'DEFERRED_CALL'. <e>-effect = 'REGISTERED_NOT_EXECUTED_HERE'.
       WHEN 'CONTINUE'. <e>-effect = 'NEXT_ITERATION'.
       WHEN 'EXIT_LOOP'. <e>-effect = 'LEAVE_INNERMOST_LOOP'.
@@ -1570,7 +1890,10 @@ CLASS zcl_ai_code_trace IMPLEMENTATION.
     DATA(first) = 4.
     DATA(dir) = CONV string( '' ).
     DATA name TYPE string.
-    IF op = 'CALL' AND ( w[ 2 ] = 'METHOD' OR w[ 2 ] = 'FUNCTION' OR w[ 2 ] = 'BADI' ).
+    IF op = 'CALL' AND w[ 2 ] = 'CUSTOMER-FUNCTION'.
+      " 出口编号在调用者上下文内才有意义。不能当成同名函数去解析。
+      name = |{ w[ 2 ] } { w[ 3 ] }|.
+    ELSEIF op = 'CALL' AND ( w[ 2 ] = 'METHOD' OR w[ 2 ] = 'FUNCTION' OR w[ 2 ] = 'BADI' ).
       name = w[ 3 ].
     ELSEIF op CP '*(' AND ( op CS '->' OR op CS '=>' OR op CO 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_/~(' ).
       first = 2. name = op. dir = 'EXPORTING'.
@@ -1757,9 +2080,14 @@ CLASS zcl_ai_code_trace IMPLEMENTATION.
       record_context( e-guards ).
       IF e-kind = 'CALL' OR e-kind = 'DEFERRED_CALL' OR e-kind = 'SPECIAL_CALL'.
         DATA(first_pair) = lines( answer-bindings ) + 1.
-        binding_map( <s> ).
+        IF step_idx = target_call OR line_exists( entry_calls[ table_line = step_idx ] ).
+          first_pair = 1.
+        ELSE.
+          binding_map( <s> ).
+        ENDIF.
         IF flow = abap_true.
           LOOP AT answer-bindings INTO DATA(pair) FROM first_pair.
+            CHECK pair-call_line = e-line AND pair-call_col = e-col.
             CHECK refers( token = clean( pair-actual ) symbol = link-name ) = abap_true.
             e-relation = |{ e-relation } { pair-direction } { pair-formal } = { pair-actual }|.
             IF strlen( e-relation ) > 200. partial( 'PARAMETERS_PARTIAL' ). EXIT. ENDIF.

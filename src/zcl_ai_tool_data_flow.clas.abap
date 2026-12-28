@@ -13,8 +13,8 @@ CLASS zcl_ai_tool_data_flow IMPLEMENTATION.
       && 'See hops for one level of static calls and PERFORM, candidate writes, guards and later use. Read the source before concluding. Incomplete facts are not execution proof.'.
     result-parameters-data_desc ?= cl_abap_typedescr=>describe_by_data( input ).
     result-parameters-descriptions = VALUE #(
-      ( fieldname = 'object_type' description = 'PROG or INCL (physical source), METH or FUNC.' )
-      ( fieldname = 'object_name' description = 'Exact active name. METH: CLASS=>METHOD or CLASS=>INTERFACE~METHOD.' )
+      ( fieldname = 'object_type' description = 'PROG or INCL (physical source), METH, FUNC or FORM.' )
+      ( fieldname = 'object_name' description = 'Exact active name. METH: CLASS=>METHOD or CLASS=>INTERFACE~METHOD. FORM: PHYSICAL=>FORM_NAME, physical lines, local analysis only.' )
       ( fieldname = 'package_name' description = 'Exact package if constrained, otherwise empty.' )
       ( fieldname = 'anchor_line' description = 'Physical use, check or call line. Receives the pre-statement state. Zero for one procedure.' )
       ( fieldname = 'anchor_column' description = 'One-based physical column when needed. Otherwise zero.' )

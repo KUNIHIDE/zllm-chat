@@ -63,11 +63,11 @@ CLASS zcl_ai_app_log_reader IMPLEMENTATION.
     CALL FUNCTION 'BAL_LOG_HDR_READ' EXPORTING i_log_handle = candidate-log_handle
       IMPORTING e_s_log = actual e_exists_on_db = persisted e_saved_in_client = client e_lognumber = number e_is_modified = modified
       EXCEPTIONS OTHERS = 1.
-    IF sy-subrc <> 0 OR persisted IS INITIAL OR modified = abap_true OR client <> sy-mandt OR number <> candidate-lognumber. RETURN. ENDIF.
+    IF sy-subrc <> 0. state = 'UNAVAILABLE'. RETURN. ENDIF.
+    IF persisted IS INITIAL OR modified = abap_true OR client <> sy-mandt OR number <> candidate-lognumber. RETURN. ENDIF.
     IF actual-object <> candidate-object OR actual-subobject <> candidate-subobject
        OR actual-extnumber <> candidate-extnumber OR actual-aluser <> candidate-aluser
        OR actual-aldate <> candidate-aldate OR actual-altime <> candidate-altime. RETURN. ENDIF.
-    state = 'HIDDEN'.
     IF can_display( obj = actual-object subobj = actual-subobject ) = abap_true AND header_allowed( actual ) = abap_true.
       state = 'VISIBLE'.
     ENDIF.
@@ -75,7 +75,8 @@ CLASS zcl_ai_app_log_reader IMPLEMENTATION.
 
   METHOD read_candidate.
     DATA: headers TYPE balhdr_t, handles TYPE bal_t_msgh, loaded TYPE bal_t_logh,
-          msg TYPE bal_s_msg, short_text TYPE c LENGTH 255, owned TYPE abap_bool.
+          msg TYPE bal_s_msg, short_text TYPE c LENGTH 255, owned TYPE abap_bool,
+          authorized TYPE abap_bool, cleanup_failed TYPE abap_bool.
     CLEAR entry. state = 'HIDDEN'.
     IF header-mandant <> sy-mandt. RETURN. ENDIF.
     APPEND header TO headers.
@@ -91,8 +92,12 @@ CLASS zcl_ai_app_log_reader IMPLEMENTATION.
           RETURN.
         ENDIF.
         owned = abap_true.
-        state = verify_header( header ).
-        IF state = 'VISIBLE' AND probe_only IS INITIAL.
+        " 第一次核对未确认可见时不披露候选。第二次载入仍须复核，拒绝时清空已填的头。
+        IF verify_header( header ) = 'VISIBLE'.
+          authorized = abap_true.
+          state = 'VISIBLE'.
+        ENDIF.
+        IF authorized = abap_true AND probe_only IS INITIAL.
           entry = VALUE #( log_number = header-lognumber object = header-object subobject = header-subobject
             external_id = header-extnumber created_by = header-aluser log_date = header-aldate log_time = header-altime
             program = header-alprog tcode = header-altcode run_mode = header-almode message_status = 'COMPLETE' ).
@@ -120,9 +125,14 @@ CLASS zcl_ai_app_log_reader IMPLEMENTATION.
                   LOOP AT handles INTO DATA(handle) WHERE log_handle = header-log_handle.
                     IF lines( entry-messages ) >= limit. entry-message_status = 'LIMIT'. EXIT. ENDIF.
                     CLEAR: msg, short_text.
-                    CALL FUNCTION 'BAL_LOG_MSG_READ' EXPORTING i_s_msg_handle = handle
-                      IMPORTING e_s_msg = msg e_txt_msg = short_text EXCEPTIONS OTHERS = 1.
-                    IF sy-subrc <> 0. entry-message_status = 'READ_FAILURE'. EXIT. ENDIF.
+                    TRY.
+                        CALL FUNCTION 'BAL_LOG_MSG_READ' EXPORTING i_s_msg_handle = handle
+                          IMPORTING e_s_msg = msg e_txt_msg = short_text EXCEPTIONS OTHERS = 1.
+                        IF sy-subrc <> 0. entry-message_status = 'READ_FAILURE'. EXIT. ENDIF.
+                      CATCH cx_root.
+                        " 中间消息读取失败，保留已验证的日志头和连续消息，不跨过断点。
+                        entry-message_status = 'READ_FAILURE'. EXIT.
+                    ENDTRY.
                     APPEND VALUE #( sequence = handle-msgnumber msg_type = msg-msgty msg_id = msg-msgid
                       msg_no = msg-msgno short_text = short_text ) TO entry-messages.
                   ENDLOOP.
@@ -132,11 +142,22 @@ CLASS zcl_ai_app_log_reader IMPLEMENTATION.
           ENDIF.
         ENDIF.
       CATCH cx_root.
-        state = 'HIDDEN'.
+        state = COND #( WHEN authorized = abap_true THEN 'UNAVAILABLE' ELSE 'HIDDEN' ).
     ENDTRY.
     IF owned = abap_true.
-      CALL FUNCTION 'BAL_LOG_REFRESH' EXPORTING i_log_handle = header-log_handle EXCEPTIONS OTHERS = 1.
-      IF sy-subrc <> 0. state = 'UNAVAILABLE'. ENDIF.
+      TRY.
+          CALL FUNCTION 'BAL_LOG_REFRESH' EXPORTING i_log_handle = header-log_handle EXCEPTIONS OTHERS = 1.
+          IF sy-subrc <> 0. cleanup_failed = abap_true. ENDIF.
+        CATCH cx_root.
+          cleanup_failed = abap_true.
+      ENDTRY.
+      IF cleanup_failed = abap_true AND state = 'VISIBLE'.
+        IF probe_only = abap_true.
+          state = 'UNAVAILABLE'.
+        ELSEIF entry-message_status = 'COMPLETE'.
+          entry-message_status = 'READ_FAILURE'.
+        ENDIF.
+      ENDIF.
     ENDIF.
     IF state <> 'VISIBLE'. CLEAR entry. ENDIF.
   ENDMETHOD.
@@ -166,14 +187,20 @@ CLASS zcl_ai_app_log_reader IMPLEMENTATION.
     DATA(log_limit) = input-max_logs. IF log_limit = 0. log_limit = 5. ENDIF.
     DATA(msg_limit) = input-max_messages. IF msg_limit = 0. msg_limit = 20. ENDIF.
     " 只在当前客户端取有界候选，第 201 条仅用来判断是否耗尽扫描预算。
-    SELECT * INTO TABLE headers UP TO 201 ROWS FROM balhdr WHERE object = obj AND subobject = subobj
-      AND aldate BETWEEN lo AND hi AND extnumber IN ext AND aluser IN usr AND lognumber IN num
-      ORDER BY aldate DESCENDING altime DESCENDING lognumber DESCENDING.
+    TRY.
+        SELECT * INTO TABLE headers UP TO 201 ROWS FROM balhdr WHERE object = obj AND subobject = subobj
+          AND aldate BETWEEN lo AND hi AND extnumber IN ext AND aluser IN usr AND lognumber IN num
+          ORDER BY aldate DESCENDING altime DESCENDING lognumber DESCENDING.
+      CATCH cx_sy_open_sql_db.
+        result-status = 'READ_FAILURE'. result-more_logs = 'UNKNOWN'.
+        result-message = 'Application log search failed. No conclusion about matching logs is possible.'.
+        RETURN.
+    ENDTRY.
     result = collect( headers = headers log_limit = log_limit msg_limit = msg_limit ).
   ENDMETHOD.
 
   METHOD collect.
-    DATA: entry TYPE ty_log, state TYPE string, remaining TYPE i VALUE 100.
+    DATA: entry TYPE ty_log, state TYPE string, remaining TYPE i VALUE 100, failed TYPE abap_bool.
     result-status = 'OK'. result-more_logs = 'NO'.
     LOOP AT headers INTO DATA(header).
       IF sy-tabix > 200. result-status = 'PARTIAL'. result-more_logs = 'UNKNOWN'. EXIT. ENDIF.
@@ -186,11 +213,21 @@ CLASS zcl_ai_app_log_reader IMPLEMENTATION.
           IF probe = abap_true. result-more_logs = 'YES'. EXIT. ENDIF.
           remaining = remaining - lines( entry-messages ). APPEND entry TO result-logs.
           IF entry-message_status <> 'COMPLETE'. result-status = 'PARTIAL'. ENDIF.
+          IF entry-message_status = 'READ_FAILURE'. failed = abap_true. ENDIF.
         WHEN 'UNAVAILABLE'.
+          failed = abap_true.
           result-status = 'PARTIAL'. result-more_logs = 'UNKNOWN'.
       ENDCASE.
     ENDLOOP.
-    IF result-logs IS INITIAL AND result-status = 'OK'. result-status = 'NOT_FOUND'. ENDIF.
+    IF failed = abap_true.
+      IF result-logs IS INITIAL.
+        result-status = 'READ_FAILURE'.
+        result-message = 'Application logs could not be read. Do not infer that no logs matched.'.
+      ELSE.
+        result-message = 'Some application logs or messages could not be read. The returned records are incomplete.'.
+      ENDIF.
+    ELSEIF result-logs IS INITIAL AND result-status = 'OK'.
+      result-status = 'NOT_FOUND'.
+    ENDIF.
   ENDMETHOD.
 ENDCLASS.
-

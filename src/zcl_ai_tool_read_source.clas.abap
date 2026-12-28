@@ -37,6 +37,7 @@ CLASS zcl_ai_tool_read_source DEFINITION
         physical_start_line TYPE i,
         physical_end_line TYPE i,
         source_sha256 TYPE string,
+        static_index TYPE zcl_ai_code_trace=>ty_index,
       END OF ty_output.
 
   PRIVATE SECTION.
@@ -170,6 +171,15 @@ CLASS ZCL_AI_TOOL_READ_SOURCE IMPLEMENTATION.
 
       output-status =
         'OK'.
+      TRY.
+          IF ls_result-object_type = 'FORM'.
+            output-static_index-basis = 'NOT_BUILT_FOR_FORM'.
+          ELSE.
+            output-static_index = zcl_ai_code_trace=>source_index( ls_result ).
+          ENDIF.
+        CATCH cx_root.
+          CLEAR output-static_index.
+      ENDTRY.
 
     ELSE.
 
@@ -227,7 +237,7 @@ CLASS ZCL_AI_TOOL_READ_SOURCE IMPLEMENTATION.
       'object_type'.
 
     ls_description-description =
-      'SAP object type. Supported: PROG, INCL, CLAS, INTF, METH, FUNC.'.
+      'SAP object type. Supported: PROG, INCL, CLAS, INTF, METH, FUNC, FORM.'.
 
     APPEND ls_description
       TO ls_parameters-descriptions.
@@ -239,7 +249,7 @@ CLASS ZCL_AI_TOOL_READ_SOURCE IMPLEMENTATION.
       'object_name'.
 
     ls_description-description =
-      'SAP object name. For METH use CLASS=>METHOD. Example: ZCL_FI_POST=>CHECK_DOCUMENT.'.
+      'SAP object name. METH: CLASS=>METHOD. FORM: PHYSICAL_INCLUDE=>FORM_NAME or PROGRAM=>FORM_NAME. Reads one complete local routine by physical line without following Includes.'.
 
     APPEND ls_description
       TO ls_parameters-descriptions.
@@ -251,7 +261,7 @@ CLASS ZCL_AI_TOOL_READ_SOURCE IMPLEMENTATION.
       'start_line'.
 
     ls_description-description =
-      'Optional first source line to return. Use 1 for the beginning.'.
+      'Optional first source line to return. Use 1 for the beginning. FORM uses physical lines clipped to the routine.'.
 
     APPEND ls_description
       TO ls_parameters-descriptions.

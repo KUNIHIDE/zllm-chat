@@ -38,9 +38,16 @@ CLASS zcl_ai_call_hierarchy DEFINITION PUBLIC FINAL CREATE PUBLIC.
              parameters_status TYPE string, parameters TYPE ty_parameters,
            END OF ty_context,
            ty_contexts TYPE STANDARD TABLE OF ty_context WITH EMPTY KEY,
+           BEGIN OF ty_dynamic_site,
+             reason TYPE string, operand TYPE string, boundary TYPE string, site TYPE ty_context,
+             read_source_args TYPE zcl_ai_repository=>ty_source_target,
+             candidate_status TYPE string, candidate TYPE zcl_ai_repository=>ty_source_target,
+           END OF ty_dynamic_site,
+           ty_dynamic_sites TYPE STANDARD TABLE OF ty_dynamic_site WITH EMPTY KEY,
            BEGIN OF ty_result,
              status TYPE string, message TYPE string, direction TYPE string, root_id TYPE string,
              nodes TYPE ty_nodes, edges TYPE ty_edges, coverage TYPE ty_coverage, contexts TYPE ty_contexts,
+             dynamic_sites TYPE ty_dynamic_sites, dynamic_truncated TYPE abap_bool,
            END OF ty_result.
     " 物理行、列从 1 开始，指向 PERFORM 词首。返回的 operand 坐标仍指向例程名。
     METHODS resolve_perform IMPORTING physical TYPE progname package_name TYPE string source_sha256 TYPE string
@@ -131,6 +138,7 @@ CLASS zcl_ai_call_hierarchy DEFINITION PUBLIC FINAL CREATE PUBLIC.
     METHODS local_target IMPORTING ctx TYPE ty_compiler full TYPE string RETURNING VALUE(node) TYPE ty_node.
     METHODS local_caller IMPORTING doc TYPE ty_source block TYPE ty_scope RETURNING VALUE(node) TYPE ty_node.
     METHODS procedure_root RETURNING VALUE(node) TYPE ty_node.
+    METHODS exact_form_sites IMPORTING input TYPE ty_input RETURNING VALUE(result) TYPE ty_result.
     METHODS form_target IMPORTING ctx TYPE ty_compiler name TYPE string RETURNING VALUE(node) TYPE ty_node.
     METHODS local_root RETURNING VALUE(node) TYPE ty_node.
     METHODS incoming_form.
@@ -141,6 +149,8 @@ CLASS zcl_ai_call_hierarchy DEFINITION PUBLIC FINAL CREATE PUBLIC.
     METHODS outgoing.
     METHODS compiler_for IMPORTING doc TYPE ty_source RETURNING VALUE(context) TYPE ty_compiler.
     METHODS method_calls IMPORTING doc TYPE ty_source block TYPE ty_scope.
+    METHODS dynamic_site IMPORTING doc TYPE ty_source st TYPE sstmnt pos TYPE i reason TYPE string.
+    METHODS literal_method IMPORTING operand TYPE string RETURNING VALUE(candidate) TYPE zcl_ai_repository=>ty_source_target.
     METHODS classic_calls IMPORTING doc TYPE ty_source block TYPE ty_scope.
     METHODS source_digest IMPORTING doc TYPE REF TO ty_source RETURNING VALUE(value) TYPE string.
     METHODS source_slice IMPORTING doc TYPE ty_source st TYPE sstmnt RETURNING VALUE(text) TYPE string.
@@ -191,7 +201,7 @@ CLASS zcl_ai_call_hierarchy IMPLEMENTATION.
       CHECK host-source_status = 'READABLE' AND ( reader->options-package_name IS INITIAL OR
             host-package_name = reader->options-package_name ).
     ENDIF.
-    reader->unit_master = main.
+    reader->unit_master = main. reader->unit_doc = doc.
     reader->unit_skipped = reader->test_ranges( doc->* ).
     DATA(macros) = reader->macro_ranges( doc->* ).
     APPEND LINES OF macros TO reader->unit_skipped.
@@ -222,6 +232,9 @@ CLASS zcl_ai_call_hierarchy IMPLEMENTATION.
     CLEAR: graph, identities, sources, compilers, local_bindings, halted, current, binding_queries, source_lines,
            unit_master, unit_doc, unit_sites, unit_tests, unit_skipped, unit_site_count, unit_type_checks, unit_compiler, unit_compiler_ready,
            role_by_class, role_queue, role_next.
+    IF to_upper( condense( input-object_type ) ) = 'FORM' AND input-object_name CS '=>'.
+      result = exact_form_sites( input ). RETURN.
+    ENDIF.
     repo = NEW #( ). refs = NEW #( ). options = input.
     options-direction = to_upper( condense( input-direction ) ).
     options-object_type = to_upper( condense( input-object_type ) ).
@@ -403,6 +416,35 @@ CLASS zcl_ai_call_hierarchy IMPLEMENTATION.
     READ TABLE role_by_class INTO DATA(found) WITH TABLE KEY name = name.
     IF sy-subrc = 0. role = found-role. RETURN. ENDIF.
     " 只有遇到跨物理源的本地实现才追查定义。只沿根的真实 INCLUDE 语句读取已授权活动源码。
+    " 实现可在另一个 Include。优先核对编译器定位的活动声明，再沿实际 INCLUDE 边寻找。
+    IF unit_doc IS BOUND AND unit_master IS NOT INITIAL AND unit_master <> unit_doc->physical
+      AND binding_queries < 192 AND role_queue IS INITIAL.
+      DATA(ctx) = compiler_for( unit_doc->* ).
+      IF ctx-issue IS INITIAL AND ctx-instance IS BOUND AND ctx-master = unit_master.
+        DATA: refs_for_type TYPE scr_refs, failed TYPE abap_bool, aborted TYPE abap_bool.
+        DATA(fqn) = '\PR:' && unit_master && '\TY:' && name.
+        ADD 1 TO binding_queries.
+        ctx-instance->get_single_ref( EXPORTING p_full_name = fqn p_grade = cl_abap_compiler=>grade_definition
+          IMPORTING p_result = refs_for_type p_error = failed p_abort = aborted EXCEPTIONS OTHERS = 1 ).
+        IF sy-subrc = 0 AND failed IS INITIAL AND aborted IS INITIAL.
+          LOOP AT refs_for_type INTO DATA(hit) WHERE tag = 'TY' AND grade = cl_abap_compiler=>grade_definition.
+            CHECK hit-statement IS BOUND AND hit-statement->source_info IS BOUND.
+            DATA(inc) = CONV progname( hit-statement->source_info->name ).
+            CHECK inc IS NOT INITIAL AND inc <> unit_doc->physical.
+            IF inc <> unit_master.
+              DATA verified TYPE progname.
+              SELECT SINGLE include INTO verified FROM d010inc WHERE master = unit_master AND include = inc.
+              CHECK sy-subrc = 0.
+            ENDIF.
+            DATA(decl) = load_source( physical = inc kind = COND #( WHEN inc = unit_master THEN 'PROG' ELSE 'INCL' ) ).
+            CHECK decl IS BOUND AND decl->issue IS INITIAL.
+            remember_classes( decl->* ).
+            READ TABLE role_by_class INTO found WITH TABLE KEY name = name.
+            IF sy-subrc = 0. role = found-role. RETURN. ENDIF.
+          ENDLOOP.
+        ENDIF.
+      ENDIF.
+    ENDIF.
     IF role_queue IS INITIAL. APPEND unit_master TO role_queue. ENDIF.
     WHILE role_next < lines( role_queue ) AND role_next < 64.
       ADD 1 TO role_next.
@@ -716,6 +758,111 @@ CLASS zcl_ai_call_hierarchy IMPLEMENTATION.
       node = local_node( doc = part->* block = block main = ctx-master ).
     ENDLOOP.
     INSERT VALUE #( full_name = full node = node ) INTO TABLE local_bindings.
+  ENDMETHOD.
+
+  METHOD exact_form_sites.
+    " A qualified FORM is a physical window. Do not enter the compiler, target binding or graph expansion paths.
+    result-status = 'INVALID_INPUT'. result-direction = 'OUTGOING'.
+    result-message = 'Use FORM PHYSICAL=>NAME, OUTGOING depth 1, no host, package or line, and max_results 1..100.'.
+    DATA(limit) = COND i( WHEN input-max_results = 0 THEN 20 ELSE input-max_results ).
+    CHECK ( input-direction IS INITIAL OR to_upper( condense( input-direction ) ) = 'OUTGOING' )
+      AND input-depth BETWEEN 0 AND 1 AND limit BETWEEN 1 AND 100 AND input-source_line = 0
+      AND input-main_program IS INITIAL AND input-physical_include IS INITIAL AND input-package_name IS INITIAL.
+    DATA(name) = to_upper( condense( input-object_name ) ).
+    SPLIT name AT '=>' INTO TABLE DATA(parts).
+    CHECK lines( parts ) = 2 AND parts[ 1 ] IS NOT INITIAL AND parts[ 2 ] IS NOT INITIAL
+      AND name = parts[ 1 ] && '=>' && parts[ 2 ].
+    repo = NEW #( ).
+    DATA(page) = repo->read_object( iv_object_type = 'FORM' iv_object_name = name iv_max_lines = 2000 ).
+    IF page-success <> abap_true.
+      result-status = 'SOURCE_UNAVAILABLE'. result-message = page-message. RETURN.
+    ENDIF.
+    result-status = 'INCOMPLETE_SOURCE'.
+    result-message = 'The requested FORM must fit in one complete, verified active source window. No call sites returned.'.
+    CHECK page-object_type = 'FORM' AND page-object_name = name AND page-physical_include = parts[ 1 ]
+      AND page-range_complete = abap_true AND page-truncated IS INITIAL AND page-next_start_line = 0
+      AND page-start_line > 0 AND page-end_line <= page-total_lines AND page-returned_lines BETWEEN 1 AND 2000
+      AND page-physical_start_line = page-start_line AND page-physical_end_line = page-end_line
+      AND page-end_line - page-start_line + 1 = page-returned_lines AND page-source_sha256 IS NOT INITIAL.
+    DATA doc TYPE ty_source.
+    SPLIT page-source AT cl_abap_char_utilities=>newline INTO TABLE doc-source.
+    CHECK lines( doc-source ) = page-returned_lines.
+    DATA(offset) = page-start_line - 1.
+    LOOP AT doc-source ASSIGNING FIELD-SYMBOL(<row>).
+      DATA(prefix) = |{ offset + sy-tabix } \||.
+      DATA(len) = strlen( prefix ).
+      IF strlen( <row> ) < len OR <row>(len) <> prefix. RETURN. ENDIF.
+      <row> = <row>+len.
+      IF <row> IS NOT INITIAL.
+        IF <row>(1) <> ` `. RETURN. ENDIF.
+        <row> = <row>+1.
+      ENDIF.
+    ENDLOOP.
+    SCAN ABAP-SOURCE doc-source TOKENS INTO doc-tokens STATEMENTS INTO doc-statements WITHOUT TRMAC.
+    CHECK sy-subrc = 0 AND lines( doc-statements ) >= 2.
+    DATA sites TYPE ty_contexts.
+    DATA cut TYPE abap_bool.
+    DATA chained TYPE abap_bool.
+    LOOP AT doc-statements INTO DATA(st).
+      DATA(idx) = sy-tabix.
+      IF st-from < 1 OR st-from > st-to OR st-to > lines( doc-tokens ). RETURN. ENDIF.
+      DATA(head) = doc-tokens[ st-from ].
+      IF head-row < 1 OR st-trow < head-row OR st-trow > page-returned_lines. RETURN. ENDIF.
+      IF idx = 1.
+        IF head-row <> 1 OR head-str <> 'FORM' OR st-to <= st-from
+          OR doc-tokens[ st-from + 1 ]-str <> parts[ 2 ] OR st-terminator <> '.'. RETURN. ENDIF.
+        CONTINUE.
+      ELSEIF idx = lines( doc-statements ).
+        IF st-trow <> page-returned_lines OR head-str <> 'ENDFORM' OR st-from <> st-to OR st-terminator <> '.'. RETURN. ENDIF.
+        CONTINUE.
+      ENDIF.
+      CASE head-str.
+        WHEN 'FORM' OR 'ENDFORM' OR 'DEFINE' OR 'END-OF-DEFINITION' OR 'EXEC' OR 'INCLUDE' OR 'TEST-SEAM' OR 'TEST-INJECTION'.
+          RETURN.
+      ENDCASE.
+      " Chained statements share tokens. Do not present any segment as a standalone invocation.
+      IF st-terminator <> '.'. chained = abap_true. CONTINUE. ENDIF.
+      IF chained = abap_true. CLEAR chained. CONTINUE. ENDIF.
+      CHECK st-to > st-from.
+      DATA(pos) = st-from + 1.
+      CASE head-str.
+        WHEN 'CALL'.
+          CASE doc-tokens[ pos ]-str.
+            WHEN 'FUNCTION' OR 'CUSTOMER-FUNCTION' OR 'METHOD' OR 'BADI' OR 'TRANSACTION'.
+              ADD 1 TO pos.
+            WHEN OTHERS. CONTINUE.
+          ENDCASE.
+        WHEN 'PERFORM' OR 'SUBMIT'.
+        WHEN OTHERS. CONTINUE.
+      ENDCASE.
+      CHECK pos <= st-to.
+      DATA(op) = doc-tokens[ pos ].
+      CHECK op-str <> '=' AND op-str <> '?=' AND op-str <> 'OF'.
+      IF op-row < head-row OR op-row > st-trow. RETURN. ENDIF.
+      IF lines( sites ) >= limit. cut = abap_true. CONTINUE. ENDIF.
+      DATA(text) = source_slice( doc = doc st = st ).
+      IF text IS INITIAL. RETURN. ENDIF.
+      APPEND VALUE #( caller_id = 'FORM:' && name physical_include = page-physical_include
+        start_line = offset + head-row end_line = offset + st-trow source_sha256 = page-source_sha256
+        operand_line = offset + op-row operand_column = op-col + 1 status = 'LEXICAL_CALL_SITE'
+        statement = text guards_partial = abap_true parameters_status = 'TARGET_NOT_READ' ) TO sites.
+    ENDLOOP.
+    result-status = 'OK'.
+    result-message = 'Only explicit CALL FUNCTION/CUSTOMER-FUNCTION/METHOD/BADI/TRANSACTION, PERFORM and SUBMIT statements in this FORM. '
+      && 'No chained calls, expression calls, target resolution, parameter binding, guards or execution evidence.'.
+    result-root_id = 'FORM:' && name.
+    APPEND VALUE #( id = result-root_id object_type = 'FORM' object_name = name physical_include = page-physical_include
+      state = 'LEXICAL_SITES_ONLY' source_status = 'READABLE'
+      source_target = VALUE #( object_type = 'FORM' object_name = name start_line = page-start_line
+        end_line = page-end_line max_lines = page-returned_lines ) ) TO result-nodes.
+    result-contexts = sites.
+    result-coverage-expanded_nodes = 1.
+    result-coverage-verified_sites = lines( sites ).
+    result-coverage-evidence_basis = 'ACTIVE_FORM_EXPLICIT_CALL_SITES'.
+    result-coverage-stop_reason = COND #( WHEN cut = abap_true THEN 'RESULT_LIMIT' ELSE 'LEXICAL_SITES_ONLY' ).
+    IF cut = abap_true.
+      APPEND VALUE #( node_id = result-root_id reason = 'RESULT_LIMIT' count = 1 ) TO result-coverage-issues.
+    ENDIF.
   ENDMETHOD.
 
   METHOD procedure_root.
@@ -1033,6 +1180,68 @@ CLASS zcl_ai_call_hierarchy IMPLEMENTATION.
     IF halted IS INITIAL. method_calls( doc = doc->* block = block ). ENDIF.
   ENDMETHOD.
 
+  METHOD dynamic_site.
+    " 仅在已授权的出向过程内保留独立位置。依赖扫描和静态边预算不变。
+    CHECK unit_doc IS NOT BOUND AND options-direction = 'OUTGOING' AND pos >= st-from AND pos <= st-to.
+    IF lines( graph-dynamic_sites ) >= 8 OR lines( graph-dynamic_sites ) >= options-max_results.
+      graph-dynamic_truncated = abap_true. RETURN.
+    ENDIF.
+    DATA(word) = doc-tokens[ pos ].
+    DATA(head) = doc-tokens[ st-from ].
+    DATA item TYPE ty_dynamic_site.
+    item-reason = reason.
+    item-operand = word-str.
+    item-read_source_args = doc-info-source_target.
+    item-read_source_args-start_line = head-row.
+    item-read_source_args-end_line = st-trow.
+    IF reason = 'DYNAMIC_PERFORM'.
+      IF pos < st-to AND doc-tokens[ pos + 1 ]-str = 'OF'.
+        item-boundary = 'INDEX_SELECTOR'.
+      ELSEIF pos < st-to AND doc-tokens[ pos + 1 ]-str = 'IN'.
+        item-boundary = 'EXTERNAL_PROGRAM'.
+      ELSEIF pos < st-to AND doc-tokens[ pos + 1 ]-str = 'ON'.
+        item-boundary = 'DEFERRED_PERFORM'.
+      ENDIF.
+    ELSEIF reason = 'DYNAMIC_FUNCTION' OR reason = 'DYNAMIC_SUBMIT'.
+      item-boundary = task_boundary( doc = doc st = st ).
+    ENDIF.
+    item-site = context_for( caller = current-id callee = '' hit = VALUE #(
+      relation = reason caller_name = doc-physical start_line = head-row end_line = st-trow
+      operand_line = word-row operand_column = word-col + 1 ) ).
+    item-candidate_status = 'UNRESOLVED'.
+    IF item-site-status = 'STATIC_SITE'.
+      " 已定位的是调用语句。动态方法仅在类和方法均为字面量时给出可回读的源码候选。
+      item-site-status = 'DYNAMIC_SITE'.
+      IF reason = 'DYNAMIC_METHOD' AND item-site-source_sha256 IS NOT INITIAL AND item-site-main_program IS NOT INITIAL.
+        item-candidate = literal_method( item-operand ).
+        IF item-candidate IS NOT INITIAL. item-candidate_status = 'LITERAL_METHOD_SOURCE'. ENDIF.
+      ENDIF.
+    ENDIF.
+    APPEND item TO graph-dynamic_sites.
+  ENDMETHOD.
+
+  METHOD literal_method.
+    " 仅接受 ('类名')=>('方法名')，不按接收者名、相似方法名或邻近赋值猜测实现。
+    SPLIT operand AT '=>' INTO TABLE DATA(parts).
+    CHECK lines( parts ) = 2.
+    DATA(opening) = CONV string( '(''' ).
+    DATA(closing) = CONV string( ''')' ).
+    LOOP AT parts ASSIGNING FIELD-SYMBOL(<part>).
+      DATA(n) = strlen( <part> ) - 4.
+      IF n < 1 OR n > 30. RETURN. ENDIF.
+      IF <part>(2) <> opening OR substring( val = <part> off = n + 2 ) <> closing. RETURN. ENDIF.
+      <part> = to_upper( substring( val = <part> off = 2 len = n ) ).
+      IF <part> CN 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_/'. RETURN. ENDIF.
+    ENDLOOP.
+    DATA(qualified) = parts[ 1 ] && '=>' && parts[ 2 ].
+    DATA(info) = identify( kind = 'METH' name = qualified ).
+    CHECK info-owner_type = 'CLAS' AND info-owner_name = parts[ 1 ] AND info-object_name = qualified
+      AND info-source_status = 'READABLE' AND info-physical_include IS NOT INITIAL
+      AND info-source_target-object_type = 'METH' AND info-source_target-object_name = qualified
+      AND ( options-package_name IS INITIAL OR options-package_name = info-package_name ).
+    candidate = info-source_target.
+  ENDMETHOD.
+
   METHOD classic_calls.
     DATA macro TYPE abap_bool.
     DATA fctx TYPE ty_compiler.
@@ -1047,8 +1256,9 @@ CLASS zcl_ai_call_hierarchy IMPLEMENTATION.
       CHECK macro IS INITIAL AND first-row >= block-first AND first-row <= block-last.
       IF first-row = block-first AND first-col < block-col_from OR first-row = block-last AND first-col > block-col_to. CONTINUE. ENDIF.
       IF unit_master IS NOT INITIAL AND is_skipped( row = first-row col = CONV i( first-col ) ) = abap_true. CONTINUE. ENDIF.
-      IF unit_master IS NOT INITIAL AND first-type <> 'S' AND ( first-str CS '->(' OR first-str CS '=>(' ).
+      IF first-type <> 'S' AND ( first-str CS '->(' OR first-str CS '=>(' ).
         issue( 'DYNAMIC_METHOD' ).
+        dynamic_site( doc = doc st = st pos = st-from reason = 'DYNAMIC_METHOD' ).
       ENDIF.
       DATA(idx) = st-from + 1. CHECK idx <= st-to.
       DATA: kind TYPE string, name TYPE string, relation TYPE string.
@@ -1066,7 +1276,11 @@ CLASS zcl_ai_call_hierarchy IMPLEMENTATION.
             CONTINUE.
           ENDIF.
           DATA(problem) = perform_issue( doc = doc st = st ).
-          IF problem IS NOT INITIAL. issue( problem ). CONTINUE. ENDIF.
+          IF problem IS NOT INITIAL.
+            issue( problem ).
+            IF problem = 'DYNAMIC_PERFORM'. dynamic_site( doc = doc st = st pos = idx reason = problem ). ENDIF.
+            CONTINUE.
+          ENDIF.
           IF got_context IS INITIAL. fctx = compiler_for( doc ). got_context = abap_true. ENDIF.
           IF fctx-issue IS NOT INITIAL. issue( fctx-issue ). CONTINUE. ENDIF.
           IF binding_queries >= 192. issue( 'BINDING_LIMIT' ). RETURN. ENDIF.
@@ -1088,14 +1302,21 @@ CLASS zcl_ai_call_hierarchy IMPLEMENTATION.
           IF doc-tokens[ idx ]-str = 'METHOD'.
             IF idx < st-to.
               DATA(operand_text) = doc-tokens[ idx + 1 ]-str.
-              IF operand_text CS '->(' OR operand_text CS '=>(' OR operand_text CP '(*'. issue( 'DYNAMIC_METHOD' ). ENDIF.
+              IF operand_text CS '->(' OR operand_text CS '=>(' OR operand_text CP '(*'.
+                issue( 'DYNAMIC_METHOD' ).
+                dynamic_site( doc = doc st = st pos = idx + 1 reason = 'DYNAMIC_METHOD' ).
+              ENDIF.
             ENDIF.
             CONTINUE.
           ENDIF.
           CHECK doc-tokens[ idx ]-str = 'FUNCTION'. ADD 1 TO idx. CHECK idx <= st-to.
           DATA(func) = doc-tokens[ idx ]-str.
           FIND REGEX '^''([A-Z0-9_/]+)''$' IN func IGNORING CASE SUBMATCHES name.
-          IF sy-subrc <> 0. issue( 'DYNAMIC_FUNCTION' ). CONTINUE. ENDIF.
+          IF sy-subrc <> 0.
+            issue( 'DYNAMIC_FUNCTION' ).
+            dynamic_site( doc = doc st = st pos = idx reason = 'DYNAMIC_FUNCTION' ).
+            CONTINUE.
+          ENDIF.
           DATA(tail) = idx + 1. DATA(remote) = abap_false.
           LOOP AT doc-tokens INTO DATA(t) FROM tail TO st-to.
             CASE t-str.
@@ -1107,7 +1328,11 @@ CLASS zcl_ai_call_hierarchy IMPLEMENTATION.
           kind = 'FUNC'. relation = 'CALL_FUNCTION'.
         WHEN 'SUBMIT'.
           name = doc-tokens[ idx ]-str.
-          IF name CP '(*'. issue( 'DYNAMIC_SUBMIT' ). CONTINUE. ENDIF.
+          IF name CP '(*'.
+            issue( 'DYNAMIC_SUBMIT' ).
+            dynamic_site( doc = doc st = st pos = idx reason = 'DYNAMIC_SUBMIT' ).
+            CONTINUE.
+          ENDIF.
           kind = 'PROG'. relation = 'SUBMIT'.
         WHEN OTHERS. CONTINUE.
       ENDCASE.

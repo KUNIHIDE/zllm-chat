@@ -47,6 +47,7 @@ CLASS zcl_ai_table_select DEFINITION PUBLIC FINAL CREATE PRIVATE.
            BEGIN OF ty_column,
              ref TYPE ty_ref,
              alias TYPE string,
+             implicit_alias TYPE abap_bool,
              aggregate TYPE string,
              aggregate_distinct TYPE abap_bool,
            END OF ty_column,
@@ -484,6 +485,8 @@ CLASS zcl_ai_table_select IMPLEMENTATION.
       IF source_select = abap_true.
         IF accept( 'AS' ) = abap_true. column-alias = take_name( ). ENDIF.
       ELSEIF classic_abap = abap_false AND ( column-ref-field_name <> '*' OR column-aggregate IS NOT INITIAL ).
+        " 先保留裸别名的语法来源，表授权后由执行器按真实字段检查是否可能误合并两列。
+        column-implicit_alias = is_name( peek( ) ).
         column-alias = read_alias( ).
       ENDIF.
       IF failure_status IS NOT INITIAL.

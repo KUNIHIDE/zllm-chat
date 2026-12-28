@@ -1,6 +1,8 @@
 CLASS zcl_ai_sql_replay DEFINITION PUBLIC FINAL CREATE PUBLIC.
   PUBLIC SECTION.
     CONSTANTS stock_observation_scope TYPE string VALUE 'ZMM020_SINGLE_RUN'.
+    CONSTANTS observation_begin TYPE string VALUE 'BEGIN_ZMM020_OBSERVATION'.
+    CONSTANTS observation_end TYPE string VALUE 'END_ZMM020_OBSERVATION'.
     TYPES: BEGIN OF ty_value,
              name TYPE string, value TYPE string, format TYPE string,
            END OF ty_value,
@@ -86,10 +88,21 @@ CLASS zcl_ai_sql_replay DEFINITION PUBLIC FINAL CREATE PUBLIC.
              stock_outcome TYPE string, stock_stages TYPE ty_stock_stages,
              first_stock_loss TYPE ty_stock_stage, stock_quantity TYPE string, stock_unit TYPE meins,
              stock_path TYPE string,
+             mode TYPE string, plan_complete TYPE abap_bool, binding_state TYPE string,
+             driver_state TYPE string, followup_mode TYPE string,
+             field_terms TYPE string_table, terms_truncated TYPE abap_bool,
              notes TYPE string_table,
            END OF ty_result.
     METHODS execute IMPORTING input TYPE ty_input RETURNING VALUE(result) TYPE ty_result.
+    CLASS-METHODS effective_mode IMPORTING supplied TYPE string RETURNING VALUE(mode) TYPE string.
+    CLASS-METHODS sample_matches IMPORTING keys TYPE ty_values question TYPE string
+      required TYPE string_table OPTIONAL RETURNING VALUE(ok) TYPE abap_bool.
+    CLASS-METHODS observation_summary IMPORTING result TYPE ty_result
+      EXPORTING summary TYPE string details TYPE string_table.
+    CLASS-METHODS stage_summary IMPORTING result TYPE ty_result RETURNING VALUE(finding) TYPE string.
   PRIVATE SECTION.
+    CLASS-METHODS observation_point IMPORTING name TYPE string RETURNING VALUE(label) TYPE string.
+    METHODS describe_plan.
     CONSTANTS max_driver TYPE i VALUE 8.
     CONSTANTS max_output TYPE i VALUE 20.
     CONSTANTS max_where TYPE i VALUE 24.
@@ -177,11 +190,196 @@ CLASS zcl_ai_sql_replay DEFINITION PUBLIC FINAL CREATE PUBLIC.
 ENDCLASS.
 
 CLASS zcl_ai_sql_replay IMPLEMENTATION.
+  METHOD effective_mode.
+    mode = to_upper( condense( supplied ) ).
+    IF mode IS INITIAL. mode = 'PLAN'. ENDIF.
+  ENDMETHOD.
+
+  METHOD describe_plan.
+    " 解析成功才有完整结构。PLAN / TRACE 不验证实际绑定，未知驱动不作空表处理。
+    answer-plan_complete = abap_true.
+    IF answer-required_bindings IS INITIAL. answer-binding_state = 'NONE_REQUIRED'. ENDIF.
+    IF answer-driver_name IS NOT INITIAL.
+      answer-driver_state = COND #( WHEN request-driver_rows IS NOT INITIAL THEN 'ROWS_PROVIDED'
+        WHEN request-driver_supplied = abap_true THEN 'EXPLICIT_EMPTY' ELSE 'NOT_PROVIDED' ).
+    ENDIF.
+    " 只使用本条语句已加载的 DDIC。保留来源、别名和谓词关系，避免按裸字段名联想另一张表。
+    DATA atoms TYPE ty_atoms.
+    atoms = where_atoms.
+    APPEND LINES OF join_atoms TO atoms.
+    LOOP AT columns INTO DATA(projected).
+      APPEND VALUE #( left = projected kind = 'OUTPUT' right = projected-output_name ) TO atoms.
+    ENDLOOP.
+    LOOP AT atoms INTO DATA(item).
+      DO 2 TIMES.
+        DATA(field_ref) = item-left.
+        DATA(relation) = item-kind.
+        IF sy-index = 2.
+          field_ref = item-reference.
+          relation = 'JOIN'.
+        ELSEIF item-kind = 'SCALAR' OR item-kind = 'RANGE' OR item-kind = 'OUTPUT' OR item-kind = 'DRIVER'.
+          relation = |{ item-kind } { item-right }|.
+        ENDIF.
+        IF field_ref-source_index <= 0 OR field_ref-field IS INITIAL. CONTINUE. ENDIF.
+        READ TABLE sources INDEX field_ref-source_index ASSIGNING FIELD-SYMBOL(<src>).
+        IF sy-subrc <> 0. CONTINUE. ENDIF.
+        READ TABLE <src>-fields WITH KEY fieldname = field_ref-field ASSIGNING FIELD-SYMBOL(<def>).
+        IF sy-subrc <> 0. CONTINUE. ENDIF.
+        DATA(term) = |{ <src>-name }-{ field_ref-field }|.
+        IF <src>-alias <> <src>-name AND <src>-alias IS NOT INITIAL. term = term && | ({ <src>-alias })|. ENDIF.
+        term = term && | { relation }|.
+        IF <def>-fieldtext IS NOT INITIAL. term = term && | { <def>-fieldtext } [{ <def>-langu }]|. ENDIF.
+        IF line_exists( answer-field_terms[ table_line = term ] ). CONTINUE. ENDIF.
+        IF lines( answer-field_terms ) >= 16. answer-terms_truncated = abap_true. RETURN. ENDIF.
+        APPEND term TO answer-field_terms.
+      ENDDO.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD sample_matches.
+    " 仅确认本题有样例值。字段和活动 SQL 的对应、实际绑定及读权限仍在服务中独立检查。
+    CHECK keys IS NOT INITIAL AND lines( keys ) <= 8.
+    IF required IS SUPPLIED AND lines( required ) <> lines( keys ). RETURN. ENDIF.
+    DATA names TYPE SORTED TABLE OF string WITH UNIQUE KEY table_line.
+    LOOP AT keys INTO DATA(key).
+      DATA(name) = to_upper( condense( key-name ) ).
+      DATA(value) = to_upper( condense( key-value ) ).
+      IF name IS INITIAL OR strlen( name ) > 30 OR name CN 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_'. RETURN. ENDIF.
+      IF value IS INITIAL OR strlen( value ) > 30 OR value CN 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_/-'. RETURN. ENDIF.
+      IF required IS SUPPLIED AND NOT line_exists( required[ table_line = name ] ). RETURN. ENDIF.
+      INSERT name INTO TABLE names.
+      IF sy-subrc <> 0. RETURN. ENDIF.
+      DATA(display) = value.
+      IF name = 'MATNR' AND value CO '0123456789'.
+        DATA material TYPE matnr.
+        DATA external TYPE matnr.
+        DATA length TYPE i.
+        DESCRIBE FIELD material LENGTH length IN CHARACTER MODE.
+        IF strlen( value ) = length.
+          material = value.
+          CALL FUNCTION 'CONVERSION_EXIT_MATN1_OUTPUT'
+            EXPORTING input = material IMPORTING output = external EXCEPTIONS OTHERS = 1.
+          IF sy-subrc = 0 AND external IS NOT INITIAL AND external CO ' 0123456789'.
+            display = condense( external ).
+          ENDIF.
+        ENDIF.
+      ENDIF.
+      " 用户明确给出技术字段时优先核对该字段，防止把同句中另一字段的值贴过来。
+      DATA(label) = |(^\|[^A-Z0-9_]){ name }[[:space:]]*[=:：][[:space:]]*['"]?|.
+      FIND REGEX label IN question IGNORING CASE.
+      IF sy-subrc = 0.
+        FIND REGEX |{ label }({ value }\|{ display })($\|[^A-Z0-9_/-])| IN question IGNORING CASE.
+      ELSE.
+        FIND REGEX |(^\|[^A-Z0-9_/-])({ value }\|{ display })($\|[^A-Z0-9_/-])| IN question IGNORING CASE.
+      ENDIF.
+      IF sy-subrc <> 0. RETURN. ENDIF.
+    ENDLOOP.
+    ok = abap_true.
+  ENDMETHOD.
+
+  METHOD observation_point.
+    CASE name.
+      WHEN 'SELECT_RESULT'. label = 'SQL 取数结果'.
+      WHEN 'XCHAR_BEFORE'. label = 'XCHAR 判断前'.
+      WHEN 'XCHAR_RESULT'. label = 'XCHAR 分支的处理结果'.
+      WHEN 'XCHAR_VALUE'. label = '同一次运行的 L_XCHAR 实际值'.
+      WHEN 'OUTPUT'. label = '输出内表结果'.
+    ENDCASE.
+  ENDMETHOD.
+
+  METHOD observation_summary.
+    CLEAR: summary, details.
+    CHECK result-status = 'OK' AND result-evidence_kind = 'SUPPLIED_SINGLE_RUN_OBSERVATION' AND result-lookups = 0.
+    DATA(from) = result-observed_from.
+    DATA(to) = result-observed_to.
+    DATA(text) = CONV string( '' ).
+    CASE result-outcome.
+      WHEN 'OBSERVATION_EXACT'.
+        text = |记录内首个可证实掉行在 { result-physical_include }:{ from-physical_line } 的 XCHAR 判断，|
+          && |第 { result-observed_action_line } 行 CONTINUE。L_XCHAR=X，同一行从 { from-row_count } 行变为 { to-row_count } 行。|.
+      WHEN 'OBSERVATION_INTERVAL'.
+        text = |差异区间为 { result-physical_include }:{ from-physical_line }（{ observation_point( from-event ) }，仍有 { from-row_count } 行）|
+          && |至 { result-physical_include }:{ to-physical_line }（{ observation_point( to-event ) }，已为 { to-row_count } 行）。|.
+      WHEN 'OBSERVATION_NO_LOSS'.
+        text = '现有完整检查点中，未观测到这一条记录由有变无。'.
+      WHEN OTHERS.
+        text = '现有记录不足以建立同一行由有变无的相邻观测。'.
+        IF result-message IS NOT INITIAL. text = text && result-message. ENDIF.
+    ENDCASE.
+    IF result-outcome = 'OBSERVATION_INTERVAL' OR result-outcome = 'OBSERVATION_INCOMPLETE'.
+      DATA(missing) = VALUE string_table( ).
+      LOOP AT result-observed_missing INTO DATA(point).
+        APPEND observation_point( point ) TO missing.
+      ENDLOOP.
+      IF missing IS NOT INITIAL.
+        text = text && |请补取同次运行、同一键的{ concat_lines_of( table = missing sep = '、' ) }。|.
+      ELSEIF result-outcome = 'OBSERVATION_INTERVAL'.
+        text = text && '请在这两个观测点之间补取同一行的逐阶段处理记录。'.
+      ENDIF.
+    ENDIF.
+    summary = text.
+    LOOP AT result-normalized_sample_key INTO DATA(key).
+      APPEND |{ key-name }={ key-value }| TO details.
+    ENDLOOP.
+    LOOP AT result-reported_events INTO DATA(event).
+      APPEND |{ result-physical_include }:{ event-physical_line } { observation_point( event-event ) }，{ event-row_count } 行，MENGE={ event-quantity }| TO details.
+    ENDLOOP.
+    IF result-outcome = 'OBSERVATION_EXACT'.
+      APPEND result-observed_source TO details.
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD stage_summary.
+    CHECK result-status = 'OK' AND result-stock_outcome IS NOT INITIAL AND result-lookups > 0
+      AND result-evidence_kind = 'CURRENT_READ_ONLY_SAMPLE' AND result-source_tables IS NOT INITIAL.
+    TRY.
+        DATA(sources_text) = concat_lines_of( table = result-source_tables sep = '/' ).
+        DATA(location) = result-physical_include.
+        DATA(text) = CONV string( '' ).
+        CASE result-stock_outcome.
+          WHEN 'DROPPED'.
+            DATA(loss) = result-first_stock_loss.
+            CHECK loss-state = 'DROPPED' AND loss-before_rows = 1 AND loss-after_rows = 0 AND loss-line > 0.
+            text = |首个可证实的掉行点是 { location }:{ loss-line }。|.
+            IF loss-action_line > 0.
+              text = text && |动作在第 { loss-action_line } 行。|.
+            ENDIF.
+            text = text && |{ loss-observed }（1 行 → 0 行）|.
+          WHEN 'RETAINED_IN_OUTPUT'.
+            DATA(append_step) = result-stock_stages[ step = 'IT_OUTPUT_APPEND' ].
+            DATA(final_step) = result-stock_stages[ step = 'IT_OUTPUT_FINAL' ].
+            CHECK result-stock_path = 'BATCH' AND append_step-state = 'KEPT' AND final_step-state = 'KEPT'
+              AND append_step-line > 0 AND final_step-line > append_step-line
+              AND append_step-after_rows = 1 AND final_step-before_rows = 1 AND final_step-after_rows = 1
+              AND result-after_rows = 1 AND result-first_stock_loss IS INITIAL.
+            text = |{ sources_text } 命中 1 行，数量 { result-stock_quantity } { result-stock_unit }。|
+              && |回放在 { location }:{ append_step-line } 追加到 IT_OUTPUT，|
+              && |末尾检查在第 { final_step-line } 行结束，仍保留 1 行。该批次没有掉行点。|.
+          WHEN 'REACHES_OUTPUT_APPEND'.
+            DATA(reached) = result-stock_stages[ step = 'IT_OUTPUT_APPEND' ].
+            CHECK reached-state = 'KEPT' AND reached-line > 0 AND result-first_stock_loss IS INITIAL.
+            text = |{ sources_text } 命中 1 行，数量 { result-stock_quantity } { result-stock_unit }，|
+              && |已核验的条件未排除此行，可到达 { location }:{ reached-line } 的输出内表追加动作。|.
+          WHEN 'KEY_NOT_FOUND'.
+            DATA(source_table) = result-source_tables[ 1 ].
+            text = |当前在 { location }:{ result-line } 对应 { source_table } 读取中没有候选行，尚无可核实的下游掉行步骤。|.
+          WHEN 'INCOMPLETE'.
+            DATA(last) = result-stock_stages[ lines( result-stock_stages ) ].
+            text = |已核验到 { location }:{ last-line }，在此处缺少继续判断的证据。{ last-observed }|.
+        ENDCASE.
+        finding = text.
+      CATCH cx_sy_itab_line_not_found.
+        CLEAR finding.
+    ENDTRY.
+  ENDMETHOD.
+
   METHOD execute.
     CLEAR: words, pos, issue, sources, columns, where_atoms, join_atoms,
            answer, wildcard, fingerprint_rows, stock_source.
     request = input.
-    request-mode = to_upper( condense( request-mode ) ).
+    request-mode = effective_mode( request-mode ).
+    answer-mode = request-mode.
+    answer-binding_state = 'NOT_CHECKED'.
     answer-version = '2.1'.
     answer-system_id = sy-sysid.
     answer-client = sy-mandt.
@@ -193,7 +391,6 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
           result = answer.
           RETURN.
         ENDIF.
-        IF request-mode IS INITIAL. request-mode = 'PLAN'. ENDIF.
         IF request-mode <> 'PLAN' AND request-mode <> 'REPLAY'
             AND request-mode <> 'TRACE' AND request-mode <> 'COMPARE' AND request-mode <> 'STOCK_FLOW'.
           answer-status = 'INVALID_INPUT'.
@@ -259,15 +456,21 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
           APPEND CONV string( source-name ) TO answer-source_tables.
         ENDLOOP.
         IF sources IS NOT INITIAL. answer-required_keys = key_profile( sources[ 1 ]-name ). ENDIF.
+        describe_plan( ).
         DATA: mard_flow TYPE abap_bool, batch_flow TYPE abap_bool.
         mard_flow = boolc( answer-line = 903 AND lines( sources ) = 1
           AND line_exists( answer-source_tables[ table_line = 'MARD' ] ) ).
         batch_flow = boolc( answer-line = 752 AND answer-join_kind = 'INNER'
           AND lines( sources ) = 2 AND line_exists( answer-source_tables[ table_line = 'MCHB' ] )
           AND line_exists( answer-source_tables[ table_line = 'ZCHB' ] ) ).
-        IF ( request-mode = 'STOCK_FLOW' OR single_run = abap_true )
-          AND ( answer-program <> 'ZMMR020N' OR answer-physical_include <> 'ZMMR020N'
-            OR ( mard_flow = abap_false AND ( single_run = abap_true OR batch_flow = abap_false ) ) ).
+        " 计划和实际处理共用原专项范围。执行仍需核对完整指纹、身份和数据权限。
+        DATA(supported_flow) = boolc( answer-program = 'ZMMR020N' AND answer-physical_include = answer-program
+          AND ( mard_flow = abap_true OR ( single_run = abap_false AND batch_flow = abap_true ) ) ).
+        IF ( request-mode = 'PLAN' OR request-mode = 'TRACE' OR request-mode = 'REPLAY' )
+          AND supported_flow = abap_true.
+          answer-followup_mode = 'STOCK_FLOW'.
+        ENDIF.
+        IF ( request-mode = 'STOCK_FLOW' OR single_run = abap_true ) AND supported_flow <> abap_true.
           answer-status = 'UNSUPPORTED_STOCK_FLOW'.
           answer-message = '当前库存回放仅支持已核验的 MCHB/ZCHB 普通批次及 MARD 非批次路径。同次现场记录对照仅支持 MARD。'.
         ELSEIF request-mode = 'TRACE'.
@@ -278,6 +481,13 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
             answer-message = '该活动源码和数据范围没有可验证的准入策略。'.
           ELSE.
             verify_bindings( ).
+            IF answer-status = 'MISSING_BINDING'.
+              answer-binding_state = 'MISSING'.
+            ELSEIF answer-status = 'INVALID_BINDING'.
+              answer-binding_state = 'INVALID'.
+            ELSEIF answer-status = 'OK' AND answer-required_bindings IS NOT INITIAL.
+              answer-binding_state = 'CHECKED'.
+            ENDIF.
             IF answer-status = 'OK'.
               IF request-mode = 'STOCK_FLOW'.
                 IF batch_flow = abap_true.
@@ -307,6 +517,8 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
         answer-status = 'DIAGNOSTIC_ERROR'.
         answer-message = '复演未完成，无法确认数据结果。'.
     ENDTRY.
+    IF answer-status = 'INVALID_BINDING'. answer-binding_state = 'INVALID'. ENDIF.
+    IF answer-status <> 'OK'. CLEAR answer-followup_mode. ENDIF.
     result = answer.
   ENDMETHOD.
 

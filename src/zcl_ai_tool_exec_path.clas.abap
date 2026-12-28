@@ -11,11 +11,12 @@ CLASS zcl_ai_tool_exec_path IMPLEMENTATION.
     result-name = 'TRACE_EXECUTION_PATH'. result-type = zif_llm_tool=>type_function.
     result-description = 'Static control flow. Anchor the target statement in its caller. Match event.path_id with paths.required and guard_sites. '
       && 'FALSE negates a whole clause. prior_exits may bypass the target. Distinguish CHECK/CONTINUE, loop EXIT and RETURN. '
+      && 'For SET HANDLER, RAISE EVENT or MESSAGE RAISING see effect, source_operand and target_operand. '
       && 'Necessary conditions only, never runtime proof. Follow next_offset and READ_SOURCE for details.'.
     result-parameters-data_desc ?= cl_abap_typedescr=>describe_by_data( input ).
     result-parameters-descriptions = VALUE #(
-      ( fieldname = 'object_type' description = 'PROG or INCL (physical source), METH or FUNC.' )
-      ( fieldname = 'object_name' description = 'Exact active name. METH: CLASS=>METHOD or CLASS=>INTERFACE~METHOD.' )
+      ( fieldname = 'object_type' description = 'PROG or INCL (physical source), METH, FUNC or FORM.' )
+      ( fieldname = 'object_name' description = 'Exact active name. METH: CLASS=>METHOD or CLASS=>INTERFACE~METHOD. FORM: PHYSICAL=>FORM_NAME, physical lines, local analysis only.' )
       ( fieldname = 'package_name' description = 'Exact package if constrained, otherwise empty.' )
       ( fieldname = 'anchor_line' description = 'Physical line of target for prior_exits. Zero for overview of a single procedure.' )
       ( fieldname = 'anchor_column' description = 'One-based physical column when needed. Otherwise zero.' )

@@ -198,6 +198,7 @@ CLASS zcl_ai_repository DEFINITION
         iv_context_before TYPE i DEFAULT 3
         iv_context_after  TYPE i DEFAULT 5
         iv_case_sensitive TYPE sap_bool DEFAULT space
+        iv_global_search TYPE abap_bool DEFAULT abap_false
       RETURNING
         VALUE(rs_result) TYPE ty_search_result.
 
@@ -207,6 +208,10 @@ CLASS zcl_ai_repository DEFINITION
 
     TYPES:
       ty_source TYPE seop_source_string.
+
+    " 只在调用方给出的单个活动源码内识别完整语句。不展开 INCLUDE，不搜索同名例程。
+    CLASS-METHODS form_window IMPORTING source TYPE ty_source routine TYPE string
+      EXPORTING first TYPE i last TYPE i.
 
     TYPES:
       BEGIN OF ty_program,
@@ -1638,6 +1643,39 @@ ENDMETHOD.
     ENDCASE.
   ENDMETHOD.
 
+  METHOD form_window.
+    CLEAR: first, last.
+    DATA: tokens TYPE STANDARD TABLE OF stokes, statements TYPE STANDARD TABLE OF sstmnt,
+          lo TYPE i, hi TYPE i, in_macro TYPE abap_bool, prior_end TYPE i.
+    SCAN ABAP-SOURCE source TOKENS INTO tokens STATEMENTS INTO statements WITHOUT TRMAC.
+    CHECK sy-subrc = 0.
+    LOOP AT statements INTO DATA(stmt).
+      CHECK stmt-from > 0 AND stmt-to >= stmt-from AND stmt-to <= lines( tokens ).
+      DATA(head) = tokens[ stmt-from ].
+      " 与相邻语句共用边界行时，不能按整行安全返回。
+      IF hi > 0 AND head-row <= hi. RETURN. ENDIF.
+      IF head-str = 'DEFINE'. in_macro = abap_true. ENDIF.
+      IF in_macro = abap_true.
+        IF head-str = 'END-OF-DEFINITION'. in_macro = abap_false. ENDIF.
+        prior_end = stmt-trow.
+        CONTINUE.
+      ENDIF.
+      IF head-str = 'FORM'.
+        IF lo > 0 AND hi = 0. RETURN. ENDIF.
+        IF stmt-to > stmt-from AND tokens[ stmt-from + 1 ]-str = routine.
+          IF lo > 0 OR prior_end >= head-row OR stmt-terminator <> '.'. RETURN. ENDIF.
+          lo = head-row.
+        ENDIF.
+      ELSEIF lo > 0 AND hi = 0 AND head-str = 'ENDFORM'.
+        IF stmt-from <> stmt-to OR stmt-terminator <> '.'. RETURN. ENDIF.
+        hi = stmt-trow.
+      ENDIF.
+      prior_end = stmt-trow.
+    ENDLOOP.
+    CHECK lo > 0 AND hi >= lo AND hi <= lines( source ).
+    first = lo. last = hi.
+  ENDMETHOD.
+
   METHOD read_object.
     DATA: first_row TYPE i, function_hash TYPE string.
 
@@ -1699,7 +1737,30 @@ ENDMETHOD.
         ENDIF.
     ENDCASE.
 
+    DATA(range_start) = iv_start_line.
+    DATA(range_end) = iv_end_line.
     CASE lv_object_type.
+      WHEN 'FORM'.
+        " 用物理行分页；边界和回执来自同一次 READ REPORT，避免定位后源码变化。
+        SPLIT lv_object_name AT '=>' INTO TABLE DATA(parts).
+        rs_result-message = 'FORM requires one exact physical program or Include and one routine: PHYSICAL=>FORM_NAME.'.
+        CHECK lines( parts ) = 2.
+        lv_include = parts[ 1 ].
+        DATA(routine) = parts[ 2 ].
+        CHECK lv_include IS NOT INITIAL AND strlen( lv_include ) <= 40 AND lv_include CO 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_/$%'
+          AND routine IS NOT INITIAL AND strlen( routine ) <= 30 AND routine CO 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_/$%-'.
+        rs_result-message = 'Source unavailable or display access denied.'.
+        CHECK may_read_program( CONV #( lv_include ) ) = abap_true.
+        lv_success = read_report_source( EXPORTING iv_program = lv_include IMPORTING et_source = lt_source CHANGING cv_message = lv_message ).
+        CHECK lv_success = abap_true.
+        form_window( EXPORTING source = lt_source routine = routine IMPORTING first = DATA(lo) last = DATA(hi) ).
+        rs_result-message = 'No unique, complete FORM within this physical source. No other source searched.'.
+        CHECK lo > 0 AND hi >= lo.
+        rs_result-message = 'Requested physical lines do not intersect this FORM.'.
+        range_start = nmax( val1 = lo val2 = iv_start_line ).
+        range_end = COND i( WHEN iv_end_line <= 0 THEN hi ELSE nmin( val1 = hi val2 = iv_end_line ) ).
+        CHECK range_start <= range_end.
+        rs_result-include_name = lv_include.
 
       WHEN 'PROG'
         OR 'INCL'.
@@ -1773,7 +1834,7 @@ ENDMETHOD.
       WHEN OTHERS.
 
         rs_result-message =
-          'Unsupported object type. Supported: PROG, INCL, CLAS, INTF, METH, FUNC.'.
+          'Unsupported object type. Supported: PROG, INCL, CLAS, INTF, METH, FUNC, FORM.'.
 
         RETURN.
 
@@ -1815,8 +1876,8 @@ ENDMETHOD.
     me->slice_source(
       EXPORTING
         it_source = lt_source
-        iv_start_line = iv_start_line
-        iv_end_line = iv_end_line
+        iv_start_line = range_start
+        iv_end_line = range_end
         iv_max_lines = iv_max_lines
       IMPORTING
         ev_start_line = lv_start
@@ -1847,6 +1908,10 @@ ENDMETHOD.
       WHEN 'INCL' OR 'PROG'.
         CHECK strlen( lv_object_name ) <= 40.
         physical = lv_object_name.
+        rs_result-source_sha256 = physical_digest( lt_source ).
+      WHEN 'FORM'.
+        rs_result-message = |Active FORM physical lines { lo }-{ hi }. One physical source read, no repository search.|.
+        rs_result-truncated = boolc( lv_end < hi ).
         rs_result-source_sha256 = physical_digest( lt_source ).
       WHEN 'FUNC'.
         CHECK first_row > 0.
@@ -1905,7 +1970,13 @@ ENDMETHOD.
 
 
   METHOD search_code.
-
+    " ALL/CUSTOMER 是名称过滤条件，不能替代明确的全局搜索选择。
+    IF condense( iv_main_program ) = space AND condense( iv_physical_include ) = space
+        AND condense( iv_package ) = space AND iv_global_search <> abap_true.
+      rs_result-stop_reason = 'ANCHOR_REQUIRED'.
+      rs_result-message = 'Provide a physical Include, main program or package. Only for intentional repository-wide searches set global_search=true.'.
+      RETURN.
+    ENDIF.
     rs_result =
       me->search_native(
         iv_query          = iv_query
@@ -2030,6 +2101,17 @@ ENDMETHOD.
       rs_result-success = abap_false.
       rs_result-message = 'Use an exact main program or physical Include name.'.
       RETURN.
+    ENDIF.
+
+    " 单独误填到主程序栏的 Include 只能缩为该物理对象。两个锚点同时给出时仍检查实际归属。
+    IF main_text IS NOT INITIAL AND include_text IS INITIAL.
+      DATA inc TYPE progname.
+      SELECT SINGLE name INTO inc FROM trdir WHERE name = main_text AND subc = 'I'.
+      IF sy-subrc = 0 AND may_read_program( inc ) = abap_true.
+        include_text = inc. CLEAR main_text.
+        rs_result-physical_include = include_text. CLEAR rs_result-main_program.
+        IF lv_object_type = 'PROG'. lv_object_type = 'INCL'. rs_result-object_type = lv_object_type. ENDIF.
+      ENDIF.
     ENDIF.
 
     IF iv_query IS INITIAL.

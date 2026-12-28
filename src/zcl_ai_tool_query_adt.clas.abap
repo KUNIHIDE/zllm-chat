@@ -87,7 +87,7 @@ CLASS zcl_ai_tool_query_adt IMPLEMENTATION.
       ( operation = 'MESSAGE_TEXT' object_types = 'MSAG'
         query_purpose = 'Read SE91 short text or long documentation by message class and three-digit number' evidence_source = 'ADT_ACTIVE_MESSAGE_CLASS_OR_T100_DOCU' )
       ( operation = 'SCREEN_DETAILS' object_types = 'PROG'
-        query_purpose = 'Read active classic screen elements, flow logic and verified ABAP module locations' evidence_source = 'ACTIVE_DYNPRO' )
+        query_purpose = 'Page active screen elements, flow logic, static module declarations and subscreen operands. Static evidence only' evidence_source = 'ACTIVE_DYNPRO' )
       ( operation = 'GUI_STATUS' object_types = 'PROG'
         query_purpose = 'Read the active function codes and assigned keys for one exact GUI status' evidence_source = 'ACTIVE_GUI_STATUS' )
       ( operation = 'ATC_STATIC' object_types = 'Z/Y CLAS or executable PROG'
@@ -124,11 +124,11 @@ CLASS zcl_ai_tool_query_adt IMPLEMENTATION.
     APPEND desc TO result-parameters-descriptions.
     desc-fieldname = 'package_name'. desc-description = 'Exact package restriction. For PACKAGE_CONTENTS leave empty or repeat the target package. For other operations use empty string when unrestricted.'.
     APPEND desc TO result-parameters-descriptions.
-    desc-fieldname = 'start_line'. desc-description = 'For ACTIVE_SOURCE, first ADT document line. Use 0 for the default (1) and for other operations.'.
+    desc-fieldname = 'start_line'. desc-description = 'First ADT line for ACTIVE_SOURCE. SCREEN_DETAILS pages flow lines and elements in parallel; GUI_STATUS pages functions. Start at 0 or 1 and follow next_request.'.
     APPEND desc TO result-parameters-descriptions.
     desc-fieldname = 'max_results'.
     desc-description = `0 selects the defaults. Up to 200 lines for ACTIVE_SOURCE or PROGRAM_TEXT, 40 entries for PACKAGE_CONTENTS, OBJECT_STRUCTURE and INCLUDE_CONTEXT. ` &&
-      `For ATC_STATIC use 1 to 25 findings (default 10). For SCREEN_DETAILS or GUI_STATUS bounds the returned lists. For PACKAGE_CONTENTS use the requested count and stop once it is met.`.
+      `For ATC_STATIC use 1 to 25 findings (default 10). For SCREEN_DETAILS and GUI_STATUS use 1..40 per list. For PACKAGE_CONTENTS use the requested count and stop once it is met.`.
     APPEND desc TO result-parameters-descriptions.
     desc-fieldname = 'message_number'. desc-description = 'Only for MESSAGE_TEXT. Use exactly three digits, e.g. 001. Leave empty for other operations.'.
     APPEND desc TO result-parameters-descriptions.
@@ -203,16 +203,22 @@ CLASS zcl_ai_tool_query_adt IMPLEMENTATION.
       ENDIF.
       IF operation = 'SCREEN_DETAILS'.
         result-dynpro = zcl_ai_dynpro_reader=>read_screen( program_name = name package_name = package_name
-          screen_number = input-screen_number max_results = input-max_results ).
+          screen_number = input-screen_number max_results = input-max_results start_line = input-start_line ).
       ELSE.
         result-dynpro = zcl_ai_dynpro_reader=>read_status( program_name = name package_name = package_name
-          gui_status = input-gui_status language = input-language max_results = input-max_results ).
+          gui_status = input-gui_status language = input-language max_results = input-max_results start_line = input-start_line ).
       ENDIF.
       result-status = result-dynpro-status.
       result-message = result-dynpro-message.
       result-package_name = result-dynpro-package_name.
       result-evidence_basis = result-dynpro-evidence_basis.
       result-limited = result-dynpro-limited.
+      IF result-status = 'OK' AND result-dynpro-next_start_line > 0.
+        result-next_request = VALUE #( operation = operation object_type = 'PROG' object_name = result-dynpro-program_name
+          package_name = result-dynpro-package_name start_line = result-dynpro-next_start_line max_results = input-max_results
+          screen_number = result-dynpro-screen_number gui_status = result-dynpro-gui_status ).
+        IF operation = 'GUI_STATUS'. result-next_request-language = result-dynpro-language. ENDIF.
+      ENDIF.
       RETURN.
     ENDIF.
     IF operation = 'PROGRAM_TEXT'.

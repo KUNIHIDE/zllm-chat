@@ -183,6 +183,42 @@ def normalized(title):
     return " ".join(re.findall(r"[^\W_]+", title.casefold()))
 
 
+def title_match(terms, title):
+    """Match a complete registered English title, preserving modifiers and order.
+
+    Score only eligible titles. A related topic cannot replace the requested
+    subject just because it shares one or more words with it.
+    """
+    articles = {"a", "an", "the"}
+
+    def words(value):
+        tokens = normalized(value).split()
+        return tokens[1:] if tokens and tokens[0] in articles else tokens
+
+    def plural(word):
+        if len(word) < 4 or not word.isascii() or not word.isalpha():
+            return word
+        if word.endswith("y") and word[-2] not in "aeiou":
+            return word[:-1] + "ies"
+        return word + ("es" if word.endswith(("s", "x", "z", "ch", "sh")) else "s")
+
+    expected, actual = words(terms), words(title)
+    # Only a known article in the catalog may be omitted inside a phrase.
+    # Dropping every "a" could hide a qualifier such as a trailing class code.
+    for index in reversed(range(len(expected) - 1)):
+        if expected[index] in articles:
+            del expected[index]
+            if index < len(actual) - 1 and actual[index] in articles:
+                del actual[index]
+    if not expected or not actual or expected[:-1] != actual[:-1]:
+        return 0
+    if expected == actual:
+        if terms.casefold() == title.casefold():
+            return 4
+        return 3 if normalized(terms) == normalized(title) else 2
+    return int(plural(expected[-1]) == actual[-1] or plural(actual[-1]) == expected[-1])
+
+
 async def discover(client, topic, product):
     terms = TOPICS[topic]
     params = {
@@ -195,8 +231,6 @@ async def discover(client, topic, product):
     if not isinstance(entries, list):
         raise DocError("NO_MATCH")
     candidates = {}
-    query = normalized(terms)
-    query_words = set(query.split())
     for entry in entries[:12]:
         if not isinstance(entry, dict) or not isinstance(entry.get("title"), str):
             continue
@@ -204,12 +238,11 @@ async def discover(client, topic, product):
             link = portal_url(entry.get("url"))
         except DocError:
             continue
-        title = entry["title"]
-        title_words = set(normalized(title).split())
-        if link.product != product or len(query_words & title_words) < max(1, len(query_words) - 1):
+        if link.product != product:
             continue
-        score = (title.casefold() == terms.casefold(), normalized(title) == query, query_words <= title_words)
-        candidates.setdefault(link.url, (score, link))
+        score = title_match(terms, entry["title"])
+        if score and (link.url not in candidates or score > candidates[link.url][0]):
+            candidates[link.url] = (score, link)
     return [link for _, link in sorted(candidates.values(), key=lambda record: record[0], reverse=True)][:3]
 
 
@@ -256,7 +289,7 @@ async def get_article(client, link, wanted):
         release = ""
     if original.release and release.lower() != original.release.lower():
         raise DocError("VERSION_MISMATCH")
-    version = version if isinstance(version, str) else ""
+    version = version.strip() if isinstance(version, str) else ""
     if wanted and not version:
         raise DocError("VERSION_UNVERIFIED")
     if wanted and not same_release(wanted, version):
@@ -338,7 +371,7 @@ class Article(HTMLParser):
             self.pending.append(text)
 
 
-def extract(body, section):
+def extract(body, section, terms=""):
     parser = Article()
     parser.feed(body)
     parser.close()
@@ -346,9 +379,19 @@ def extract(body, section):
     heading = ""
     rows = []
     level = 0
-    for tag, marker, text in parser.blocks:
+    blocks = parser.blocks
+    if terms:
+        # Some pages have no h1. Where one exists, check the first article
+        # heading and avoid returning introductory or adjacent article text.
+        for index, (tag, _, text) in enumerate(blocks):
+            if tag == "h1":
+                if not title_match(terms, text):
+                    raise DocError("NO_MATCH")
+                blocks = blocks[index + 1:]
+                break
+    for tag, marker, text in blocks:
         if tag == "h1":
-            if heading:
+            if terms or heading:
                 break
             continue
         if marker == "HEADING":
@@ -389,17 +432,27 @@ async def lookup(client, body):
     attempts = 0
     try:
         topic, product, version, direct, section = validate_request(body)
+        terms = TOPICS.get(topic, "")
         candidates = [direct] if direct else await discover(client, topic, product)
         reason = "NO_MATCH"
         for candidate in candidates:
             attempts += 1
             try:
                 link, title, edition, locale, html = await get_article(client, candidate, version)
-                if topic and not direct:
-                    wanted = set(normalized(TOPICS[topic]).split())
-                    if len(wanted & set(normalized(title).split())) < max(1, len(wanted) - 1):
-                        continue
-                heading, items, excerpt, truncated = extract(html, section)
+                if terms and not title_match(terms, title):
+                    if direct:
+                        # Page identity was checked. Keep only a bounded metadata title
+                        # for a user-supplied link, never the unrelated article body.
+                        label = " ".join(title.split())
+                        detail = f"页面标题《{label}》" if 0 < len(label) <= 160 and not any(
+                            ch in label for ch in "<>\u202e"
+                        ) else "页面标题"
+                        return {
+                            "status": "NO_MATCH", "attempts": attempts, "sources": [],
+                            "message": f"指定链接的{detail}与请求主题《{terms}》未匹配。该页正文未作为依据。",
+                        }
+                    continue
+                heading, items, excerpt, truncated = extract(html, section, terms)
             except DocError as exc:
                 reason = exc.status
                 continue

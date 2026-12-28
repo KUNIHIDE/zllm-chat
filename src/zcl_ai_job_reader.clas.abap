@@ -240,6 +240,10 @@ CLASS zcl_ai_job_reader IMPLEMENTATION.
         OR ( input-last_days > 0 AND ( input-date_from IS NOT INITIAL OR input-date_to IS NOT INITIAL ) ).
       result-message = 'Use last_days 1–366 or a date interval, not both.'. RETURN.
     ENDIF.
+    " A waiting status describes the current header. Only NOT_STARTED also requires a missing actual start.
+    DATA waiting TYPE abap_bool.
+    waiting = boolc( filters-status = 'NOT_STARTED' OR filters-status = 'SCHEDULED'
+                  OR filters-status = 'RELEASED' OR filters-status = 'READY' ).
     DATA: first TYPE d, last TYPE d, after_last TYPE d.
     observe( CHANGING result = result ).
     DATA(day) = CONV d( result-observed_date ).
@@ -253,7 +257,7 @@ CLASS zcl_ai_job_reader IMPLEMENTATION.
     ELSE.
       DATA(days) = input-last_days.
       IF days = 0 AND legacy = abap_false AND filters-job_count IS INITIAL
-          AND filters-status <> 'ACTIVE' AND filters-status <> 'NOT_STARTED'.
+          AND filters-status <> 'ACTIVE' AND waiting = abap_false.
         days = 3.
         filters-window_defaulted = abap_true.
       ENDIF.
@@ -264,22 +268,25 @@ CLASS zcl_ai_job_reader IMPLEMENTATION.
       after_last = last + 1.
       filters-date_from = first. filters-date_to = last. filters-end_exclusive = after_last.
       IF filters-time_basis IS INITIAL.
-        filters-time_basis = COND #( WHEN filters-status = 'NOT_STARTED' THEN 'PLANNED_START' ELSE 'ACTUAL_START' ).
+        filters-time_basis = COND #( WHEN waiting = abap_true THEN 'PLANNED_START' ELSE 'ACTUAL_START' ).
       ENDIF.
       CASE filters-time_basis.
         WHEN 'ACTUAL_START'. APPEND VALUE #( sign = 'I' option = 'BT' low = first high = last ) TO start_days.
         WHEN 'PLANNED_START'. APPEND VALUE #( sign = 'I' option = 'BT' low = first high = last ) TO planned_days.
         WHEN 'RUN_OVERLAP'.
           start_days = VALUE #( ( sign = 'I' option = 'LT' low = after_last ) ).
-          end_days = VALUE #( ( sign = 'I' option = 'GE' low = first ) ( sign = 'I' option = 'EQ' low = '00000000' ) ).
+          end_days = VALUE #( ( sign = 'I' option = 'GE' low = first ) ( sign = 'I' option = 'EQ' low = '00000000' )
+                                ( sign = 'I' option = 'EQ' low = space ) ).
       ENDCASE.
     ELSE.
       filters-time_basis = 'UNRESTRICTED'.
     ENDIF.
     IF filters-status = 'NOT_STARTED'.
       " 实际开始条件总是附加到状态条件。要求实际开始或运行重叠时，时间条件仍保持交集。
+      " Job dates can be space-filled or initial. An explicit actual/overlap interval requires a real start.
       IF first IS INITIAL OR filters-time_basis = 'PLANNED_START'.
-        start_days = VALUE #( ( sign = 'I' option = 'EQ' low = '00000000' ) ).
+        start_days = VALUE #( ( sign = 'I' option = 'EQ' low = '00000000' )
+                              ( sign = 'I' option = 'EQ' low = space ) ).
       ENDIF.
     ENDIF.
     result-filters = filters.
@@ -333,7 +340,11 @@ CLASS zcl_ai_job_reader IMPLEMENTATION.
     DATA incomplete_time TYPE abap_bool.
     LOOP AT headers INTO DATA(header) TO gc_scan_limit.
       CHECK can_show_job( header = header visibility = visibility ) = abap_true.
-      IF filters-status = 'NOT_STARTED' AND header-strtdate IS NOT INITIAL. CONTINUE. ENDIF.
+      IF header-strtdate = space. CLEAR header-strtdate. ENDIF.
+      IF header-enddate = space. CLEAR header-enddate. ENDIF.
+      IF header-sdlstrtdt = space. CLEAR header-sdlstrtdt. ENDIF.
+      IF filters-status = 'NOT_STARTED' AND ( header-strtdate IS NOT INITIAL
+          OR ( first IS NOT INITIAL AND filters-time_basis <> 'PLANNED_START' ) ). CONTINUE. ENDIF.
       DATA(runtime) = CONV string( '' ).
       IF filters-time_basis = 'RUN_OVERLAP'.
         runtime = runtime_overlap( header = header first = first observed_day = day observed_time = time ).
@@ -368,6 +379,10 @@ CLASS zcl_ai_job_reader IMPLEMENTATION.
     ENDIF.
     IF incomplete_time = abap_true.
       APPEND 'INCOMPLETE_RUNTIME_INTERVAL' TO result-coverage_reasons.
+    ENDIF.
+    " Keep per-step completeness independent from the existence of additional job headers.
+    IF result-steps_status = 'LIMIT' OR line_exists( result-jobs[ matched_steps_status = 'LIMIT' ] ).
+      APPEND 'STEP_LIST_LIMIT' TO result-coverage_reasons.
     ENDIF.
     result-coverage_complete = boolc( result-coverage_reasons IS INITIAL AND result-more_jobs = abap_false ).
     IF result-coverage_reasons IS NOT INITIAL.

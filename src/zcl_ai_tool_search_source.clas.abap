@@ -20,6 +20,7 @@ CLASS zcl_ai_tool_search_source DEFINITION
         context_before  TYPE i,
         context_after   TYPE i,
         case_sensitive  TYPE abap_bool,
+        global_search   TYPE abap_bool,
       END OF ty_input.
 
     TYPES:
@@ -129,6 +130,7 @@ CLASS ZCL_AI_TOOL_SEARCH_SOURCE IMPLEMENTATION.
 
     ls_result =
       lo_repo->search_code(
+        iv_global_search  = ls_input-global_search
         iv_query          = ls_input-query
         iv_search_mode    = ls_input-search_mode
         iv_object_type    = ls_input-object_type
@@ -260,6 +262,9 @@ CLASS ZCL_AI_TOOL_SEARCH_SOURCE IMPLEMENTATION.
     APPEND ls_description
       TO ls_parameters-descriptions.
 
+    APPEND VALUE #( fieldname = 'global_search' description =
+      'False normally. True only for an intentional repository-wide search without a program, Include or package. Does not override user limits.' )
+      TO ls_parameters-descriptions.
     APPEND VALUE #( fieldname = 'main_program' description =
       'Exact known main program. Searches it and its physical Includes. Empty means no main-program anchor.' )
       TO ls_parameters-descriptions.
