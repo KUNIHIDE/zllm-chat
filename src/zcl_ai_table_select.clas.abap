@@ -109,7 +109,6 @@ CLASS zcl_ai_table_select DEFINITION PUBLIC FINAL CREATE PRIVATE.
     METHODS require_end.
     METHODS read_columns RETURNING VALUE(result) TYPE ty_columns.
     METHODS read_projection CHANGING column TYPE ty_column.
-    METHODS has_abap_ref IMPORTING token_index TYPE i RETURNING VALUE(result) TYPE abap_bool.
     METHODS read_sources RETURNING VALUE(result) TYPE ty_sources.
     METHODS read_predicates IMPORTING in_join TYPE abap_bool in_subquery TYPE abap_bool DEFAULT abap_false
       RETURNING VALUE(result) TYPE ty_predicates.
@@ -462,53 +461,47 @@ CLASS zcl_ai_table_select IMPLEMENTATION.
 
   METHOD read_columns.
     DATA column TYPE ty_column.
-    DATA classic_abap TYPE abap_bool.
     DATA separator TYPE string.
-    classic_abap = boolc( source_select = abap_false AND has_abap_ref( position ) = abap_true
-      AND has_abap_ref( position + 3 ) = abap_true ).
+    DATA following TYPE ty_token.
     DO.
       IF lines( result ) >= gc_max_columns.
         set_error( text = 'The projection exceeds the column limit.' status = 'LIMIT_EXCEEDED' ).
         RETURN.
       ENDIF.
-      IF classic_abap = abap_true AND has_abap_ref( position ) = abap_false.
-        set_error( text = 'Space-separated SQL columns must each use alias~field without an output alias.'
-          status = 'UNSUPPORTED_SQL' ).
-        RETURN.
-      ENDIF.
       CLEAR column.
-      IF source_select = abap_false AND classic_abap = abap_false.
-        read_projection( CHANGING column = column ).
-      ELSE.
-        column-ref = read_ref( allow_wildcard = boolc( source_select = abap_false ) ).
-      ENDIF.
       IF source_select = abap_true.
-        IF accept( 'AS' ) = abap_true. column-alias = take_name( ). ENDIF.
-      ELSEIF classic_abap = abap_false AND ( column-ref-field_name <> '*' OR column-aggregate IS NOT INITIAL ).
-        " 先保留裸别名的语法来源，表授权后由执行器按真实字段检查是否可能误合并两列。
-        column-implicit_alias = is_name( peek( ) ).
-        column-alias = read_alias( ).
+        column-ref = read_ref( ).
+      ELSE.
+        read_projection( CHANGING column = column ).
       ENDIF.
-      IF failure_status IS NOT INITIAL.
-        RETURN.
+      IF failure_status IS NOT INITIAL. RETURN. ENDIF.
+      IF column-ref-field_name <> '*' OR column-aggregate IS NOT INITIAL.
+        IF accept( 'AS' ) = abap_true.
+          column-alias = take_name( ).
+        ELSEIF source_select = abap_false AND separator <> 'SPACE' AND is_name( peek( ) ) = abap_true.
+          " 两词同形先保留裸别名标记。各表授权后再由调用方结合 DDIC 判定。
+          DATA(next_index) = position + 1.
+          READ TABLE tokens INDEX next_index INTO following.
+          IF sy-subrc = 0 AND ( ( following-kind = 'SYMBOL' AND following-text = ',' )
+            OR ( following-kind = 'WORD' AND following-text = 'FROM' ) ).
+            column-implicit_alias = abap_true.
+            column-alias = take_name( ).
+          ENDIF.
+        ENDIF.
       ENDIF.
+      IF failure_status IS NOT INITIAL. RETURN. ENDIF.
       APPEND column TO result.
-      IF source_select = abap_false AND classic_abap = abap_false.
-        IF accept( ',' ) = abap_false. EXIT. ENDIF.
-        CONTINUE.
-      ENDIF.
       DATA(next) = peek( ).
       IF next-kind = 'WORD' AND ( next-text = 'FROM' OR ( source_select = abap_true AND next-text = 'INTO' ) ).
         EXIT.
       ENDIF.
-      IF source_select = abap_true.
-        DATA(next_separator) = COND string( WHEN accept( ',' ) = abap_true THEN 'COMMA' ELSE 'SPACE' ).
-        IF separator IS NOT INITIAL AND separator <> next_separator.
-          set_error( text = 'Do not mix comma-separated and space-separated source columns.' status = 'UNSUPPORTED_SQL' ).
-          RETURN.
-        ENDIF.
-        separator = next_separator.
+      DATA(next_separator) = COND string( WHEN accept( ',' ) = abap_true THEN 'COMMA' ELSE 'SPACE' ).
+      IF ( separator IS NOT INITIAL AND separator <> next_separator )
+          OR ( next_separator = 'SPACE' AND is_name( next ) = abap_false ).
+        set_error( text = '选择列请统一使用空格或逗号分隔，输出别名请写 AS。' status = 'UNSUPPORTED_SQL' ).
+        RETURN.
       ENDIF.
+      separator = next_separator.
     ENDDO.
   ENDMETHOD.
 
@@ -536,18 +529,6 @@ CLASS zcl_ai_table_select IMPLEMENTATION.
       column-ref = read_ref( ).
     ENDIF.
     expect( ')' ).
-  ENDMETHOD.
-
-  METHOD has_abap_ref.
-    DATA(separator_index) = token_index + 1.
-    DATA(field_index) = token_index + 2.
-    READ TABLE tokens INDEX token_index INTO DATA(qualifier).
-    CHECK sy-subrc = 0 AND is_name( qualifier ) = abap_true.
-    READ TABLE tokens INDEX separator_index INTO DATA(separator).
-    CHECK sy-subrc = 0 AND separator-kind = 'SYMBOL' AND separator-text = '~'.
-    READ TABLE tokens INDEX field_index INTO DATA(field_token).
-    result = boolc( sy-subrc = 0 AND ( is_name( field_token ) = abap_true
-      OR ( field_token-kind = 'SYMBOL' AND field_token-text = '*' ) ) ).
   ENDMETHOD.
 
   METHOD read_sources.

@@ -63,6 +63,12 @@ CLASS zcl_ai_sql_replay DEFINITION PUBLIC FINAL CREATE PUBLIC.
              physical_include TYPE string, physical_line TYPE i, operation TYPE string, source_text TYPE string,
            END OF ty_flow,
            ty_flows TYPE STANDARD TABLE OF ty_flow WITH EMPTY KEY,
+           BEGIN OF ty_use,
+             clause TYPE string, group_no TYPE i, line TYPE i, column TYPE i,
+             source_table TYPE string, source_alias TYPE string, field_name TYPE string, operator TYPE string,
+             ddic_type TYPE string, value_kind TYPE string, operand TYPE string, input_state TYPE string,
+           END OF ty_use,
+           ty_uses TYPE STANDARD TABLE OF ty_use WITH EMPTY KEY,
            BEGIN OF ty_result,
              status TYPE string, outcome TYPE string, message TYPE string, version TYPE string,
              program TYPE string, physical_include TYPE string, line TYPE i, column TYPE i,
@@ -90,7 +96,9 @@ CLASS zcl_ai_sql_replay DEFINITION PUBLIC FINAL CREATE PUBLIC.
              stock_path TYPE string,
              mode TYPE string, plan_complete TYPE abap_bool, binding_state TYPE string,
              driver_state TYPE string, followup_mode TYPE string,
+             driver_components TYPE string_table, driver_coverage TYPE string, driver_issues TYPE string_table,
              field_terms TYPE string_table, terms_truncated TYPE abap_bool,
+             predicate_uses TYPE ty_uses, context_issues TYPE string_table, source_issues TYPE string_table, plan_basis TYPE string,
              notes TYPE string_table,
            END OF ty_result.
     METHODS execute IMPORTING input TYPE ty_input RETURNING VALUE(result) TYPE ty_result.
@@ -103,6 +111,7 @@ CLASS zcl_ai_sql_replay DEFINITION PUBLIC FINAL CREATE PUBLIC.
   PRIVATE SECTION.
     CLASS-METHODS observation_point IMPORTING name TYPE string RETURNING VALUE(label) TYPE string.
     METHODS describe_plan.
+    METHODS describe_driver.
     CONSTANTS max_driver TYPE i VALUE 8.
     CONSTANTS max_output TYPE i VALUE 20.
     CONSTANTS max_where TYPE i VALUE 24.
@@ -123,6 +132,12 @@ CLASS zcl_ai_sql_replay DEFINITION PUBLIC FINAL CREATE PUBLIC.
            END OF ty_atom,
            ty_atoms TYPE STANDARD TABLE OF ty_atom WITH EMPTY KEY,
            ty_data_rows TYPE STANDARD TABLE OF REF TO data WITH EMPTY KEY,
+           BEGIN OF ty_read_key,
+             matnr TYPE matnr, werks TYPE werks_d, lgort TYPE lgort_d, charg TYPE charg_d,
+           END OF ty_read_key,
+           BEGIN OF ty_prepared,
+             status TYPE string, source_index TYPE i, fields TYPE ty_read_key,
+           END OF ty_prepared,
            BEGIN OF ty_lookup,
              status TYPE string, rows TYPE ty_data_rows, truncated TYPE abap_bool,
            END OF ty_lookup,
@@ -131,6 +146,9 @@ CLASS zcl_ai_sql_replay DEFINITION PUBLIC FINAL CREATE PUBLIC.
              sign TYPE c LENGTH 1, option TYPE c LENGTH 2,
            END OF ty_range_data,
            ty_range_data_tab TYPE STANDARD TABLE OF ty_range_data WITH EMPTY KEY.
+    TYPES: BEGIN OF ty_site, line TYPE i, column TYPE i, END OF ty_site.
+    DATA sites TYPE STANDARD TABLE OF ty_site WITH EMPTY KEY.
+    METHODS describe_use IMPORTING atom TYPE ty_atom site TYPE ty_site is_join TYPE abap_bool.
     DATA words TYPE string_table.
     DATA pos TYPE i.
     DATA issue TYPE string.
@@ -160,12 +178,13 @@ CLASS zcl_ai_sql_replay DEFINITION PUBLIC FINAL CREATE PUBLIC.
     METHODS compare IMPORTING actual TYPE any expected TYPE any operation TYPE clike RETURNING VALUE(ok) TYPE abap_bool.
     METHODS hash IMPORTING value TYPE string RETURNING VALUE(digest) TYPE string.
     METHODS replay.
-    METHODS replay_join IMPORTING left TYPE REF TO data driver TYPE ty_values.
-    METHODS evaluate IMPORTING left TYPE REF TO data right TYPE REF TO data driver TYPE ty_values
+    METHODS replay_join IMPORTING left TYPE REF TO data driver TYPE ty_read_key.
+    METHODS evaluate IMPORTING left TYPE REF TO data right TYPE REF TO data driver TYPE ty_read_key
       RETURNING VALUE(matches) TYPE abap_bool.
-    METHODS evaluate_atom IMPORTING atom TYPE ty_atom left TYPE REF TO data right TYPE REF TO data driver TYPE ty_values
+    METHODS evaluate_atom IMPORTING atom TYPE ty_atom left TYPE REF TO data right TYPE REF TO data driver TYPE ty_read_key
       RETURNING VALUE(matches) TYPE abap_bool.
-    METHODS exact_read IMPORTING source_index TYPE i keys TYPE ty_values RETURNING VALUE(result) TYPE ty_lookup.
+    METHODS prepare_read IMPORTING source_index TYPE i keys TYPE ty_values RETURNING VALUE(result) TYPE ty_prepared.
+    METHODS exact_read IMPORTING prepared TYPE ty_prepared RETURNING VALUE(result) TYPE ty_lookup.
     METHODS value_at IMPORTING column TYPE ty_column left TYPE REF TO data right TYPE REF TO data
       RETURNING VALUE(ref) TYPE REF TO data.
     METHODS key_profile IMPORTING tab TYPE tabname RETURNING VALUE(keys) TYPE string_table.
@@ -183,6 +202,8 @@ CLASS zcl_ai_sql_replay DEFINITION PUBLIC FINAL CREATE PUBLIC.
       RETURNING VALUE(passed) TYPE abap_bool.
     METHODS add_row IMPORTING left TYPE REF TO data right TYPE REF TO data.
     METHODS trace_flow IMPORTING root TYPE zcl_ai_repository=>ty_object_info end_line TYPE i.
+    METHODS valid_utc IMPORTING value TYPE string RETURNING VALUE(ok) TYPE abap_bool.
+    METHODS validate_observation.
     METHODS compare_observed.
     METHODS simulate.
     METHODS sum_rows IMPORTING rule TYPE ty_rule CHANGING rows TYPE ty_rows.
@@ -195,6 +216,44 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
     IF mode IS INITIAL. mode = 'PLAN'. ENDIF.
   ENDMETHOD.
 
+  METHOD describe_driver.
+    " 只核对活动谓词要求的右侧分量名，不推断分支、值有效性或运行时行集。
+    answer-plan_basis = '仅静态结构，未核取数准入，绑定及来源未经现场核实。FAE 不另传 sample_key。外层守卫、实际运行及驱动全集均未知。'.
+    IF request-sample_key IS NOT INITIAL. APPEND '已另传 sample_key，输入冲突。' TO answer-driver_issues. ENDIF.
+    LOOP AT where_atoms INTO DATA(atom) WHERE kind = 'DRIVER'.
+      IF NOT line_exists( answer-driver_components[ table_line = atom-right ] ).
+        APPEND atom-right TO answer-driver_components.
+      ENDIF.
+    ENDLOOP.
+    IF answer-driver_components IS INITIAL. answer-driver_coverage = 'UNKNOWN'. RETURN. ENDIF.
+    IF request-driver_rows IS INITIAL. answer-driver_coverage = 'NO_ROWS'. RETURN. ENDIF.
+    answer-driver_coverage = 'NAMES_PRESENT'.
+    LOOP AT request-driver_rows ASSIGNING FIELD-SYMBOL(<row>).
+      DATA(idx) = sy-tabix.
+      IF lines( <row>-cells ) > 16.
+        APPEND |第{ idx }行超过16项，未核分量。| TO answer-driver_issues.
+        answer-driver_coverage = 'NOT_CONFIRMED'. CONTINUE.
+      ENDIF.
+      DATA names TYPE string_table.
+      CLEAR names.
+      LOOP AT <row>-cells ASSIGNING FIELD-SYMBOL(<cell>).
+        APPEND to_upper( condense( <cell>-name ) ) TO names.
+      ENDLOOP.
+      DATA gaps TYPE string_table.
+      CLEAR gaps.
+      LOOP AT answer-driver_components INTO DATA(required).
+        DATA(hits) = 0.
+        LOOP AT names TRANSPORTING NO FIELDS WHERE table_line = required. ADD 1 TO hits. ENDLOOP.
+        IF hits = 0. APPEND |缺 { required }| TO gaps.
+        ELSEIF hits > 1. APPEND |重复 { required }| TO gaps. ENDIF.
+      ENDLOOP.
+      IF gaps IS NOT INITIAL.
+        APPEND |第{ idx }行{ concat_lines_of( table = gaps sep = `、` ) }| TO answer-driver_issues.
+        answer-driver_coverage = 'NOT_CONFIRMED'.
+      ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+
   METHOD describe_plan.
     " 解析成功才有完整结构。PLAN / TRACE 不验证实际绑定，未知驱动不作空表处理。
     answer-plan_complete = abap_true.
@@ -202,6 +261,7 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
     IF answer-driver_name IS NOT INITIAL.
       answer-driver_state = COND #( WHEN request-driver_rows IS NOT INITIAL THEN 'ROWS_PROVIDED'
         WHEN request-driver_supplied = abap_true THEN 'EXPLICIT_EMPTY' ELSE 'NOT_PROVIDED' ).
+      IF request-mode = 'PLAN' OR request-mode = 'TRACE'. describe_driver( ). ENDIF.
     ENDIF.
     " 只使用本条语句已加载的 DDIC。保留来源、别名和谓词关系，避免按裸字段名联想另一张表。
     DATA atoms TYPE ty_atoms.
@@ -283,7 +343,7 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
       WHEN 'XCHAR_BEFORE'. label = 'XCHAR 判断前'.
       WHEN 'XCHAR_RESULT'. label = 'XCHAR 分支的处理结果'.
       WHEN 'XCHAR_VALUE'. label = '同一次运行的 L_XCHAR 实际值'.
-      WHEN 'OUTPUT'. label = '输出内表结果'.
+      WHEN 'OUTPUT'. label = '输出内表记录点'.
     ENDCASE.
   ENDMETHOD.
 
@@ -317,7 +377,7 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
         text = text && '请在这两个观测点之间补取同一行的逐阶段处理记录。'.
       ENDIF.
     ENDIF.
-    summary = text.
+    summary = text && '结论限所提供的同次记录，内表追加点不能证明最终清单内容。'.
     LOOP AT result-normalized_sample_key INTO DATA(key).
       APPEND |{ key-name }={ key-value }| TO details.
     ENDLOOP.
@@ -374,7 +434,7 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD execute.
-    CLEAR: words, pos, issue, sources, columns, where_atoms, join_atoms,
+    CLEAR: words, sites, pos, issue, sources, columns, where_atoms, join_atoms,
            answer, wildcard, fingerprint_rows, stock_source.
     request = input.
     request-mode = effective_mode( request-mode ).
@@ -425,6 +485,7 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
         IF context-root-owner_type = 'PROG' AND context-root-owner_name IS NOT INITIAL.
           answer-program = context-root-owner_name.
         ENDIF.
+        answer-source_issues = context-issues.
         answer-status = context-status.
         answer-message = context-message.
         IF context-status <> 'OK' OR context-detail-source_text IS INITIAL.
@@ -441,7 +502,22 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
           answer-status = 'SOURCE_FINGERPRINT_UNAVAILABLE'.
           result = answer. RETURN.
         ENDIF.
+        answer-context_issues = context-detail-issues.
+        IF request-mode = 'PLAN' OR request-mode = 'TRACE'.
+          answer-plan_basis = '仅描述语句结构，未核取数准入。样例键仅限定样例，屏幕输入不等于派生后的宿主值。'
+            && '传入绑定及来源声明未经现场核实，驱动行不保证完整。'.
+        ENDIF.
         parse( context-detail-source_text ).
+        " 字典覆盖缺口可由本次独立的活动字典和逐列解析补证，不能静默越过未支持的语法。
+        LOOP AT answer-context_issues INTO DATA(gap).
+          IF issue IS NOT INITIAL. EXIT. ENDIF.
+          CASE gap.
+            WHEN 'DDIC_SOURCE_UNVERIFIED' OR 'FIELD_UNRESOLVED'.
+              CONTINUE.
+            WHEN OTHERS.
+              issue = |Unresolved SELECT context: { gap }.|.
+          ENDCASE.
+        ENDLOOP.
         IF issue IS NOT INITIAL.
           answer-status = 'UNSUPPORTED_SQL'.
           answer-message = issue.
@@ -511,14 +587,26 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
           ENDIF.
         ENDIF.
       CATCH cx_root.
-        CLEAR: answer-rows, answer-conditions, answer-stock_stages, answer-first_stock_loss, answer-stock_outcome,
-          answer-stock_quantity, answer-stock_unit, answer-stock_path, answer-observed_from, answer-observed_to, answer-observed_action_line,
-          answer-observed_missing, answer-observed_source.
+        CLEAR: answer-rows, answer-conditions.
         answer-status = 'DIAGNOSTIC_ERROR'.
         answer-message = '复演未完成，无法确认数据结果。'.
     ENDTRY.
     IF answer-status = 'INVALID_BINDING'. answer-binding_state = 'INVALID'. ENDIF.
-    IF answer-status <> 'OK'. CLEAR answer-followup_mode. ENDIF.
+    IF answer-status <> 'OK'.
+      CLEAR answer-followup_mode.
+      IF request-mode = 'REPLAY' OR request-mode = 'COMPARE' OR request-mode = 'STOCK_FLOW'.
+        " 失败不能带入局部结果或未成立的业务判断。保留已发生的读取次数、指纹和输入诊断。
+        CLEAR: answer-outcome, answer-rows, answer-conditions, answer-source_matches, answer-duplicate_rows,
+          answer-truncated, answer-conditions_truncated, answer-notes, answer-before_rows, answer-after_rows,
+          answer-observed_rows, answer-delta_rows, answer-quantity_field, answer-observed_quantity,
+          answer-current_quantity, answer-delta_quantity, answer-first_reported_row_change, answer-first_reported_qty_change,
+          answer-reported_events, answer-observed_from, answer-observed_to, answer-observed_action_line,
+          answer-observed_missing, answer-observed_source, answer-observed_run_id, answer-observed_origin,
+          answer-observed_captured_utc, answer-stock_outcome, answer-stock_stages, answer-first_stock_loss,
+          answer-stock_quantity, answer-stock_unit, answer-stock_path.
+        answer-evidence_kind = COND #( WHEN answer-plan_complete = abap_true THEN 'STATIC_SOURCE' ELSE '' ).
+      ENDIF.
+    ENDIF.
     result = answer.
   ENDMETHOD.
 
@@ -563,16 +651,24 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
       issue = 'Only one short, static SELECT statement is eligible.'. RETURN.
     ENDIF.
     LOOP AT tokens INTO DATA(token).
+      " SCAN 相对于语句片段，只有首行需要加回语句起始列偏移。
+      DATA(site) = VALUE ty_site( line = answer-line + token-row - 1 column = token-col + 1 ).
+      IF token-row = 1. site-column = site-column + answer-column - 1. ENDIF.
       DATA(word) = token-str.
       IF word CP '''*'.
-        APPEND word TO words.
+        APPEND word TO words. APPEND site TO sites.
       ELSE.
         REPLACE ALL OCCURRENCES OF '(' IN word WITH ' ( '.
         REPLACE ALL OCCURRENCES OF ')' IN word WITH ' ) '.
         REPLACE ALL OCCURRENCES OF ',' IN word WITH ' , '.
         DATA(parts) = VALUE string_table( ).
         SPLIT condense( word ) AT space INTO TABLE parts.
+        DATA(offset) = 0.
         LOOP AT parts INTO DATA(part) WHERE table_line IS NOT INITIAL.
+          FIND FIRST OCCURRENCE OF part IN SECTION OFFSET offset OF token-str MATCH OFFSET DATA(at_col).
+          IF sy-subrc <> 0. issue = 'Unresolved SQL token position.'. RETURN. ENDIF.
+          APPEND VALUE #( line = site-line column = site-column + at_col ) TO sites.
+          offset = at_col + strlen( part ).
           APPEND to_upper( part ) TO words.
         ENDLOOP.
       ENDIF.
@@ -721,7 +817,9 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
   METHOD parse_predicates.
     DATA(group) = 1.
     WHILE issue IS INITIAL.
-      DATA(has_or) = boolc( peek( ) = '(' AND is_join = abap_false ).
+      " 组内允许 OR。无括号时只接受独立的纯 OR，避免改变 AND/OR 优先级。
+      DATA: has_or TYPE abap_bool, flat_or TYPE abap_bool.
+      has_or = boolc( peek( ) = '(' AND is_join = abap_false ).
       IF has_or = abap_true AND answer-driver_name IS NOT INITIAL.
         issue = 'Boolean groups in a FOR ALL ENTRIES predicate are outside the bounded replay grammar.'.
         RETURN.
@@ -732,11 +830,18 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
         IF issue IS NOT INITIAL. RETURN. ENDIF.
         APPEND atom TO atoms.
         IF lines( atoms ) > max_where. issue = 'Too many SQL predicates.'. RETURN. ENDIF.
-        IF has_or = abap_false OR peek( ) <> 'OR'. EXIT. ENDIF.
+        IF peek( ) <> 'OR'. EXIT. ENDIF.
+        IF has_or = abap_false.
+          IF is_join = abap_true OR group <> 1 OR answer-driver_name IS NOT INITIAL.
+            issue = 'Unsupported OR outside an explicit WHERE group.'. RETURN.
+          ENDIF.
+          flat_or = abap_true.
+        ENDIF.
         take( ).
       ENDWHILE.
       IF has_or = abap_true. require( ')' ). ENDIF.
       IF peek( ) <> 'AND'. EXIT. ENDIF.
+      IF flat_or = abap_true. issue = 'Mixed AND/OR without explicit grouping.'. RETURN. ENDIF.
       take( ).
       ADD 1 TO group.
     ENDWHILE.
@@ -754,6 +859,7 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
       WHEN 'GT'. atom-operator = '>'.
       WHEN 'GE'. atom-operator = '>='.
     ENDCASE.
+    DATA(rhs_index) = pos.
     DATA(rhs) = take( ).
     IF atom-left-source_index = 0 OR rhs IS INITIAL.
       issue = 'SQL predicate field or operand cannot be resolved.'. RETURN.
@@ -792,10 +898,59 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
       REPLACE REGEX '^@' IN atom-right WITH ''.
       FIND REGEX '^[A-Z][A-Z0-9_]{0,29}(-[A-Z][A-Z0-9_]{0,29})?$' IN atom-right.
       IF sy-subrc <> 0. issue = 'Unsupported SQL host operand.'. RETURN. ENDIF.
-      IF NOT line_exists( answer-required_bindings[ table_line = atom-right ] ).
+      " 旧式裸名在任何来源中有同名列时，单凭词法不能确认为宿主。显式宿主和结构分量不受此限制。
+      IF rhs(1) <> '@' AND rhs NS '-'.
+        LOOP AT sources ASSIGNING FIELD-SYMBOL(<origin>).
+          IF line_exists( <origin>-fields[ fieldname = atom-right ] ).
+            atom-kind = 'AMBIGUOUS'.
+            issue = |Ambiguous column or host { rhs } at { sites[ rhs_index ]-line }:{ sites[ rhs_index ]-column }.|.
+            EXIT.
+          ENDIF.
+        ENDLOOP.
+      ENDIF.
+      IF issue IS INITIAL AND NOT line_exists( answer-required_bindings[ table_line = atom-right ] ).
         APPEND atom-right TO answer-required_bindings.
       ENDIF.
     ENDIF.
+    describe_use( atom = atom site = sites[ rhs_index ] is_join = is_join ).
+  ENDMETHOD.
+
+  METHOD describe_use.
+    " 按谓词右值的物理使用点记录，不按宿主名去重，也不占用字段释义的限额。
+    CHECK request-mode = 'PLAN' OR request-mode = 'TRACE'.
+    ASSIGN sources[ atom-left-source_index ] TO FIELD-SYMBOL(<src>).
+    ASSIGN <src>-fields[ fieldname = atom-left-field ] TO FIELD-SYMBOL(<dd>).
+    DATA(item) = VALUE ty_use( clause = COND #( WHEN is_join = abap_true THEN 'ON' ELSE 'WHERE' )
+      group_no = atom-group_no line = site-line column = site-column source_table = <src>-name
+      source_alias = <src>-alias field_name = atom-left-field operator = atom-operator
+      ddic_type = |{ <dd>-rollname } { <dd>-datatype }({ CONV i( <dd>-leng ) },{ CONV i( <dd>-decimals ) })|
+      value_kind = atom-kind operand = atom-right ).
+    CASE atom-kind.
+      WHEN 'FIELD'.
+        item-operand = |{ sources[ atom-reference-source_index ]-alias }~{ atom-reference-field }|.
+      WHEN 'DRIVER'.
+        item-operand = |{ answer-driver_name }-{ atom-right }|.
+      WHEN 'SCALAR' OR 'RANGE'.
+        " PLAN 不校验值，也不接受模型自行声明的运行现场身份。
+        item-input_state = 'NOT_SUPPLIED'.
+        LOOP AT request-sql_bindings ASSIGNING FIELD-SYMBOL(<input>).
+          CHECK to_upper( condense( <input>-name ) ) = atom-right.
+          IF item-input_state <> 'NOT_SUPPLIED' OR ( <input>-empty_range_supplied = abap_true
+            AND ( atom-kind <> 'RANGE' OR <input>-ranges IS NOT INITIAL ) ).
+            item-input_state = 'CONFLICT'. EXIT.
+          ENDIF.
+          item-input_state = COND #( WHEN <input>-empty_range_supplied = abap_true THEN 'EMPTY_CLAIM'
+            WHEN <input>-ranges IS INITIAL THEN 'NO_VALUES' ELSE 'UNVERIFIED' ).
+        ENDLOOP.
+        IF item-input_state = 'NOT_SUPPLIED'.
+          LOOP AT request-screen_inputs ASSIGNING FIELD-SYMBOL(<screen>).
+            IF to_upper( condense( <screen>-name ) ) = atom-right.
+              item-input_state = 'SCREEN_ONLY'. EXIT.
+            ENDIF.
+          ENDLOOP.
+        ENDIF.
+    ENDCASE.
+    APPEND item TO answer-predicate_uses.
   ENDMETHOD.
 
   METHOD typed_value.
@@ -992,15 +1147,12 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
             matches = compare( actual = <actual> expected = <other> operation = atom-operator ).
           ENDIF.
         WHEN 'DRIVER'.
-          READ TABLE driver INTO DATA(cell) WITH KEY name = atom-right.
+          " 右侧分量已逐行映射到左侧键并按其字典类型转换，求值不再读取原始输入。
+          ASSIGN COMPONENT atom-left-field OF STRUCTURE driver TO <other>.
           IF sy-subrc <> 0.
-            issue = |Missing driver field { atom-right }.|.
+            issue = |Missing prepared key { atom-left-field }.|.
           ELSE.
-            other = typed_value( column = atom-left value = cell-value format = cell-format ).
-            IF other IS BOUND.
-              ASSIGN other->* TO <other>.
-              matches = compare( actual = <actual> expected = <other> operation = atom-operator ).
-            ENDIF.
+            matches = compare( actual = <actual> expected = <other> operation = atom-operator ).
           ENDIF.
         WHEN 'RANGE' OR 'LITERAL' OR 'SCALAR'.
           DATA(entries) = bound_values( atom ).
@@ -1082,7 +1234,7 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
     LOOP AT sources INTO DATA(source).
       IF key_profile( source-name ) IS INITIAL OR table_visible( source-name ) = abap_false. RETURN. ENDIF.
     ENDLOOP.
-    IF request-mode = 'STOCK_FLOW' OR line_exists( request-observations[ scope = stock_observation_scope ] ).
+    IF request-mode = 'STOCK_FLOW' OR request-mode = 'COMPARE'.
       stock_source = active_source.
     ENDIF.
     ok = abap_true.
@@ -1298,6 +1450,7 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
     DATA xchar TYPE marc-xchar.
     DATA matkl TYPE mara-matkl.
     DATA mtart TYPE mara-mtart.
+    answer-lookups = 1.
     SELECT SINGLE s~labst p~matnr p~xchar m~matnr m~matkl m~mtart m~meins
       INTO (stock-labst,marc_material,xchar,mara_material,matkl,mtart,answer-stock_unit)
       FROM mard AS s LEFT OUTER JOIN marc AS p ON p~matnr = s~matnr AND p~werks = s~werks
@@ -1305,7 +1458,6 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
       WHERE s~matnr = stock-matnr AND s~werks = stock-werks AND s~lgort = stock-lgort.
     DATA found TYPE abap_bool.
     found = boolc( sy-subrc = 0 ).
-    answer-lookups = 1.
     answer-evidence_kind = 'CURRENT_READ_ONLY_SAMPLE'.
     IF found = abap_false.
       answer-outcome = 'KEY_NOT_FOUND'.
@@ -1478,7 +1630,9 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
     answer-stock_outcome = 'RETAINED_IN_OUTPUT'.
   ENDMETHOD.
 
-  METHOD exact_read.
+  METHOD prepare_read.
+    " 仅处理键、类型和授权，不访问业务数据。准备结果只在本次调用内传递。
+    result-source_index = source_index.
     DATA(source) = sources[ source_index ].
     DATA(profile) = key_profile( source-name ).
     result-status = 'INVALID_SAMPLE'.
@@ -1486,7 +1640,6 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
       issue = 'Provide exactly the DDIC sample keys listed in required_keys.'.
       RETURN.
     ENDIF.
-    DATA: material TYPE matnr, plant TYPE werks_d, storage TYPE lgort_d, batch TYPE charg_d.
     LOOP AT profile INTO DATA(name).
       READ TABLE keys INTO DATA(cell) WITH KEY name = name.
       IF sy-subrc <> 0.
@@ -1500,17 +1653,25 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
       IF source_index = 1 AND answer-driver_name IS INITIAL.
         APPEND VALUE #( name = name value = CONV string( <key> ) format = 'INTERNAL' ) TO answer-normalized_sample_key.
       ENDIF.
-      CASE name.
-        WHEN 'MATNR'. material = <key>.
-        WHEN 'WERKS'. plant = <key>.
-        WHEN 'LGORT'. storage = <key>.
-        WHEN 'CHARG'. batch = <key>.
-      ENDCASE.
+      ASSIGN COMPONENT name OF STRUCTURE result-fields TO FIELD-SYMBOL(<field>).
+      IF sy-subrc <> 0. RETURN. ENDIF.
+      <field> = <key>.
     ENDLOOP.
-    IF plant IS INITIAL OR material IS INITIAL. RETURN. ENDIF.
+    DATA(plant) = result-fields-werks.
+    IF plant IS INITIAL OR result-fields-matnr IS INITIAL. RETURN. ENDIF.
     AUTHORITY-CHECK OBJECT 'ZMM0' ID 'WERKS' FIELD plant.
     IF sy-subrc <> 0. result-status = 'AUTHORIZATION_DENIED'. RETURN. ENDIF.
+    result-status = 'OK'.
+  ENDMETHOD.
 
+  METHOD exact_read.
+    IF prepared-status <> 'OK'. result-status = 'INVALID_SAMPLE'. RETURN. ENDIF.
+    DATA(source) = sources[ prepared-source_index ].
+    DATA(profile) = key_profile( source-name ).
+    DATA(material) = prepared-fields-matnr.
+    DATA(plant) = prepared-fields-werks.
+    DATA(storage) = prepared-fields-lgort.
+    DATA(batch) = prepared-fields-charg.
     DATA(limit) = request-max_rows.
     IF limit = 0. limit = 5. ENDIF.
     limit = limit + 1.
@@ -1587,6 +1748,11 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
         <cell>-format = to_upper( condense( <cell>-format ) ).
       ENDLOOP.
       SORT <driver>-cells BY name.
+      DATA(cell_total) = lines( <driver>-cells ).
+      DELETE ADJACENT DUPLICATES FROM <driver>-cells COMPARING name.
+      IF lines( <driver>-cells ) <> cell_total.
+        answer-status = 'INVALID_DRIVER'. answer-message = 'Duplicate driver component.'. RETURN.
+      ENDIF.
     ENDLOOP.
     answer-sample_key = request-sample_key.
     DATA: BEGIN OF binding_snapshot,
@@ -1615,33 +1781,43 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
     IF wildcard = abap_true.
       APPEND '原投影含星号。按完整记录去重，展示字段限于业务键。' TO answer-notes.
     ENDIF.
-    answer-outcome = 'KEY_NOT_FOUND'.
+    " 整批先完成分量映射、类型转换和权限检查。任何一行不成立都不能进入读取循环。
+    DATA batch TYPE STANDARD TABLE OF ty_prepared WITH EMPTY KEY.
     LOOP AT driver_rows INTO DATA(driver).
       DATA(keys) = request-sample_key.
       IF answer-driver_name IS NOT INITIAL.
         CLEAR keys.
-        LOOP AT answer-required_keys INTO DATA(key_name).
-          CLEAR issue.
-          DATA(match_count) = 0.
-          LOOP AT where_atoms INTO DATA(atom) WHERE kind = 'DRIVER'.
-            IF atom-left-field <> key_name OR atom-group_no <= 0. CONTINUE. ENDIF.
-            ADD 1 TO match_count.
-            DATA(cell_count) = 0.
-            LOOP AT driver-cells INTO DATA(driver_cell) WHERE name = atom-right.
-              ADD 1 TO cell_count.
-              APPEND VALUE #( name = key_name value = driver_cell-value format = driver_cell-format ) TO keys.
-            ENDLOOP.
-            IF cell_count <> 1. match_count = 99. ENDIF.
-          ENDLOOP.
-          IF match_count <> 1.
-            answer-status = 'INVALID_DRIVER'.
-            answer-message = |Driver must supply one equality for sample key { key_name }.|.
-            CLEAR: answer-rows, answer-conditions.
-            RETURN.
+        LOOP AT where_atoms INTO DATA(atom) WHERE kind = 'DRIVER'.
+          IF atom-left-source_index <> 1 OR atom-group_no <= 0 OR atom-operator <> '='
+              OR NOT line_exists( answer-required_keys[ table_line = atom-left-field ] )
+              OR line_exists( keys[ name = atom-left-field ] ).
+            answer-status = 'INVALID_DRIVER'. answer-message = 'Invalid driver key mapping.'. RETURN.
           ENDIF.
+          READ TABLE driver-cells INTO DATA(driver_cell) WITH KEY name = atom-right.
+          IF sy-subrc <> 0.
+            answer-status = 'INVALID_DRIVER'. answer-message = |Missing driver field { atom-right }.|. RETURN.
+          ENDIF.
+          driver_cell-name = atom-left-field.
+          APPEND driver_cell TO keys.
         ENDLOOP.
+        IF lines( keys ) <> lines( answer-required_keys ).
+          answer-status = 'INVALID_DRIVER'. answer-message = 'Incomplete driver key mapping.'. RETURN.
+        ENDIF.
       ENDIF.
-      DATA(left_found) = exact_read( source_index = 1 keys = keys ).
+      DATA(prepared) = prepare_read( source_index = 1 keys = keys ).
+      IF prepared-status <> 'OK'.
+        answer-status = prepared-status. answer-message = issue. RETURN.
+      ENDIF.
+      APPEND prepared TO batch.
+    ENDLOOP.
+
+    " 可由观测自身、活动投影和绑定指纹核实的前提须在首次样例读取前成立。
+    IF request-mode = 'COMPARE'.
+      validate_observation( ).
+      IF answer-status <> 'OK'. RETURN. ENDIF.
+    ENDIF.
+    LOOP AT batch INTO prepared.
+      DATA(left_found) = exact_read( prepared ).
       IF left_found-status <> 'OK'.
         answer-status = left_found-status.
         answer-message = issue.
@@ -1652,8 +1828,8 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
       answer-source_matches = answer-source_matches + lines( left_found-rows ).
       LOOP AT left_found-rows INTO DATA(left).
         IF answer-join_kind IS NOT INITIAL.
-          replay_join( left = left driver = driver-cells ).
-        ELSEIF evaluate( left = left right = VALUE #( ) driver = driver-cells ) = abap_true.
+          replay_join( left = left driver = prepared-fields ).
+        ELSEIF evaluate( left = left right = VALUE #( ) driver = prepared-fields ) = abap_true.
           add_row( left = left right = VALUE #( ) ).
         ELSEIF answer-rows IS INITIAL.
           answer-outcome = 'WHERE_MISMATCH'.
@@ -1667,7 +1843,11 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
         ENDIF.
       ENDLOOP.
     ENDLOOP.
-    IF answer-rows IS NOT INITIAL. answer-outcome = 'MATCH'. ENDIF.
+    IF answer-rows IS NOT INITIAL.
+      answer-outcome = 'MATCH'.
+    ELSEIF answer-lookups > 0 AND answer-source_matches = 0 AND answer-truncated IS INITIAL.
+      answer-outcome = 'KEY_NOT_FOUND'.
+    ENDIF.
     IF answer-truncated = abap_true.
       APPEND '结果存在截断，已展示数量为下界，不能用未见记录证明不存在。' TO answer-notes.
       IF answer-rows IS INITIAL. answer-outcome = 'INCONCLUSIVE_TRUNCATED'. ENDIF.
@@ -1708,7 +1888,11 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
         RETURN.
       ENDIF.
     ENDLOOP.
-    DATA(right_found) = exact_read( source_index = 2 keys = keys ).
+    DATA(prepared) = prepare_read( source_index = 2 keys = keys ).
+    IF prepared-status <> 'OK'.
+      answer-status = prepared-status. answer-message = issue. RETURN.
+    ENDIF.
+    DATA(right_found) = exact_read( prepared ).
     IF right_found-status <> 'OK'.
       answer-status = right_found-status. answer-message = issue. RETURN.
     ENDIF.
@@ -1852,17 +2036,11 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
     answer-message = '现场记录需带同一运行编号、UTC 时间、来源及按顺序记录的单行检查点。'.
     FIND REGEX '^[A-Za-z0-9_/-]{1,80}$' IN observation-run_id.
     CHECK sy-subrc = 0.
-    FIND REGEX '^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]Z$' IN observation-captured_utc.
-    CHECK sy-subrc = 0 AND ( observation-origin = 'FIELD_CAPTURE' OR observation-origin = 'CONTROLLED_REPRODUCTION' )
+    CHECK valid_utc( observation-captured_utc ) = abap_true
+      AND ( observation-truncated = abap_true OR observation-truncated = abap_false )
+      AND ( observation-origin = 'FIELD_CAPTURE' OR observation-origin = 'CONTROLLED_REPRODUCTION' )
       AND observation-row_count >= 0 AND observation-row_count <= 1 AND lines( observation-events ) <= 4
       AND observation-events IS NOT INITIAL AND observation-quantity_field = 'MENGE'.
-    DATA day TYPE d.
-    DATA captures TYPE string.
-    captures = observation-captured_utc(10).
-    REPLACE ALL OCCURRENCES OF '-' IN captures WITH ''.
-    day = captures.
-    CALL FUNCTION 'DATE_CHECK_PLAUSIBILITY' EXPORTING date = day EXCEPTIONS OTHERS = 1.
-    CHECK sy-subrc = 0.
     TYPES: BEGIN OF ty_marker, name TYPE string, line TYPE i, END OF ty_marker.
     DATA checkpoints TYPE STANDARD TABLE OF ty_marker WITH EMPTY KEY.
     checkpoints = VALUE #( ( name = 'SELECT_RESULT' line = 908 ) ( name = 'XCHAR_BEFORE' line = 1646 )
@@ -1939,7 +2117,21 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
     ENDIF.
   ENDMETHOD.
 
-  METHOD compare_observed.
+  METHOD valid_utc.
+    " 输入契约只接收秒精度的 UTC。先查日历，再以本次 SAP 查证时刻为上界。
+    CHECK strlen( value ) = 20.
+    FIND REGEX '^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]Z$' IN value.
+    CHECK sy-subrc = 0.
+    DATA day TYPE d.
+    day = value(4) && value+5(2) && value+8(2).
+    CALL FUNCTION 'DATE_CHECK_PLAUSIBILITY' EXPORTING date = day EXCEPTIONS OTHERS = 1.
+    CHECK sy-subrc = 0.
+    DATA stamp TYPE timestamp.
+    stamp = day && value+11(2) && value+14(2) && value+17(2).
+    IF stamp <= answer-checked_at. ok = abap_true. ENDIF.
+  ENDMETHOD.
+
+  METHOD validate_observation.
     DATA(observation) = request-observations[ 1 ].
     IF observation-run_id IS INITIAL OR observation-captured_utc IS INITIAL
        OR observation-system_id <> sy-sysid OR observation-client <> sy-mandt OR observation-actor <> sy-uname
@@ -1949,11 +2141,13 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
       answer-message = '观测需有运行标识、时间，与当前系统、客户端、用户、活动 SQL 指纹及样例绑定指纹一致。'.
       RETURN.
     ENDIF.
-    FIND REGEX '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' IN observation-captured_utc.
-    IF sy-subrc <> 0 OR strlen( observation-run_id ) > 120.
-      answer-status = 'INVALID_OBSERVATION'. RETURN.
+    IF valid_utc( observation-captured_utc ) = abap_false OR strlen( observation-run_id ) > 120
+       OR condense( observation-run_id ) = '' OR lines( observation-events ) > 20
+       OR ( observation-truncated <> abap_true AND observation-truncated <> abap_false ).
+      answer-status = 'INVALID_OBSERVATION'.
+      answer-message = '请核查运行标识、实际 UTC 观测时间、截断标记及事件数量。'.
+      RETURN.
     ENDIF.
-    IF lines( observation-events ) > 20. answer-status = 'INVALID_OBSERVATION'. RETURN. ENDIF.
     DATA(event_line) = 0.
     DATA(observed_quantity) = CONV string( '' ).
     DATA(previous) = VALUE ty_runtime_event( ).
@@ -1961,13 +2155,12 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
     DATA(first_row_from) = VALUE ty_runtime_event( ).
     DATA(first_qty_change) = VALUE ty_runtime_event( ).
     DATA(first_qty_from) = VALUE ty_runtime_event( ).
-    DATA active_source TYPE string_table.
-    IF observation-events IS NOT INITIAL.
-      READ REPORT 'ZMMR020N' INTO active_source STATE 'A'.
-      IF sy-subrc <> 0. answer-status = 'SOURCE_UNAVAILABLE'. RETURN. ENDIF.
-    ENDIF.
     LOOP AT observation-events INTO DATA(event).
-      IF event-physical_line <= 0 OR event-physical_line > lines( active_source ) OR event-row_count < 0
+      IF event-run_id IS NOT INITIAL AND event-run_id <> observation-run_id.
+        answer-status = 'OBSERVATION_CONTEXT_MISMATCH'. RETURN.
+      ENDIF.
+      IF previous-event = 'OUTPUT' OR event-physical_line <= 0 OR event-physical_line > lines( stock_source )
+          OR event-row_count < 0 OR event-stock_presence IS NOT INITIAL OR event-stock_value IS NOT INITIAL
           OR ( event-quantity IS NOT INITIAL AND is_decimal( event-quantity ) = abap_false ).
         answer-status = 'INVALID_OBSERVATION'. RETURN.
       ENDIF.
@@ -1995,13 +2188,21 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
       ENDIF.
       previous = event.
     ENDLOOP.
-    answer-reported_events = observation-events.
-    answer-observed_rows = observation-row_count.
-    answer-evidence_kind = 'SUPPLIED_OBSERVATION_COMPARISON'.
-    APPEND |历史观测 { observation-run_id }（{ observation-captured_utc }）来自调用者。这里只比较录入的一个观测与当前重查。| TO answer-notes.
-    IF observation-truncated = abap_true OR answer-truncated = abap_true.
-      answer-outcome = 'INCONCLUSIVE_TRUNCATED'.
-      RETURN.
+    IF observation-quantity_field IS NOT INITIAL.
+      DATA(quantity_field) = to_upper( observation-quantity_field ).
+      IF event_line = 0 OR observation-row_count <> 1 OR is_decimal( observed_quantity ) = abap_false.
+        answer-status = 'INVALID_OBSERVATION'.
+        answer-message = '数量比较需要唯一匹配行和 SELECT_RESULT 事件中的十进制观测值。'.
+        RETURN.
+      ENDIF.
+      READ TABLE columns INTO DATA(quantity_column) WITH KEY output_name = quantity_field.
+      IF sy-subrc <> 0. answer-status = 'INVALID_OBSERVATION'. RETURN. ENDIF.
+      DATA(schema) = sources[ quantity_column-source_index ]-fields[ fieldname = quantity_column-field ].
+      IF schema-inttype NA 'PISB'.
+        answer-status = 'INVALID_OBSERVATION'.
+        answer-message = '数量字段需要是活动 DDIC 中的数值类型。'.
+        RETURN.
+      ENDIF.
     ENDIF.
     answer-first_reported_row_change = first_row_change.
     answer-first_reported_qty_change = first_qty_change.
@@ -2010,8 +2211,24 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
     ELSEIF first_qty_change IS NOT INITIAL.
       answer-observed_from = first_qty_from. answer-observed_to = first_qty_change.
     ENDIF.
+  ENDMETHOD.
+
+  METHOD compare_observed.
+    " 只有当前集合、截断和实际单元格依赖读取结果。历史观测本身不含完整行集。
+    DATA(observation) = request-observations[ 1 ].
+    answer-reported_events = observation-events.
+    answer-observed_rows = observation-row_count.
+    answer-evidence_kind = 'SUPPLIED_OBSERVATION_COMPARISON'.
+    answer-message = |调用者录入 { observation-row_count } 行，当前样例 { answer-after_rows } 行。未核实历史现场及完整行集。|.
+    APPEND |调用者观测 { observation-run_id }（{ observation-captured_utc }），与当前样例分属不同证据。| TO answer-notes.
+    IF observation-truncated = abap_true OR answer-truncated = abap_true.
+      CLEAR: answer-first_reported_row_change, answer-first_reported_qty_change, answer-observed_from, answer-observed_to.
+      answer-message = '调用者观测或当前样例截断，证据不足，不能判断完整结果是否一致。'.
+      answer-outcome = 'INCONCLUSIVE_TRUNCATED'.
+      RETURN.
+    ENDIF.
     IF answer-observed_to IS NOT INITIAL.
-      APPEND '旧式观测只提供差异区间，后一个观测位置是区间终点。确认确切动作需要按已登记的固定检查点采样。' TO answer-notes.
+      APPEND '录入事件仅指出变化区间，后一个检查点不能单独证明发生变化的原因。' TO answer-notes.
     ENDIF.
     answer-delta_rows = answer-after_rows - observation-row_count.
     IF answer-delta_rows <> 0.
@@ -2020,19 +2237,7 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
     answer-outcome = 'ROW_COUNT_MATCH'.
     IF observation-quantity_field IS INITIAL. RETURN. ENDIF.
     DATA(quantity_field) = to_upper( observation-quantity_field ).
-    IF event_line = 0 OR observation-row_count <> 1 OR is_decimal( observed_quantity ) = abap_false.
-      answer-status = 'INVALID_OBSERVATION'.
-      answer-message = '数量比较需要唯一匹配行和 SELECT_RESULT 事件中的十进制观测值。'.
-      RETURN.
-    ENDIF.
-    READ TABLE columns INTO DATA(quantity_column) WITH KEY output_name = quantity_field.
-    IF sy-subrc <> 0. answer-status = 'INVALID_OBSERVATION'. RETURN. ENDIF.
-    DATA(schema) = sources[ quantity_column-source_index ]-fields[ fieldname = quantity_column-field ].
-    IF schema-inttype NA 'PISB'.
-      answer-status = 'INVALID_OBSERVATION'.
-      answer-message = '数量字段需要是活动 DDIC 中的数值类型。'.
-      RETURN.
-    ENDIF.
+    DATA(observed_quantity) = observation-events[ 1 ]-quantity.
     DATA(row) = answer-rows[ 1 ].
     READ TABLE row-cells INTO DATA(cell) WITH KEY name = quantity_field.
     IF sy-subrc <> 0 OR cell-format <> 'INTERNAL' OR is_decimal( cell-value ) = abap_false.
@@ -2041,6 +2246,7 @@ CLASS zcl_ai_sql_replay IMPLEMENTATION.
       RETURN.
     ENDIF.
     DATA(delta) = CONV decfloat34( cell-value ) - CONV decfloat34( observed_quantity ).
+    answer-message = answer-message && | 仅比较 { quantity_field } 的内部数值 { observed_quantity } 与 { cell-value }，未核实单位或币种。|.
     answer-quantity_field = quantity_field.
     answer-observed_quantity = observed_quantity.
     answer-current_quantity = cell-value.

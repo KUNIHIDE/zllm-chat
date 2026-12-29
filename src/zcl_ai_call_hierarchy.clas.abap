@@ -69,6 +69,12 @@ CLASS zcl_ai_call_hierarchy DEFINITION PUBLIC FINAL CREATE PUBLIC.
              source TYPE seop_source_string, tokens TYPE ty_tokens, statements TYPE ty_statements,
              scopes TYPE ty_scopes, test_ranges TYPE ty_scopes, macro_ranges TYPE ty_scopes, sites TYPE ty_unit_sites, issues TYPE ty_issues,
            END OF ty_unit.
+    TYPES: BEGIN OF ty_window,
+             page TYPE zcl_ai_repository=>ty_read_result, doc TYPE ty_unit,
+             package_name TYPE string, master TYPE progname, first TYPE i, last TYPE i,
+           END OF ty_window.
+    CLASS-METHODS procedure_window IMPORTING kind TYPE string name TYPE string package_name TYPE string OPTIONAL
+      RETURNING VALUE(window) TYPE ty_window.
     " 一个实例服务于一次根对象分析，跨物理源码共用活动编译器和预算。
     METHODS scan_unit IMPORTING physical TYPE progname kind TYPE string master TYPE progname package_name TYPE string OPTIONAL
                                 lexical_only TYPE abap_bool DEFAULT abap_false
@@ -138,7 +144,7 @@ CLASS zcl_ai_call_hierarchy DEFINITION PUBLIC FINAL CREATE PUBLIC.
     METHODS local_target IMPORTING ctx TYPE ty_compiler full TYPE string RETURNING VALUE(node) TYPE ty_node.
     METHODS local_caller IMPORTING doc TYPE ty_source block TYPE ty_scope RETURNING VALUE(node) TYPE ty_node.
     METHODS procedure_root RETURNING VALUE(node) TYPE ty_node.
-    METHODS exact_form_sites IMPORTING input TYPE ty_input RETURNING VALUE(result) TYPE ty_result.
+    METHODS exact_unit_sites IMPORTING input TYPE ty_input RETURNING VALUE(result) TYPE ty_result.
     METHODS form_target IMPORTING ctx TYPE ty_compiler name TYPE string RETURNING VALUE(node) TYPE ty_node.
     METHODS local_root RETURNING VALUE(node) TYPE ty_node.
     METHODS incoming_form.
@@ -232,8 +238,9 @@ CLASS zcl_ai_call_hierarchy IMPLEMENTATION.
     CLEAR: graph, identities, sources, compilers, local_bindings, halted, current, binding_queries, source_lines,
            unit_master, unit_doc, unit_sites, unit_tests, unit_skipped, unit_site_count, unit_type_checks, unit_compiler, unit_compiler_ready,
            role_by_class, role_queue, role_next.
-    IF to_upper( condense( input-object_type ) ) = 'FORM' AND input-object_name CS '=>'.
-      result = exact_form_sites( input ). RETURN.
+    DATA(requested) = to_upper( condense( input-object_type ) ).
+    IF requested = 'UNIT_FUNC' OR requested = 'UNIT_METH' OR ( requested = 'FORM' AND input-object_name CS '=>' ).
+      result = exact_unit_sites( input ). RETURN.
     ENDIF.
     repo = NEW #( ). refs = NEW #( ). options = input.
     options-direction = to_upper( condense( input-direction ) ).
@@ -760,36 +767,46 @@ CLASS zcl_ai_call_hierarchy IMPLEMENTATION.
     INSERT VALUE #( full_name = full node = node ) INTO TABLE local_bindings.
   ENDMETHOD.
 
-  METHOD exact_form_sites.
-    " A qualified FORM is a physical window. Do not enter the compiler, target binding or graph expansion paths.
-    result-status = 'INVALID_INPUT'. result-direction = 'OUTGOING'.
-    result-message = 'Use FORM PHYSICAL=>NAME, OUTGOING depth 1, no host, package or line, and max_results 1..100.'.
-    DATA(limit) = COND i( WHEN input-max_results = 0 THEN 20 ELSE input-max_results ).
-    CHECK ( input-direction IS INITIAL OR to_upper( condense( input-direction ) ) = 'OUTGOING' )
-      AND input-depth BETWEEN 0 AND 1 AND limit BETWEEN 1 AND 100 AND input-source_line = 0
-      AND input-main_program IS INITIAL AND input-physical_include IS INITIAL AND input-package_name IS INITIAL.
-    DATA(name) = to_upper( condense( input-object_name ) ).
-    SPLIT name AT '=>' INTO TABLE DATA(parts).
-    CHECK lines( parts ) = 2 AND parts[ 1 ] IS NOT INITIAL AND parts[ 2 ] IS NOT INITIAL
-      AND name = parts[ 1 ] && '=>' && parts[ 2 ].
-    repo = NEW #( ).
-    DATA(page) = repo->read_object( iv_object_type = 'FORM' iv_object_name = name iv_max_lines = 2000 ).
-    IF page-success <> abap_true.
-      result-status = 'SOURCE_UNAVAILABLE'. result-message = page-message. RETURN.
+  METHOD procedure_window.
+    " 条件、调用点及数据流只使用同一次获准读取的过程文本，不从函数池或类池展开其他成员。
+    CHECK kind = 'FUNC' OR kind = 'METH'.
+    DATA(reader) = NEW zcl_ai_repository( ).
+    DATA(directory) = reader->get_object_info(
+      input = VALUE #( object_type = kind object_name = name package_name = package_name )
+      iv_include_transactions = abap_false iv_adt_lookup = abap_false ).
+    CHECK directory-status = 'OK' AND lines( directory-objects ) = 1 AND directory-search_limited IS INITIAL.
+    DATA(info) = directory-objects[ 1 ].
+    CHECK info-object_name = name AND info-object_type = kind AND info-source_status = 'READABLE'
+      AND info-source_target-object_name = name AND info-source_target-object_type = kind
+      AND info-physical_include IS NOT INITIAL AND ( package_name IS INITIAL OR info-package_name = package_name ).
+    DATA member TYPE string. DATA opener TYPE string. DATA host TYPE progname.
+    IF kind = 'FUNC'.
+      CHECK info-owner_type = 'FUGR'.
+      opener = 'FUNCTION'. member = name.
+      SELECT SINGLE pname FROM tfdir INTO host WHERE funcname = info-object_name.
+      CHECK sy-subrc = 0.
+    ELSE.
+      CHECK info-owner_type = 'CLAS'.
+      SPLIT name AT '=>' INTO DATA(cls) member.
+      CHECK cls = info-owner_name.
+      opener = 'METHOD'. host = cl_oo_classname_service=>get_classpool_name( CONV #( cls ) ).
     ENDIF.
-    result-status = 'INCOMPLETE_SOURCE'.
-    result-message = 'The requested FORM must fit in one complete, verified active source window. No call sites returned.'.
-    CHECK page-object_type = 'FORM' AND page-object_name = name AND page-physical_include = parts[ 1 ]
+    CHECK host IS NOT INITIAL AND zcl_ai_repository=>may_read_program( host ) = abap_true.
+    DATA physical TYPE progname.
+    SELECT SINGLE include FROM d010inc INTO physical WHERE master = host AND include = info-physical_include.
+    CHECK sy-subrc = 0 AND physical = info-physical_include.
+    DATA(page) = reader->read_object( iv_object_type = kind iv_object_name = name iv_max_lines = zcl_ai_repository=>gc_hard_max_lines ).
+    CHECK page-success = abap_true AND page-object_type = kind AND page-object_name = name
+      AND page-physical_include = physical AND page-include_name = physical AND page-source_sha256 IS NOT INITIAL
       AND page-range_complete = abap_true AND page-truncated IS INITIAL AND page-next_start_line = 0
-      AND page-start_line > 0 AND page-end_line <= page-total_lines AND page-returned_lines BETWEEN 1 AND 2000
-      AND page-physical_start_line = page-start_line AND page-physical_end_line = page-end_line
-      AND page-end_line - page-start_line + 1 = page-returned_lines AND page-source_sha256 IS NOT INITIAL.
-    DATA doc TYPE ty_source.
+      AND page-start_line = 1 AND page-end_line = page-total_lines AND page-returned_lines = page-total_lines
+      AND page-physical_start_line > 0 AND page-physical_end_line - page-physical_start_line + 1 = page-returned_lines.
+    " 只接受同一完整声明、终结语句与当前对象名。物理偏移单存，回读仍使用既有对象内行号。
+    DATA doc TYPE ty_unit.
     SPLIT page-source AT cl_abap_char_utilities=>newline INTO TABLE doc-source.
     CHECK lines( doc-source ) = page-returned_lines.
-    DATA(offset) = page-start_line - 1.
     LOOP AT doc-source ASSIGNING FIELD-SYMBOL(<row>).
-      DATA(prefix) = |{ offset + sy-tabix } \||.
+      DATA(prefix) = |{ sy-tabix } \||.
       DATA(len) = strlen( prefix ).
       IF strlen( <row> ) < len OR <row>(len) <> prefix. RETURN. ENDIF.
       <row> = <row>+len.
@@ -800,6 +817,87 @@ CLASS zcl_ai_call_hierarchy IMPLEMENTATION.
     ENDLOOP.
     SCAN ABAP-SOURCE doc-source TOKENS INTO doc-tokens STATEMENTS INTO doc-statements WITHOUT TRMAC.
     CHECK sy-subrc = 0 AND lines( doc-statements ) >= 2.
+    DATA(closer) = 'END' && opener.
+    LOOP AT doc-statements INTO DATA(st).
+      DATA(idx) = sy-tabix.
+      IF st-from < 1 OR st-to < st-from OR st-to > lines( doc-tokens ). RETURN. ENDIF.
+      DATA(head) = doc-tokens[ st-from ].
+      IF head-row < 1 OR st-trow < head-row OR st-trow > page-returned_lines. RETURN. ENDIF.
+      IF idx = 1.
+        IF head-str <> opener OR st-to <= st-from OR st-terminator <> '.' OR doc-tokens[ st-from + 1 ]-str <> member. RETURN. ENDIF.
+        DATA(first) = head-row.
+        DATA(start_col) = head-col.
+      ELSEIF idx = lines( doc-statements ).
+        IF head-str <> closer OR st-from <> st-to OR st-terminator <> '.'. RETURN. ENDIF.
+      ELSE.
+        CASE head-str.
+          WHEN 'FUNCTION' OR 'ENDFUNCTION' OR 'METHOD' OR 'ENDMETHOD' OR 'FORM' OR 'ENDFORM' OR 'MODULE' OR 'ENDMODULE'
+            OR 'DEFINE' OR 'END-OF-DEFINITION' OR 'INCLUDE' OR 'TEST-SEAM' OR 'TEST-INJECTION' OR 'EXEC'. RETURN.
+        ENDCASE.
+      ENDIF.
+    ENDLOOP.
+    DATA(offset) = page-physical_start_line - 1.
+    APPEND VALUE #( first = offset + first last = offset + st-trow col_from = start_col col_to = st-tcol + 1
+                    kind = kind name = name stmt_index = 1 ) TO doc-scopes.
+    window = VALUE #( page = page doc = doc package_name = info-package_name master = host
+                      first = offset + first last = offset + st-trow ).
+  ENDMETHOD.
+
+  METHOD exact_unit_sites.
+    " 只在已获准的过程窗口内定位显式调用。 Do not enter the compiler, target binding or graph expansion paths.
+    result-status = 'INVALID_INPUT'. result-direction = 'OUTGOING'.
+    result-message = 'Use one exact procedure, OUTGOING depth 1, no host or line, max_results 1..100.'.
+    DATA(limit) = COND i( WHEN input-max_results = 0 THEN 20 ELSE input-max_results ).
+    CHECK ( input-direction IS INITIAL OR to_upper( condense( input-direction ) ) = 'OUTGOING' )
+      AND input-depth BETWEEN 0 AND 1 AND limit BETWEEN 1 AND 100 AND input-source_line = 0
+      AND input-main_program IS INITIAL AND input-physical_include IS INITIAL.
+    DATA(name) = to_upper( condense( input-object_name ) ).
+    DATA(kind) = to_upper( condense( input-object_type ) ).
+    DATA doc TYPE ty_source.
+    DATA page TYPE zcl_ai_repository=>ty_read_result.
+    DATA offset TYPE i.
+    DATA window TYPE ty_window.
+    IF kind = 'UNIT_FUNC' OR kind = 'UNIT_METH'.
+      kind = kind+5.
+      window = procedure_window( kind = kind name = name package_name = to_upper( condense( input-package_name ) ) ).
+      result-status = 'INCOMPLETE_SOURCE'.
+      result-message = 'No complete authorized procedure window. No call sites returned.'.
+      CHECK window-first > 0.
+      page = window-page. offset = page-physical_start_line - 1.
+      doc-source = window-doc-source. doc-tokens = window-doc-tokens. doc-statements = window-doc-statements.
+    ELSE.
+      CHECK kind = 'FORM' AND input-package_name IS INITIAL.
+      SPLIT name AT '=>' INTO TABLE DATA(parts).
+      CHECK lines( parts ) = 2 AND parts[ 1 ] IS NOT INITIAL AND parts[ 2 ] IS NOT INITIAL
+        AND name = parts[ 1 ] && '=>' && parts[ 2 ].
+      repo = NEW #( ).
+      page = repo->read_object( iv_object_type = 'FORM' iv_object_name = name iv_max_lines = 2000 ).
+      IF page-success <> abap_true.
+        result-status = 'SOURCE_UNAVAILABLE'. result-message = page-message. RETURN.
+      ENDIF.
+      result-status = 'INCOMPLETE_SOURCE'.
+      result-message = 'The requested FORM must fit in one complete, verified active source window. No call sites returned.'.
+      CHECK page-object_type = 'FORM' AND page-object_name = name AND page-physical_include = parts[ 1 ]
+        AND page-range_complete = abap_true AND page-truncated IS INITIAL AND page-next_start_line = 0
+        AND page-start_line > 0 AND page-end_line <= page-total_lines AND page-returned_lines BETWEEN 1 AND 2000
+        AND page-physical_start_line = page-start_line AND page-physical_end_line = page-end_line
+        AND page-end_line - page-start_line + 1 = page-returned_lines AND page-source_sha256 IS NOT INITIAL.
+      SPLIT page-source AT cl_abap_char_utilities=>newline INTO TABLE doc-source.
+      CHECK lines( doc-source ) = page-returned_lines.
+      offset = page-start_line - 1.
+      LOOP AT doc-source ASSIGNING FIELD-SYMBOL(<row>).
+        DATA(prefix) = |{ offset + sy-tabix } \||.
+        DATA(len) = strlen( prefix ).
+        IF strlen( <row> ) < len OR <row>(len) <> prefix. RETURN. ENDIF.
+        <row> = <row>+len.
+        IF <row> IS NOT INITIAL.
+          IF <row>(1) <> ` `. RETURN. ENDIF.
+          <row> = <row>+1.
+        ENDIF.
+      ENDLOOP.
+      SCAN ABAP-SOURCE doc-source TOKENS INTO doc-tokens STATEMENTS INTO doc-statements WITHOUT TRMAC.
+      CHECK sy-subrc = 0 AND lines( doc-statements ) >= 2.
+    ENDIF.
     DATA sites TYPE ty_contexts.
     DATA cut TYPE abap_bool.
     DATA chained TYPE abap_bool.
@@ -808,7 +906,9 @@ CLASS zcl_ai_call_hierarchy IMPLEMENTATION.
       IF st-from < 1 OR st-from > st-to OR st-to > lines( doc-tokens ). RETURN. ENDIF.
       DATA(head) = doc-tokens[ st-from ].
       IF head-row < 1 OR st-trow < head-row OR st-trow > page-returned_lines. RETURN. ENDIF.
-      IF idx = 1.
+      IF kind <> 'FORM'.
+        IF idx = 1 OR idx = lines( doc-statements ). CONTINUE. ENDIF.
+      ELSEIF idx = 1.
         IF head-row <> 1 OR head-str <> 'FORM' OR st-to <= st-from
           OR doc-tokens[ st-from + 1 ]-str <> parts[ 2 ] OR st-terminator <> '.'. RETURN. ENDIF.
         CONTINUE.
@@ -842,23 +942,23 @@ CLASS zcl_ai_call_hierarchy IMPLEMENTATION.
       IF lines( sites ) >= limit. cut = abap_true. CONTINUE. ENDIF.
       DATA(text) = source_slice( doc = doc st = st ).
       IF text IS INITIAL. RETURN. ENDIF.
-      APPEND VALUE #( caller_id = 'FORM:' && name physical_include = page-physical_include
+      APPEND VALUE #( caller_id = kind && ':' && name main_program = window-master physical_include = page-physical_include
         start_line = offset + head-row end_line = offset + st-trow source_sha256 = page-source_sha256
         operand_line = offset + op-row operand_column = op-col + 1 status = 'LEXICAL_CALL_SITE'
         statement = text guards_partial = abap_true parameters_status = 'TARGET_NOT_READ' ) TO sites.
     ENDLOOP.
     result-status = 'OK'.
-    result-message = 'Only explicit CALL FUNCTION/CUSTOMER-FUNCTION/METHOD/BADI/TRANSACTION, PERFORM and SUBMIT statements in this FORM. '
+    result-message = 'Only explicit CALL FUNCTION/CUSTOMER-FUNCTION/METHOD/BADI/TRANSACTION, PERFORM and SUBMIT statements in this procedure. '
       && 'No chained calls, expression calls, target resolution, parameter binding, guards or execution evidence.'.
-    result-root_id = 'FORM:' && name.
-    APPEND VALUE #( id = result-root_id object_type = 'FORM' object_name = name physical_include = page-physical_include
-      state = 'LEXICAL_SITES_ONLY' source_status = 'READABLE'
-      source_target = VALUE #( object_type = 'FORM' object_name = name start_line = page-start_line
+    result-root_id = kind && ':' && name.
+    APPEND VALUE #( id = result-root_id object_type = kind object_name = name physical_include = page-physical_include
+      main_program = window-master package_name = window-package_name state = 'LEXICAL_SITES_ONLY' source_status = 'READABLE'
+      source_target = VALUE #( object_type = kind object_name = name start_line = page-start_line
         end_line = page-end_line max_lines = page-returned_lines ) ) TO result-nodes.
     result-contexts = sites.
     result-coverage-expanded_nodes = 1.
     result-coverage-verified_sites = lines( sites ).
-    result-coverage-evidence_basis = 'ACTIVE_FORM_EXPLICIT_CALL_SITES'.
+    result-coverage-evidence_basis = |ACTIVE_{ kind }_EXPLICIT_CALL_SITES|.
     result-coverage-stop_reason = COND #( WHEN cut = abap_true THEN 'RESULT_LIMIT' ELSE 'LEXICAL_SITES_ONLY' ).
     IF cut = abap_true.
       APPEND VALUE #( node_id = result-root_id reason = 'RESULT_LIMIT' count = 1 ) TO result-coverage-issues.

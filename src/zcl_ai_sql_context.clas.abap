@@ -277,7 +277,16 @@ CLASS zcl_ai_sql_context IMPLEMENTATION.
         WHEN 'ORDER'. IF next = 'BY'. new_role = 'ORDER_BY'. flag( 'ORDER_BY' ). ENDIF.
         WHEN 'GROUP'. IF next = 'BY'. new_role = 'GROUP_BY'. ENDIF.
         WHEN 'UP'. IF next = 'TO'. new_role = 'ROW_LIMIT'. ENDIF.
-        WHEN 'BYPASSING' OR 'CONNECTION' OR 'CLIENT' OR 'FOR' OR 'PACKAGE' OR '%_HINTS' OR 'UNION' OR 'INTERSECT' OR 'EXCEPT'.
+        WHEN 'FOR'.
+          " 仅识别完整的静态驱动子句。未支持的 FOR 仍保留原覆盖缺口。
+          IF next = 'ALL' AND i + 5 <= lines( words ) AND words[ i + 2 ]-str = 'ENTRIES'
+            AND words[ i + 3 ]-str = 'IN' AND identifier( words[ i + 4 ]-str ) = abap_true
+            AND words[ i + 5 ]-str = 'WHERE'.
+            new_role = 'FAE'. flag( 'FOR_ALL_ENTRIES' ).
+          ELSE.
+            new_role = 'OTHER'. issue( 'UNSUPPORTED_CLAUSE' ). opaque = abap_true.
+          ENDIF.
+        WHEN 'BYPASSING' OR 'CONNECTION' OR 'CLIENT' OR 'PACKAGE' OR '%_HINTS' OR 'UNION' OR 'INTERSECT' OR 'EXCEPT'.
           new_role = 'OTHER'. issue( 'UNSUPPORTED_CLAUSE' ). opaque = abap_true.
       ENDCASE.
       IF new_role IS NOT INITIAL.
@@ -453,6 +462,10 @@ CLASS zcl_ai_sql_context IMPLEMENTATION.
       IF i > 1. prev = words[ i - 1 ]-str. ENDIF.
       IF i < lines( words ). next = words[ i + 1 ]-str. ENDIF.
       " 明确输出及 ABAP 变量与 DDIC 列分开，即便字段名称相同。
+      IF w-role = 'FAE'.
+        IF prev = 'IN'. operand( w ). ENDIF.
+        CONTINUE.
+      ENDIF.
       IF w-role = 'INTO'.
         CASE s.
           WHEN 'CORRESPONDING' OR 'FIELDS' OR 'OF' OR 'TABLE' OR '(' OR ')' OR ',' OR '@DATA' OR 'DATA' OR '@'.

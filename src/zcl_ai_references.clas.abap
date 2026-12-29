@@ -46,13 +46,156 @@ CLASS zcl_ai_references DEFINITION PUBLIC CREATE PUBLIC.
     METHODS bound_to_target IMPORTING compiler TYPE REF TO cl_abap_compiler ref TYPE scr_ref full_name TYPE string
                             RETURNING VALUE(bound) TYPE abap_bool.
 
+    TYPES ty_names TYPE STANDARD TABLE OF progname WITH EMPTY KEY.
+    TYPES ty_pools TYPE RANGE OF progname.
+    TYPES: BEGIN OF ty_index,
+             cross_type TYPE cross-type, idx_name TYPE cross-name, target TYPE string,
+             oo_key TYPE wbcrossgt-name, oo_type TYPE wbcrossgt-otype,
+           END OF ty_index.
+    CLASS-METHODS package_pools IMPORTING pkg TYPE string RETURNING VALUE(result) TYPE ty_pools.
+    CLASS-METHODS package_candidates IMPORTING idx TYPE ty_index pkg TYPE string
+      CHANGING names TYPE ty_names stop_reason TYPE string.
+    CLASS-METHODS prune_independent IMPORTING pkg TYPE string CHANGING page TYPE ty_names.
     CONSTANTS max_candidates TYPE i VALUE 1024.
     CONSTANTS max_callers TYPE i VALUE 64.
 ENDCLASS.
 
 CLASS zcl_ai_references IMPLEMENTATION.
+  METHOD package_pools.
+    " 这里只生成优先检查的主程序提示。包中其他对象仍走有界索引扫描。
+    TYPES: BEGIN OF ty_owner,
+             object TYPE tadir-object, name TYPE tadir-obj_name,
+           END OF ty_owner.
+    DATA: owners TYPE STANDARD TABLE OF ty_owner WITH EMPTY KEY,
+          pool_name TYPE progname, area TYPE rs38l-area, main TYPE rs38l-include.
+    SELECT object obj_name INTO TABLE owners UP TO 256 ROWS FROM tadir
+      WHERE pgmid = 'R3TR' AND devclass = pkg AND delflag = space
+        AND ( object = 'CLAS' OR object = 'INTF' OR object = 'FUGR' OR object = 'FUGS' OR object = 'FUGX' )
+      ORDER BY object obj_name.
+    LOOP AT owners INTO DATA(owner).
+      CLEAR pool_name.
+      CASE owner-object.
+        WHEN 'CLAS'.
+          pool_name = cl_oo_classname_service=>get_classpool_name( CONV #( owner-name ) ).
+        WHEN 'INTF'.
+          pool_name = cl_oo_classname_service=>get_interfacepool_name( CONV #( owner-name ) ).
+        WHEN OTHERS.
+          area = owner-name. CLEAR main.
+          CALL FUNCTION 'FUNCTION_INCLUDE_CONCATENATE'
+            CHANGING complete_area = area program = main EXCEPTIONS OTHERS = 1.
+          CHECK sy-subrc = 0.
+          pool_name = main.
+      ENDCASE.
+      IF pool_name IS NOT INITIAL.
+        APPEND VALUE #( sign = 'I' option = 'EQ' low = pool_name ) TO result.
+      ENDIF.
+    ENDLOOP.
+    " 空范围在 Open SQL 中等价于未限定，不得将所有 D010INC 都纳入优先集合。
+    IF result IS INITIAL. APPEND VALUE #( sign = 'I' option = 'EQ' low = space ) TO result. ENDIF.
+  ENDMETHOD.
+
+  METHOD prune_independent.
+    " 仅排除明确登记在其他包、且无活动增强覆盖的独立程序。未独立登记的物理成员仍交由仓库服务逐个解析。
+    TYPES: BEGIN OF ty_lookup, name TYPE tadir-obj_name, inc TYPE enhincinx-enhinclude, END OF ty_lookup.
+    DATA: lookup TYPE STANDARD TABLE OF ty_lookup WITH EMPTY KEY,
+          foreign_entries TYPE SORTED TABLE OF tadir-obj_name WITH UNIQUE KEY table_line,
+          enhancements TYPE SORTED TABLE OF enhincinx-enhinclude WITH UNIQUE KEY table_line.
+    CHECK pkg IS NOT INITIAL AND page IS NOT INITIAL.
+    LOOP AT page INTO DATA(physical).
+      APPEND VALUE #( name = physical inc = physical ) TO lookup.
+    ENDLOOP.
+    SELECT obj_name INTO TABLE foreign_entries FROM tadir FOR ALL ENTRIES IN lookup
+      WHERE pgmid = 'R3TR' AND object = 'PROG' AND obj_name = lookup-name AND devclass <> pkg.
+    CHECK foreign_entries IS NOT INITIAL.
+    SELECT enhinclude INTO TABLE enhancements FROM enhincinx FOR ALL ENTRIES IN lookup
+      WHERE enhinclude = lookup-inc AND version = 'A' AND enhname <> space.
+    LOOP AT page INTO physical.
+      IF line_exists( foreign_entries[ table_line = physical ] ) AND NOT line_exists( enhancements[ table_line = physical ] ).
+        DELETE page.
+      ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD package_candidates.
+    " 仅用于全局首批已溢出的限包查询。独立程序和生成成员优先，D010INC 关系不是归属凭证。
+    DATA(pools) = package_pools( pkg ).
+    DATA: priority TYPE ty_names, page TYPE ty_names, after_name TYPE progname,
+          selected TYPE HASHED TABLE OF progname WITH UNIQUE KEY table_line.
+    DATA(fetch) = max_candidates + 1.
+    IF idx-cross_type IS NOT INITIAL.
+      SELECT DISTINCT include INTO TABLE priority UP TO fetch ROWS FROM cross
+        WHERE type = idx-cross_type AND name = idx-idx_name AND state = space
+          AND ( include IN ( SELECT obj_name FROM tadir
+                WHERE pgmid = 'R3TR' AND object = 'PROG' AND devclass = pkg AND delflag = space )
+             OR include IN pools OR include IN ( SELECT include FROM d010inc WHERE master IN pools )
+             OR include IN ( SELECT enhinclude FROM enhincinx
+                  WHERE version = 'A' AND enhname <> space AND enhname IN ( SELECT obj_name FROM tadir
+                    WHERE pgmid = 'R3TR' AND object = 'ENHO' AND devclass = pkg AND delflag = space ) ) )
+          ORDER BY include.
+    ELSEIF idx-oo_type IS NOT INITIAL.
+      SELECT DISTINCT include INTO TABLE priority UP TO fetch ROWS FROM wbcrossgt
+        WHERE otype = idx-oo_type AND name = idx-oo_key
+          AND ( include IN ( SELECT obj_name FROM tadir
+                WHERE pgmid = 'R3TR' AND object = 'PROG' AND devclass = pkg AND delflag = space )
+             OR include IN pools OR include IN ( SELECT include FROM d010inc WHERE master IN pools )
+             OR include IN ( SELECT enhinclude FROM enhincinx
+                  WHERE version = 'A' AND enhname <> space AND enhname IN ( SELECT obj_name FROM tadir
+                    WHERE pgmid = 'R3TR' AND object = 'ENHO' AND devclass = pkg AND delflag = space ) ) )
+          ORDER BY include.
+    ELSE.
+      SELECT DISTINCT include INTO TABLE priority UP TO fetch ROWS FROM wbcrossi
+        WHERE otype = 'IC' AND name = idx-target AND state = space
+          AND ( include IN ( SELECT obj_name FROM tadir
+                WHERE pgmid = 'R3TR' AND object = 'PROG' AND devclass = pkg AND delflag = space )
+             OR include IN pools OR include IN ( SELECT include FROM d010inc WHERE master IN pools )
+             OR include IN ( SELECT enhinclude FROM enhincinx
+                  WHERE version = 'A' AND enhname <> space AND enhname IN ( SELECT obj_name FROM tadir
+                    WHERE pgmid = 'R3TR' AND object = 'ENHO' AND devclass = pkg AND delflag = space ) ) )
+          ORDER BY include.
+    ENDIF.
+    " 主程序引用的公共 Include 可能独立登记在其他包，先去掉已知无关项。
+    prune_independent( EXPORTING pkg = pkg CHANGING page = priority ).
+    page = names.
+    CLEAR names.
+    LOOP AT priority INTO DATA(physical).
+      IF lines( names ) >= max_candidates. RETURN. ENDIF.
+      INSERT physical INTO TABLE selected.
+      IF sy-subrc = 0. APPEND physical TO names. ENDIF.
+    ENDLOOP.
+    " 同一游标顺序，额外取一条仅判断是否还有下一页。最多四页元数据，逐项归属校验总量不增加。
+    DO 4 TIMES.
+      DATA(more) = boolc( lines( page ) > max_candidates ).
+      IF more = abap_true.
+        DELETE page INDEX fetch.
+        after_name = page[ max_candidates ].
+      ENDIF.
+      prune_independent( EXPORTING pkg = pkg CHANGING page = page ).
+      LOOP AT page INTO physical.
+        IF line_exists( selected[ table_line = physical ] ). CONTINUE. ENDIF.
+        IF lines( names ) >= max_candidates. RETURN. ENDIF.
+        INSERT physical INTO TABLE selected.
+        APPEND physical TO names.
+      ENDLOOP.
+      IF more <> abap_true. stop_reason = 'INDEX_EXHAUSTED'. RETURN. ENDIF.
+      IF sy-index >= 4 OR lines( names ) >= max_candidates. RETURN. ENDIF.
+      IF idx-cross_type IS NOT INITIAL.
+        SELECT DISTINCT include INTO TABLE page UP TO fetch ROWS FROM cross
+          WHERE type = idx-cross_type AND name = idx-idx_name AND state = space
+            AND include > after_name ORDER BY include.
+      ELSEIF idx-oo_type IS NOT INITIAL.
+        SELECT DISTINCT include INTO TABLE page UP TO fetch ROWS FROM wbcrossgt
+          WHERE otype = idx-oo_type AND name = idx-oo_key
+            AND include > after_name ORDER BY include.
+      ELSE.
+        SELECT DISTINCT include INTO TABLE page UP TO fetch ROWS FROM wbcrossi
+          WHERE otype = 'IC' AND name = idx-target AND state = space
+            AND include > after_name ORDER BY include.
+      ENDIF.
+    ENDDO.
+  ENDMETHOD.
+
   METHOD find_references.
-    DATA: names TYPE STANDARD TABLE OF progname WITH EMPTY KEY, physical TYPE progname,
+    DATA: names TYPE ty_names, physical TYPE progname,
           subc TYPE trdir-subc, kind TYPE string, cross_type TYPE cross-type, idx_name TYPE cross-name,
           source TYPE seop_source_string, hits TYPE ty_hits, reason TYPE string, overflow TYPE abap_bool.
     DATA: oo_key TYPE wbcrossgt-name, oo_type TYPE wbcrossgt-otype, full_name TYPE string,
@@ -120,7 +263,14 @@ CLASS zcl_ai_references IMPLEMENTATION.
     ENDCASE.
     result-coverage-stop_reason = 'INDEX_EXHAUSTED'.
     IF lines( names ) > max_candidates.
-      DELETE names INDEX fetch. result-coverage-stop_reason = 'INDEX_LIMIT'.
+      result-coverage-stop_reason = 'INDEX_LIMIT'.
+      IF pkg IS INITIAL.
+        DELETE names INDEX fetch.
+      ELSE.
+        DATA(idx) = VALUE ty_index( cross_type = cross_type idx_name = idx_name target = target_name
+          oo_key = oo_key oo_type = oo_type ).
+        package_candidates( EXPORTING idx = idx pkg = pkg CHANGING names = names stop_reason = result-coverage-stop_reason ).
+      ENDIF.
     ENDIF.
     LOOP AT names INTO physical.
       " 在读取正文或公开名称前，按活动物理对象检查自身归属和权限。
@@ -163,6 +313,10 @@ CLASS zcl_ai_references IMPLEMENTATION.
     IF result-coverage-stop_reason = 'INDEX_EXHAUSTED'.
       IF result-index_only IS INITIAL. result-coverage-complete = abap_true.
       ELSE. result-coverage-stop_reason = 'UNVERIFIED_INDEX_ENTRIES'. ENDIF.
+    ENDIF.
+    IF result-coverage-complete IS INITIAL.
+      result-message = |Incomplete reference coverage ({ result-coverage-stop_reason }). |
+        && 'Only verified sites are listed. An empty list does not prove absence.'.
     ENDIF.
   ENDMETHOD.
 
@@ -397,4 +551,3 @@ CLASS zcl_ai_references IMPLEMENTATION.
     IF hits IS INITIAL. reason = 'NO_VERIFIED_STATIC_SITE'. ENDIF.
   ENDMETHOD.
 ENDCLASS.
-

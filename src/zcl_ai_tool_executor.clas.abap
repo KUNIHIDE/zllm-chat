@@ -14,6 +14,8 @@ CLASS zcl_ai_tool_executor DEFINITION PUBLIC FINAL CREATE PRIVATE.
       RETURNING VALUE(found) TYPE abap_bool.
     CLASS-METHODS scope_valid IMPORTING scope TYPE ty_scope question TYPE string
       RETURNING VALUE(valid) TYPE abap_bool.
+    CLASS-METHODS unit_input IMPORTING scope TYPE ty_scope name TYPE string args TYPE REF TO data
+      RETURNING VALUE(bound) TYPE REF TO data.
     CLASS-METHODS scope_reason IMPORTING scope TYPE ty_scope name TYPE string
       args TYPE REF TO data OPTIONAL user_sql TYPE string OPTIONAL catalog TYPE abap_bool DEFAULT abap_false
       RETURNING VALUE(reason) TYPE string.
@@ -89,6 +91,16 @@ CLASS zcl_ai_tool_executor IMPLEMENTATION.
         AND mentions( text = question identifier = physical ) = abap_true
         AND mentions( text = question identifier = routine ) = abap_true
         AND lines( scope-allow ) = 1 AND line_exists( scope-allow[ table_line = 'SOURCE' ] ).
+    ELSEIF scope-object_type = 'METH'.
+      " 分开给出类与方法时仍逐段核对原问，禁止凭模型补出类名。接口限定名保留原键。
+      SPLIT scope-object_name AT '=>' INTO TABLE DATA(method_key).
+      CHECK ( question NS '=>' OR mentions( text = question identifier = scope-object_name ) = abap_true )
+        AND lines( method_key ) = 2 AND method_key[ 1 ] IS NOT INITIAL AND method_key[ 2 ] IS NOT INITIAL
+        AND strlen( method_key[ 1 ] ) <= 30 AND strlen( method_key[ 2 ] ) <= 61
+        AND method_key[ 1 ] CO 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_/$'
+        AND method_key[ 2 ] CO 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_/$~'
+        AND mentions( text = question identifier = method_key[ 1 ] ) = abap_true
+        AND mentions( text = question identifier = method_key[ 2 ] ) = abap_true.
     ELSEIF scope-object_name IS NOT INITIAL OR scope-object_type IS NOT INITIAL.
       CHECK scope-object_type = 'FUNC' OR scope-object_type = 'PROG' OR scope-object_type = 'INCL'
         OR scope-object_type = 'CLAS' OR scope-object_type = 'INTF' OR scope-object_type = 'METH' OR scope-object_type = 'PROG_TREE'.
@@ -103,6 +115,23 @@ CLASS zcl_ai_tool_executor IMPLEMENTATION.
         OR mentions( text = question identifier = key ) = abap_false. RETURN. ENDIF.
     ENDLOOP.
     valid = abap_true.
+  ENDMETHOD.
+
+  METHOD unit_input.
+    " 进入分派的限制标记由 SAP 写入实参副本。原提案、历史调用和工具 schema 保持原对象键。
+    bound = args.
+    CHECK scope-mode = 'LIMIT' AND ( scope-object_type = 'FUNC' OR scope-object_type = 'METH' )
+      AND ( name = 'GET_CALL_HIERARCHY' OR name = 'TRACE_EXECUTION_PATH' OR name = 'TRACE_DATA_FLOW' ).
+    CLEAR bound.
+    CHECK args IS BOUND AND cl_abap_typedescr=>describe_by_data_ref( args )->kind = cl_abap_typedescr=>kind_struct.
+    ASSIGN args->* TO FIELD-SYMBOL(<raw>).
+    ASSIGN COMPONENT 'OBJECT_TYPE' OF STRUCTURE <raw> TO FIELD-SYMBOL(<kind>).
+    CHECK sy-subrc = 0 AND to_upper( condense( CONV string( <kind> ) ) ) = scope-object_type.
+    CREATE DATA bound LIKE <raw>.
+    ASSIGN bound->* TO FIELD-SYMBOL(<copy>).
+    <copy> = <raw>.
+    ASSIGN COMPONENT 'OBJECT_TYPE' OF STRUCTURE <copy> TO <kind>.
+    <kind> = 'UNIT_' && scope-object_type.
   ENDMETHOD.
 
   METHOD scope_reason.
@@ -125,7 +154,7 @@ CLASS zcl_ai_tool_executor IMPLEMENTATION.
             physical_include TYPE string,
             direction TYPE string,
             depth TYPE i,
-            source_line TYPE i,
+            source_line TYPE i, anchor_line TYPE i, anchor_column TYPE i,
             tool_names TYPE string_table,
           END OF input.
     IF catalog = abap_false AND user_sql IS INITIAL.
@@ -275,6 +304,34 @@ CLASS zcl_ai_tool_executor IMPLEMENTATION.
               object_name = unit_name object_type = COND #( WHEN unit_kind = 'I' THEN 'INCL' ELSE 'PROG' )
               package_name = scope-package_name ) ).
             CHECK owner-status = 'OK' AND lines( owner-objects ) = 1 AND owner-objects[ 1 ]-package_name = scope-package_name.
+          ENDIF.
+        ENDIF.
+        CLEAR reason. RETURN.
+      ENDIF.
+      IF ( scope-object_type = 'FUNC' OR scope-object_type = 'METH' ) AND
+         ( name = 'GET_CALL_HIERARCHY' OR name = 'TRACE_EXECUTION_PATH' OR name = 'TRACE_DATA_FLOW' ).
+        " 只允许同一准确逻辑键，不接受替换为宿主、邻接例程、反查或多层展开。
+        IF catalog = abap_false.
+          DATA(unit_type) = 'UNIT_' && scope-object_type.
+          CHECK input-object_type = unit_type AND input-object_name = scope-object_name
+            AND input-main_program IS INITIAL AND input-physical_include IS INITIAL AND input-source_line = 0.
+          IF name = 'GET_CALL_HIERARCHY'.
+            CHECK ( input-direction IS INITIAL OR to_upper( condense( input-direction ) ) = 'OUTGOING' )
+              AND input-depth BETWEEN 0 AND 1.
+          ENDIF.
+          IF scope-package_name IS NOT INITIAL.
+            reason = 'USER_SCOPE_PACKAGE'.
+            CHECK input-package_name = scope-package_name.
+          ENDIF.
+          reason = 'USER_SCOPE_OBJECT'.
+          CHECK input-anchor_line >= 0 AND input-anchor_column >= 0 AND ( input-anchor_line > 0 OR input-anchor_column = 0 ).
+          DATA(window) = zcl_ai_call_hierarchy=>procedure_window( kind = scope-object_type
+            name = scope-object_name package_name = input-package_name ).
+          CHECK window-first > 0 AND ( input-anchor_line = 0 OR input-anchor_line BETWEEN window-first AND window-last ).
+          IF input-anchor_column > 0.
+            DATA(local_row) = input-anchor_line - window-page-physical_start_line + 1.
+            CHECK local_row BETWEEN 1 AND lines( window-doc-source )
+              AND strlen( window-doc-source[ local_row ] ) >= input-anchor_column.
           ENDIF.
         ENDIF.
         CLEAR reason. RETURN.
