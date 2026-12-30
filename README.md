@@ -6,6 +6,12 @@
 
 [实施框架与进度](docs/ROADMAP.md) · [技术资料与项目知识](docs/SAP_KNOWLEDGE.md)
 
+## 验收状态
+
+**2026-12-30 · 整体综合验收按已验证范围正式结案。** 已核实单笔采购首问、受控库存回放及部分工具与会话行为。全功能覆盖仍有缺口，包括 F035 容量淘汰、深度源码取证、GUI 下载与重开、跨进程恢复及 C22 末包计量。B53-04 查询约束、B6-R01 澄清恢复两项 P1 继续开放。
+
+[验收边界与项目进度](docs/ROADMAP.md) · [工具结果与限制](docs/TOOL_OPTIMIZATION.md)
+
 ## 工具
 
 | 工作内容 | 可调用工具 |
@@ -38,13 +44,20 @@
 | --- | --- |
 | `ZAI`、`ZLLM_CHAT` | 事务入口、屏幕 0100、PBO 和 PAI |
 | `ZLLM_CHAT_APP` | 发送、新会话、快捷操作与界面刷新 |
-| `ZLLM_CHAT_SESSION` | 模型选择、工具注册、会话历史与调用轮次 |
+| `ZLLM_CHAT_SESSION` | 前后台共享入口，管理会话生命周期、状态和调查编排 |
+| `ZLLM_CHAT_S_EVIDENCE` | 证据卡、源码行号核对和回执摘录排序 |
+| `ZLLM_CHAT_S_INPUT` | 图片和技能输入 |
+| `ZLLM_CHAT_S_TOOLS` | 工具证据、原件恢复和源码导航 |
+| `ZLLM_CHAT_S_KNOWLEDGE` | 项目知识、源码对齐和 SAP 资料 |
+| `ZLLM_CHAT_S_FORMAT` | 查表、追踪、文档和通用回执的格式化 |
 | `ZLLM_CHAT_VIEW` | SAP GUI HTML Viewer、事件、表单与消息渲染 |
 | `ZAI_CHAT_ASYNC`、`ZCL_AI_CHAT_ASYNC_PIPE` | 同一 SAP 用户的后台会话、进度回传、技能快照和结果传输 |
 | `ZAI_USER_PREF` | 当前客户端和账号的字号偏好 |
 | `ZCL_AI_TOOL_*` | 工具参数、调用适配与返回结果 |
 | `ZCL_AI_REPOSITORY` 等服务类 | SAP 仓库查询、索引、诊断和分析 |
 | `ZCL_AI_ADT_READER` | 固定 ADT 请求、状态和 XML 解析 |
+
+前台报表 `ZLLM_CHAT` 和后台函数池 `SAPLZAI_CHAT_ASYNC` 均通过 `ZLLM_CHAT_SESSION` 引入以上五个共享 Include。维护文档披露或紧凑回执时，可在 [FORMAT](src/zllm_chat_s_format.prog.abap) 内用固定回执独立验证 `LCL_DOC_RECEIPT` 和 `LCL_RECEIPT_FORMAT`。会话仍决定所用证据、额度和 SQL 范围。[导入顺序](docs/INSTALL.md#共享会话依赖)
 
 屏幕、GUI 状态和文本池随主报表迁移。[逐对象文件及校验值](docs/OBJECTS.csv) · [可直接粘贴的导出名单](docs/EXPORT.md) · [技能管理](docs/SKILLS.md)
 

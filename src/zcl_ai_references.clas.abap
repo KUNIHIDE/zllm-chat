@@ -23,6 +23,14 @@ CLASS zcl_ai_references DEFINITION PUBLIC CREATE PUBLIC.
              references TYPE ty_hits, index_only TYPE ty_unverified_list, coverage TYPE ty_coverage,
            END OF ty_result.
     METHODS find_references IMPORTING input TYPE ty_input RETURNING VALUE(result) TYPE ty_result.
+    " 只在调用图内传递逐点的核验依据，不进入工具回执。
+    TYPES: BEGIN OF ty_origin,
+             physical TYPE progname, row TYPE i, col TYPE i, relation TYPE string, master TYPE progname,
+             compiler TYPE REF TO cl_abap_compiler,
+           END OF ty_origin,
+           ty_origins TYPE SORTED TABLE OF ty_origin WITH UNIQUE KEY physical row col relation master.
+    METHODS find_bound IMPORTING input TYPE ty_input reuse TYPE abap_bool DEFAULT abap_false
+                       EXPORTING result TYPE ty_result origins TYPE ty_origins.
     " 两个静态分析工具共用同一条活动源码调用判定规则。
     CLASS-METHODS classify_site IMPORTING ref TYPE scr_ref source TYPE seop_source_string
                                    target TYPE zcl_ai_repository=>ty_object_info
@@ -35,13 +43,15 @@ CLASS zcl_ai_references DEFINITION PUBLIC CREATE PUBLIC.
   PRIVATE SECTION.
     TYPES: BEGIN OF ty_context,
              master TYPE progname, refs TYPE scr_refs, reason TYPE string,
+             checked TYPE abap_bool, compiler TYPE REF TO cl_abap_compiler,
            END OF ty_context,
            ty_contexts TYPE HASHED TABLE OF ty_context WITH UNIQUE KEY master.
     METHODS scan_oo IMPORTING full_name TYPE string target TYPE zcl_ai_repository=>ty_object_info
                               caller TYPE zcl_ai_repository=>ty_object_info source TYPE seop_source_string
-                              remaining TYPE i
+                              remaining TYPE i collect TYPE abap_bool DEFAULT abap_false
+                              reuse TYPE abap_bool DEFAULT abap_false
                     EXPORTING hits TYPE ty_hits reason TYPE string overflow TYPE abap_bool unresolved TYPE i
-                    CHANGING contexts TYPE ty_contexts.
+                    CHANGING contexts TYPE ty_contexts origins TYPE ty_origins OPTIONAL.
     METHODS compile_context IMPORTING master TYPE progname full_name TYPE string RETURNING VALUE(ctx) TYPE ty_context.
     METHODS bound_to_target IMPORTING compiler TYPE REF TO cl_abap_compiler ref TYPE scr_ref full_name TYPE string
                             RETURNING VALUE(bound) TYPE abap_bool.
@@ -58,6 +68,7 @@ CLASS zcl_ai_references DEFINITION PUBLIC CREATE PUBLIC.
     CLASS-METHODS prune_independent IMPORTING pkg TYPE string CHANGING page TYPE ty_names.
     CONSTANTS max_candidates TYPE i VALUE 1024.
     CONSTANTS max_callers TYPE i VALUE 64.
+    CONSTANTS max_contexts TYPE i VALUE 32.
 ENDCLASS.
 
 CLASS zcl_ai_references IMPLEMENTATION.
@@ -195,6 +206,12 @@ CLASS zcl_ai_references IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD find_references.
+    find_bound( EXPORTING input = input IMPORTING result = result ).
+  ENDMETHOD.
+
+  METHOD find_bound.
+    CLEAR: result, origins.
+    DATA(collect) = COND abap_bool( WHEN origins IS REQUESTED THEN abap_true ).
     DATA: names TYPE ty_names, physical TYPE progname,
           subc TYPE trdir-subc, kind TYPE string, cross_type TYPE cross-type, idx_name TYPE cross-name,
           source TYPE seop_source_string, hits TYPE ty_hits, reason TYPE string, overflow TYPE abap_bool.
@@ -292,9 +309,9 @@ CLASS zcl_ai_references IMPLEMENTATION.
         reason = 'SOURCE_LINE_LIMIT'.
       ELSEIF full_name IS NOT INITIAL.
         scan_oo( EXPORTING full_name = full_name source = source target = result-target caller = caller
-                           remaining = limit - lines( result-references )
+                           remaining = limit - lines( result-references ) collect = collect reuse = reuse
                  IMPORTING hits = hits reason = reason overflow = overflow unresolved = unresolved
-                 CHANGING contexts = contexts ).
+                 CHANGING contexts = contexts origins = origins ).
         ADD unresolved TO result-coverage-unresolved_sites.
       ELSE.
         scan_sites( EXPORTING source = source target = result-target caller = caller
@@ -341,6 +358,7 @@ CLASS zcl_ai_references IMPLEMENTATION.
     IF sy-subrc <> 0 OR error = abap_true OR abort = abap_true.
       CLEAR ctx-refs. ctx-reason = 'COMPILER_BINDING_UNAVAILABLE'. RETURN.
     ENDIF.
+    ctx-compiler = compiler.
     " SP03 将别名调用归为 properties；仅在该操作数可沿编译器绑定链回到目标时采信。
     DATA checks TYPE i.
     LOOP AT ctx-refs ASSIGNING FIELD-SYMBOL(<ref>) WHERE grade = cl_abap_compiler=>grade_properties.
@@ -371,53 +389,105 @@ CLASS zcl_ai_references IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD scan_oo.
-    DATA: masters TYPE STANDARD TABLE OF progname WITH EMPTY KEY, master TYPE progname,
-          program TYPE progname, binding TYPE string, seen TYPE abap_bool.
+    TYPES: BEGIN OF ty_position,
+             row TYPE i, col TYPE i,
+           END OF ty_position,
+           ty_positions TYPE SORTED TABLE OF ty_position WITH UNIQUE KEY row col.
+    DATA: masters TYPE ty_names, program TYPE progname, binding TYPE string, seen TYPE abap_bool,
+          repo TYPE REF TO zcl_ai_repository,
+          positions TYPE ty_positions, first_positions TYPE ty_positions, gaps TYPE ty_positions.
     FIELD-SYMBOLS <ctx> TYPE ty_context.
     CLEAR: hits, reason, overflow, unresolved.
-    program = caller-object_name. master = program.
+    program = caller-object_name.
     IF caller-owner_type = 'CLAS'.
-      master = cl_oo_classname_service=>get_classpool_name( CONV #( caller-owner_name ) ).
+      APPEND cl_oo_classname_service=>get_classpool_name( CONV #( caller-owner_name ) ) TO masters.
     ELSEIF caller-owner_type = 'INTF'.
-      master = cl_oo_classname_service=>get_interfacepool_name( CONV #( caller-owner_name ) ).
+      APPEND cl_oo_classname_service=>get_interfacepool_name( CONV #( caller-owner_name ) ) TO masters.
     ELSEIF caller-object_type = 'INCL'.
-      SELECT DISTINCT master INTO TABLE masters UP TO 2 ROWS FROM d010inc WHERE include = program ORDER BY master.
-      IF lines( masters ) <> 1. reason = 'NO_UNIQUE_COMPILER_CONTEXT'. RETURN. ENDIF.
-      master = masters[ 1 ].
+      " 与调用层级相同，逐个绑定物理源和编译宿主。索引只证明归属候选，不授予读取权限。
+      DATA(fetch) = max_contexts + 1.
+      SELECT DISTINCT master INTO TABLE masters UP TO fetch ROWS FROM d010inc
+        WHERE include = program ORDER BY master.
+      IF masters IS INITIAL. reason = 'NO_UNIQUE_COMPILER_CONTEXT'. RETURN. ENDIF.
+      IF lines( masters ) > max_contexts. reason = 'COMPILER_CONTEXT_LIMIT'. ENDIF.
+      IF lines( masters ) > 1. repo = NEW zcl_ai_repository( ). ENDIF.
+    ELSE.
+      APPEND program TO masters.
     ENDIF.
-    READ TABLE contexts ASSIGNING <ctx> WITH TABLE KEY master = master.
-    IF sy-subrc <> 0.
-      IF lines( contexts ) >= 32. reason = 'COMPILER_CONTEXT_LIMIT'. RETURN. ENDIF.
-      IF zcl_ai_repository=>may_read_program( master ) <> abap_true.
-        reason = 'COMPILER_CONTEXT_UNAVAILABLE'. RETURN.
-      ENDIF.
-      INSERT compile_context( master = master full_name = full_name ) INTO TABLE contexts ASSIGNING <ctx>.
-    ENDIF.
-    IF <ctx>-reason IS NOT INITIAL. reason = <ctx>-reason. RETURN. ENDIF.
     binding = 'STATIC_TYPE'.
     IF target-object_type = 'METH'.
       IF target-owner_type = 'INTF'. binding = 'INTERFACE_DECLARATION'.
       ELSE. binding = 'CLASS_DECLARATION'. ENDIF.
     ENDIF.
-    LOOP AT <ctx>-refs INTO DATA(ref).
-      CHECK ref-statement IS BOUND AND ref-statement->source_info IS BOUND.
-      CHECK ref-statement->source_info->name = program.
-      seen = abap_true.
-      CHECK ref-grade <> cl_abap_compiler=>grade_definition.
-      DATA(relation) = classify_site( ref = ref source = source target = target ).
-      IF relation = 'DECLARATION_ONLY'. CONTINUE. ENDIF.
-      IF relation IS INITIAL. ADD 1 TO unresolved. CONTINUE. ENDIF.
-      DATA(column) = ref-column + 1.
-      IF line_exists( hits[ operand_line = ref-line operand_column = column relation = relation ] ). CONTINUE. ENDIF.
-      IF lines( hits ) >= remaining. overflow = abap_true. EXIT. ENDIF.
-      DATA(args) = caller-source_target.
-      args-start_line = ref-statement->start_line. args-end_line = ref-statement->end_line.
-      APPEND VALUE #( relation = relation binding = binding caller_type = caller-object_type caller_name = program
-                      package_name = caller-package_name start_line = args-start_line end_line = args-end_line
-                      operand_line = ref-line operand_column = column read_source_args = args ) TO hits.
+    LOOP AT masters INTO DATA(master) TO max_contexts.
+      READ TABLE contexts ASSIGNING <ctx> WITH TABLE KEY master = master.
+      DATA(missing) = COND abap_bool( WHEN sy-subrc <> 0 THEN abap_true ).
+      IF missing = abap_true AND lines( contexts ) >= max_contexts.
+        reason = 'COMPILER_CONTEXT_LIMIT'. CONTINUE.
+      ENDIF.
+      " 首次来自单宿主扫描的编译结果，进入共享文件时仍须核实活动宿主身份。
+      IF repo IS BOUND AND ( missing = abap_true OR <ctx>-checked IS INITIAL ).
+        DATA(host) = repo->get_object_info( VALUE #( object_type = 'PROG' object_name = master ) ).
+        IF host-status <> 'OK' OR lines( host-objects ) <> 1 OR host-objects[ 1 ]-source_status <> 'READABLE'.
+          IF reason IS INITIAL. reason = 'COMPILER_CONTEXT_UNAVAILABLE'. ENDIF.
+          CONTINUE.
+        ENDIF.
+      ELSEIF missing = abap_true AND zcl_ai_repository=>may_read_program( master ) <> abap_true.
+        IF reason IS INITIAL. reason = 'COMPILER_CONTEXT_UNAVAILABLE'. ENDIF.
+        CONTINUE.
+      ENDIF.
+      IF missing = abap_true.
+        INSERT compile_context( master = master full_name = full_name ) INTO TABLE contexts ASSIGNING <ctx>.
+        " 普通引用查询不保留编译器。仅为本次二层调用图保留有界的复用机会。
+        IF collect IS INITIAL OR reuse IS INITIAL OR repo IS NOT BOUND OR lines( contexts ) > 12.
+          CLEAR <ctx>-compiler.
+        ENDIF.
+      ENDIF.
+      IF repo IS BOUND. <ctx>-checked = abap_true. ENDIF.
+      IF <ctx>-reason IS NOT INITIAL.
+        IF reason IS INITIAL. reason = <ctx>-reason. ENDIF.
+        CONTINUE.
+      ENDIF.
+      CLEAR: seen, positions.
+      LOOP AT <ctx>-refs INTO DATA(ref).
+        CHECK ref-statement IS BOUND AND ref-statement->source_info IS BOUND.
+        CHECK ref-statement->source_info->name = program.
+        seen = abap_true.
+        CHECK ref-grade <> cl_abap_compiler=>grade_definition.
+        DATA(relation) = classify_site( ref = ref source = source target = target ).
+        IF relation = 'DECLARATION_ONLY'. CONTINUE. ENDIF.
+        DATA(column) = ref-column + 1.
+        IF relation IS INITIAL.
+          INSERT VALUE #( row = ref-line col = column ) INTO TABLE gaps.
+          CONTINUE.
+        ENDIF.
+        " 本次只查一个目标、一个物理调用方。重复宿主命中不消耗结果额度。
+        INSERT VALUE #( row = ref-line col = column ) INTO TABLE positions.
+        DATA(duplicate) = COND abap_bool( WHEN line_exists( hits[ operand_line = ref-line
+          operand_column = column relation = relation ] ) THEN abap_true ).
+        IF duplicate IS INITIAL AND lines( hits ) >= remaining. overflow = abap_true. EXIT. ENDIF.
+        IF collect = abap_true AND repo IS BOUND.
+          INSERT VALUE #( physical = program row = ref-line col = column relation = relation
+                          master = master compiler = <ctx>-compiler ) INTO TABLE origins.
+        ENDIF.
+        IF duplicate = abap_true. CONTINUE. ENDIF.
+        DATA(args) = caller-source_target.
+        args-start_line = ref-statement->start_line. args-end_line = ref-statement->end_line.
+        APPEND VALUE #( relation = relation binding = binding caller_type = caller-object_type caller_name = program
+                        package_name = caller-package_name start_line = args-start_line end_line = args-end_line
+                        operand_line = ref-line operand_column = column read_source_args = args ) TO hits.
+      ENDLOOP.
+      IF overflow = abap_true. EXIT. ENDIF.
+      " 返回至少在一个合法宿主核实的物理点。不同宿主绑定有差异时不能宣称完整。
+      IF seen IS INITIAL AND reason IS INITIAL. reason = 'NO_VERIFIED_STATIC_SITE'. ENDIF.
+      IF master = masters[ 1 ].
+        first_positions = positions.
+      ELSEIF positions <> first_positions AND reason IS INITIAL.
+        reason = 'HOST_BINDING_DIFFERENCE'.
+      ENDIF.
     ENDLOOP.
-    IF unresolved > 0. reason = 'UNVERIFIED_SOURCE_POSITIONS'.
-    ELSEIF seen IS INITIAL. reason = 'NO_VERIFIED_STATIC_SITE'. ENDIF.
+    unresolved = lines( gaps ).
+    IF unresolved > 0 AND reason IS INITIAL. reason = 'UNVERIFIED_SOURCE_POSITIONS'. ENDIF.
   ENDMETHOD.
 
   METHOD classify_site.
@@ -551,3 +621,4 @@ CLASS zcl_ai_references IMPLEMENTATION.
     IF hits IS INITIAL. reason = 'NO_VERIFIED_STATIC_SITE'. ENDIF.
   ENDMETHOD.
 ENDCLASS.
+

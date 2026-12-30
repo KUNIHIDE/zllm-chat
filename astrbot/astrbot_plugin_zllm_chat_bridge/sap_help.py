@@ -2,7 +2,7 @@
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from urllib.parse import parse_qsl, urlsplit
@@ -22,7 +22,7 @@ TOPICS = {
     "SALES_ORDER_CREATION": "Creating a Sales Order",
     "SALES_DELIVERY_COMPLETION": "Updating Delivery Status in Sales Orders",
     "DELIVERY": "Delivery Processing",
-    "ARCHIVED_DELIVERY": "Displaying Archived Deliveries",
+    "ARCHIVED_DELIVERY": "Display Function for Archived Deliveries",
     "BILLING": "Billing Document",
     "MATERIAL_MASTER": "Material Master",
     "PRODUCTION_ORDER": "Production Order",
@@ -35,6 +35,8 @@ TOPICS = {
     "SAPSCRIPT_TEXT": "SAPscript Text Management",
     "BACKGROUND_JOBS": "Background Processing",
 }
+# Preserve the older catalogue label when the portal changes an article title.
+FORMER_TITLES = {"ARCHIVED_DELIVERY": ("Displaying Archived Deliveries",)}
 PRODUCT_IDS = {
     "SAP_ERP": ("SAP_ERP", "SAP_ERP_SPV"),
     "SAP_S4HANA_ON_PREMISE": ("SAP_S4HANA_ON-PREMISE",),
@@ -64,7 +66,7 @@ SECTION_NAMES = {
 }
 MAX_BYTES = 2 * 1024 * 1024
 MESSAGES = {
-    "OK": "已从 SAP Help 官方正文接口读取主题、章节及版本信息。",
+    "OK": "已读取 SAP Help 官方正文。适用范围以所列文档集与正文为准。",
     "INVALID_INPUT": "请使用公开主题或完整 SAP Help 文档链接，并核对产品、版本和章节。",
     "NO_MATCH": "本次官网检索未找到可核实的同产品主题。",
     "NO_VERIFIED_BODY": "官网本次未返回能与该主题匹配的公开正文。",
@@ -90,6 +92,8 @@ class Link:
     topic: str
     release: str
     locale: str
+    guide_root: bool = False
+    component: str = ""
 
     @property
     def product(self):
@@ -183,6 +187,23 @@ def normalized(title):
     return " ".join(re.findall(r"[^\W_]+", title.casefold()))
 
 
+# Keep qualifiers intact unless the title ends with a component-shaped code.
+# The suffix still participates in consistency checks and is returned to SAP.
+COMPONENT_SUFFIX = re.compile(r"\s+\(([A-Z]{2,3}(?:-[A-Z][A-Z0-9]{1,5}){1,3})\)$")
+
+
+def split_component(title):
+    title = title.strip()
+    match = COMPONENT_SUFFIX.search(title)
+    return (title[:match.start()], match[1]) if match else (title, "")
+
+
+def document_label(value):
+    if isinstance(value, str) and 0 < len(value) <= 180 and not any(ch in value for ch in "<>\u202e"):
+        return " ".join(value.split())
+    return ""
+
+
 def title_match(terms, title):
     """Match a complete registered English title, preserving modifiers and order.
 
@@ -202,6 +223,10 @@ def title_match(terms, title):
             return word[:-1] + "ies"
         return word + ("es" if word.endswith(("s", "x", "z", "ch", "sh")) else "s")
 
+    terms, required = split_component(terms)
+    title, found = split_component(title)
+    if required and found and required != found:
+        return 0
     expected, actual = words(terms), words(title)
     # Only a known article in the catalog may be omitted inside a phrase.
     # Dropping every "a" could hide a qualifier such as a trailing class code.
@@ -219,7 +244,11 @@ def title_match(terms, title):
     return int(plural(expected[-1]) == actual[-1] or plural(actual[-1]) == expected[-1])
 
 
-async def discover(client, topic, product):
+def topic_score(topic, title):
+    return max(title_match(label, title) for label in (TOPICS[topic], *FORMER_TITLES.get(topic, ())))
+
+
+async def discover(client, topic, product, wanted=""):
     terms = TOPICS[topic]
     params = {
         "q": terms, "area": "content", "language": "en-US", "state": "PRODUCTION",
@@ -231,6 +260,7 @@ async def discover(client, topic, product):
     if not isinstance(entries, list):
         raise DocError("NO_MATCH")
     candidates = {}
+    wrong_release = False
     for entry in entries[:12]:
         if not isinstance(entry, dict) or not isinstance(entry.get("title"), str):
             continue
@@ -238,11 +268,36 @@ async def discover(client, topic, product):
             link = portal_url(entry.get("url"))
         except DocError:
             continue
-        if link.product != product:
+        if (link.product != product or link.locale not in ("", params["language"])
+            or entry.get("productId") not in (None, "", link.alias)
+            or (link.release and entry.get("versionId") not in (None, "", link.release))):
             continue
-        score = title_match(terms, entry["title"])
-        if score and (link.url not in candidates or score > candidates[link.url][0]):
-            candidates[link.url] = (score, link)
+        title = entry["title"]
+        guide = document_label(entry.get("deliverableTitle"))
+        page_score, guide_score = topic_score(topic, title), topic_score(topic, guide)
+        guide_code = split_component(guide)[1]
+        if not page_score and not (guide_score and guide_code):
+            continue
+        # A component guide may appear in search only via unrelated subtopics.
+        # Resolve its own landing page; never cite those subtopics instead.
+        root = not page_score
+        component = guide_code if root else split_component(title)[1]
+        link = replace(link, guide_root=root, component=component)
+        key = (link.alias, link.package, link.release, link.locale, "" if root else link.topic)
+        release = entry.get("version")
+        preferred = bool(wanted and isinstance(release, str) and release.strip())
+        if preferred and not same_release(wanted, release):
+            wrong_release = True
+            continue
+        overlap = len(set(normalized(terms).split()) & set(normalized(guide).split()))
+        # Component labels help rank eligible ties. They cannot make an
+        # unrelated title eligible or establish that the guide applies locally.
+        rank = (preferred, max(page_score, guide_score), bool(guide_score), page_score,
+                bool(guide_code), overlap)
+        if key not in candidates or rank > candidates[key][0]:
+            candidates[key] = (rank, link)
+    if not candidates and wrong_release:
+        raise DocError("VERSION_MISMATCH")
     return [link for _, link in sorted(candidates.values(), key=lambda record: record[0], reverse=True)][:3]
 
 
@@ -258,12 +313,22 @@ def check_redirect(original, target):
 async def get_article(client, link, wanted):
     original = link
     for _ in range(3):
-        data = await read_api(client, "deliverableMetadata", {
+        params = {
             "product_url": link.alias, "deliverable_url": link.package,
-            "topic_url": link.topic + ".html", "version": link.release or "LATEST",
-            "language": link.locale or "en-US", "state": "PRODUCTION",
-            "loadlandingpageontopicnotfound": "false",
-        })
+            "version": link.release or "LATEST", "language": link.locale or "en-US",
+            "state": "PRODUCTION", "loadlandingpageontopicnotfound": "false",
+        }
+        if not link.guide_root:
+            params["topic_url"] = link.topic + ".html"
+        data = await read_api(client, "deliverableMetadata", params)
+        if link.guide_root:
+            landing = data.get("topicLoio")
+            if (data.get("redirect") or data.get("deliverableLoio") != link.package
+                or not isinstance(landing, str) or not re.fullmatch(HEX, landing)):
+                raise DocError("NO_VERIFIED_BODY")
+            url = urlsplit(link.url)
+            path = url.path.rsplit("/", 1)[0] + "/" + landing + ".html"
+            link = link_from_url(url._replace(path=path).geturl())
         if not data.get("redirect"):
             break
         try:
@@ -277,7 +342,8 @@ async def get_article(client, link, wanted):
     meta = data.get("deliverable")
     if not isinstance(meta, dict) or PRODUCTS.get(meta.get("product")) != link.product:
         raise DocError("PRODUCT_MISMATCH")
-    if data.get("topicLoio") != link.topic or data.get("filePath") != link.topic + ".html":
+    if (data.get("deliverableLoio", link.package) != link.package
+        or data.get("topicLoio") != link.topic or data.get("filePath") != link.topic + ".html"):
         raise DocError("NO_VERIFIED_BODY")
     deliverable, build = meta.get("id"), meta.get("buildNo")
     release, version, locale = meta.get("version"), meta.get("versionName"), meta.get("language")
@@ -294,7 +360,7 @@ async def get_article(client, link, wanted):
         raise DocError("VERSION_UNVERIFIED")
     if wanted and not same_release(wanted, version):
         raise DocError("VERSION_MISMATCH")
-    if original.locale and locale != original.locale:
+    if locale != (original.locale or "en-US"):
         raise DocError("LANGUAGE_MISMATCH")
 
     page = await read_api(client, "pagecontent", {
@@ -313,7 +379,10 @@ async def get_article(client, link, wanted):
     page_locale = header.get("languageCode")
     if locale and page_locale != locale:
         raise DocError("LANGUAGE_MISMATCH")
-    return link, identity["t"], version, page_locale if page_locale in LOCALES else "", body
+    document = document_label(header.get("title"))
+    if original.guide_root and (not document or header.get("landingPage") != data["filePath"]):
+        raise DocError("NO_VERIFIED_BODY")
+    return link, identity["t"], version, page_locale if page_locale in LOCALES else "", body, document
 
 
 class Article(HTMLParser):
@@ -371,7 +440,7 @@ class Article(HTMLParser):
             self.pending.append(text)
 
 
-def extract(body, section, terms=""):
+def extract(body, section, terms="", component=""):
     parser = Article()
     parser.feed(body)
     parser.close()
@@ -385,7 +454,9 @@ def extract(body, section, terms=""):
         # heading and avoid returning introductory or adjacent article text.
         for index, (tag, _, text) in enumerate(blocks):
             if tag == "h1":
-                if not title_match(terms, text):
+                heading_component = split_component(text)[1]
+                if (not title_match(terms, text)
+                    or (component and heading_component and component != heading_component)):
                     raise DocError("NO_MATCH")
                 blocks = blocks[index + 1:]
                 break
@@ -433,13 +504,18 @@ async def lookup(client, body):
     try:
         topic, product, version, direct, section = validate_request(body)
         terms = TOPICS.get(topic, "")
-        candidates = [direct] if direct else await discover(client, topic, product)
+        candidates = [direct] if direct else await discover(client, topic, product, version)
         reason = "NO_MATCH"
         for candidate in candidates:
             attempts += 1
             try:
-                link, title, edition, locale, html = await get_article(client, candidate, version)
-                if terms and not title_match(terms, title):
+                link, title, edition, locale, html, document = await get_article(client, candidate, version)
+                component = split_component(title)[1]
+                if candidate.guide_root and not (topic_score(topic, document) and title_match(title, document)):
+                    raise DocError("NO_MATCH")
+                if candidate.component and candidate.component != component:
+                    raise DocError("NO_MATCH")
+                if terms and not topic_score(topic, title):
                     if direct:
                         # Page identity was checked. Keep only a bounded metadata title
                         # for a user-supplied link, never the unrelated article body.
@@ -452,12 +528,13 @@ async def lookup(client, body):
                             "message": f"指定链接的{detail}与请求主题《{terms}》未匹配。该页正文未作为依据。",
                         }
                     continue
-                heading, items, excerpt, truncated = extract(html, section, terms)
+                heading, items, excerpt, truncated = extract(html, section, title, component)
             except DocError as exc:
                 reason = exc.status
                 continue
             source = {
                 "title": title, "url": link.url, "product": link.product, "version": edition,
+                "document_title": document, "component": component,
                 "version_status": "VERIFIED" if edition else "UNKNOWN",
                 "language": locale, "language_status": "VERIFIED" if locale else "UNKNOWN",
                 "section_kind": section, "section_heading": heading,

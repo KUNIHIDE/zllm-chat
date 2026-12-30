@@ -107,6 +107,7 @@ CLASS zcl_ai_call_hierarchy DEFINITION PUBLIC FINAL CREATE PUBLIC.
     DATA identities TYPE HASHED TABLE OF ty_identity WITH UNIQUE KEY kind name.
     DATA sources TYPE ty_sources.
     DATA compilers TYPE HASHED TABLE OF ty_compiler WITH UNIQUE KEY master.
+    DATA prepared TYPE HASHED TABLE OF ty_compiler WITH UNIQUE KEY master.
     DATA local_bindings TYPE HASHED TABLE OF ty_local_binding WITH UNIQUE KEY full_name.
     DATA graph TYPE ty_result.
     DATA options TYPE ty_input.
@@ -235,7 +236,7 @@ CLASS zcl_ai_call_hierarchy IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD get_call_hierarchy.
-    CLEAR: graph, identities, sources, compilers, local_bindings, halted, current, binding_queries, source_lines,
+    CLEAR: graph, identities, sources, compilers, prepared, local_bindings, halted, current, binding_queries, source_lines,
            unit_master, unit_doc, unit_sites, unit_tests, unit_skipped, unit_site_count, unit_type_checks, unit_compiler, unit_compiler_ready,
            role_by_class, role_queue, role_next.
     DATA(requested) = to_upper( condense( input-object_type ) ).
@@ -327,6 +328,7 @@ CLASS zcl_ai_call_hierarchy IMPLEMENTATION.
     IF graph-coverage-issues IS INITIAL.
       graph-coverage-complete = abap_true. graph-coverage-stop_reason = 'REQUESTED_SCOPE_EXHAUSTED'.
     ELSEIF graph-coverage-stop_reason IS INITIAL. graph-coverage-stop_reason = 'PARTIAL'. ENDIF.
+    CLEAR prepared.
     result = graph.
   ENDMETHOD.
 
@@ -669,6 +671,17 @@ CLASS zcl_ai_call_hierarchy IMPLEMENTATION.
     node-id = |{ block-kind }:{ doc-physical }:{ block-name }|.
     IF main IS NOT INITIAL AND ( block-kind = 'FORM' OR block-kind = 'MODULE' ).
       node-id = |{ block-kind }:{ main }:{ doc-physical }:{ block-name }|.
+    ELSEIF main IS NOT INITIAL AND block-kind = 'LOCAL_METH' AND current-level > 0
+       AND options-direction = 'INCOMING' AND options-object_type = 'METH'.
+      " 汇合到同一宿主、同一过程时沿用已有节点。不同宿主不能拼接成一条路径。
+      READ TABLE graph-nodes INTO DATA(prior) WITH KEY object_type = block-kind object_name = block-name
+        physical_include = doc-physical main_program = main.
+      IF sy-subrc = 0.
+        node-id = prior-id.
+      ELSEIF current-id = |{ current-object_type }:{ main }:{ current-physical_include }:{ current-object_name }|
+          OR line_exists( graph-nodes[ id = node-id ] ).
+        node-id = |{ block-kind }:{ main }:{ doc-physical }:{ block-name }|.
+      ENDIF.
     ENDIF.
     node-source_target = doc-info-source_target.
     node-source_target-start_line = block-first.
@@ -1179,8 +1192,13 @@ CLASS zcl_ai_call_hierarchy IMPLEMENTATION.
     IF current-object_type = 'FORM'. incoming_form( ). RETURN. ENDIF.
     IF current-object_type = 'LOCAL_METH'. incoming_local( ). RETURN. ENDIF.
     " 引用工具已经验证了可见性、活动版本、操作数位置和绑定。
-    DATA(found) = refs->find_references( VALUE #( object_type = current-object_type object_name = current-object_name
-      package_name = options-package_name max_results = options-max_results ) ).
+    TYPES: BEGIN OF ty_extra, owner TYPE ty_node, site TYPE zcl_ai_references=>ty_hit, END OF ty_extra.
+    DATA: found TYPE zcl_ai_references=>ty_result, origins TYPE zcl_ai_references=>ty_origins,
+          extra TYPE STANDARD TABLE OF ty_extra WITH EMPTY KEY.
+    refs->find_bound( EXPORTING input = VALUE #( object_type = current-object_type object_name = current-object_name
+                        package_name = options-package_name max_results = options-max_results )
+                        reuse = COND abap_bool( WHEN current-level + 1 < options-depth THEN abap_true )
+                      IMPORTING result = found origins = origins ).
     IF found-status <> 'OK'. issue( found-status ). RETURN. ENDIF.
     IF found-coverage-complete IS INITIAL. issue( found-coverage-stop_reason ). ENDIF.
     LOOP AT found-index_only INTO DATA(unverified). issue( unverified-reason ). ENDLOOP.
@@ -1196,6 +1214,31 @@ CLASS zcl_ai_call_hierarchy IMPLEMENTATION.
       ENDIF.
       DATA owner TYPE ty_node.
       CLEAR owner.
+      " 同一物理点可能仅在部分宿主成立。逐点继承编译绑定，不按目录候选扩散。
+      IF line_exists( origins[ physical = doc->physical row = site-operand_line
+                              col = site-operand_column relation = site-relation ] ).
+        owner = owner_at( doc = doc->* hit = site ).
+        IF owner-object_type = 'LOCAL_METH' OR owner-object_type = 'FORM' OR owner-object_type = 'MODULE'.
+          DATA(first_host) = abap_true.
+          LOOP AT origins INTO DATA(origin) WHERE physical = doc->physical AND row = site-operand_line
+              AND col = site-operand_column AND relation = site-relation.
+            owner-main_program = origin-master.
+            owner-id = |{ owner-object_type }:{ origin-master }:{ doc->physical }:{ owner-object_name }|.
+            " 结果限额优先覆盖不同物理点，再补同点的其他宿主。额外留一项触发原截断提示。
+            IF first_host = abap_true.
+              add_site( other = owner hit = site ).
+              IF halted = abap_true. RETURN. ENDIF.
+              first_host = abap_false.
+            ELSEIF lines( extra ) <= options-max_results.
+              APPEND VALUE #( owner = owner site = site ) TO extra.
+            ENDIF.
+            IF origin-compiler IS BOUND AND lines( prepared ) < 12.
+              INSERT VALUE #( master = origin-master instance = origin-compiler ) INTO TABLE prepared.
+            ENDIF.
+          ENDLOOP.
+          CONTINUE.
+        ENDIF.
+      ENDIF.
       DATA home TYPE progname.
       CLEAR home.
       IF doc->info-object_type = 'PROG'. home = doc->physical.
@@ -1205,6 +1248,11 @@ CLASS zcl_ai_call_hierarchy IMPLEMENTATION.
         IF lines( homes ) = 1 AND zcl_ai_repository=>may_read_program( homes[ 1 ] ) = abap_true. home = homes[ 1 ]. ENDIF.
       ENDIF.
       owner = owner_at( doc = doc->* hit = site main = home ).
+      " 类池内的局部实现沿用引用核验所用的活动类归属，不依赖 Include 的唯一宿主索引。
+      IF owner-object_type = 'LOCAL_METH' AND site-relation = 'METHOD_CALL' AND doc->info-owner_type = 'CLAS'.
+        DATA(pool) = cl_oo_classname_service=>get_classpool_name( CONV #( doc->info-owner_name ) ).
+        IF zcl_ai_repository=>may_read_program( pool ) = abap_true. owner-main_program = pool. ENDIF.
+      ENDIF.
       IF owner IS INITIAL.
         issue( 'CALLER_SCOPE_UNRESOLVED' ).
         owner-object_type = 'UNRESOLVED_CALLER'. owner-object_name = site-caller_name.
@@ -1213,6 +1261,10 @@ CLASS zcl_ai_call_hierarchy IMPLEMENTATION.
       ENDIF.
       add_site( other = owner hit = site ).
       IF halted = abap_true. EXIT. ENDIF.
+    ENDLOOP.
+    LOOP AT extra INTO DATA(branch).
+      IF halted = abap_true. RETURN. ENDIF.
+      add_site( other = branch-owner hit = branch-site ).
     ENDLOOP.
     IF found-coverage-stop_reason = 'RESULT_LIMIT'.
       graph-coverage-stop_reason = 'RESULT_LIMIT'.
@@ -1486,8 +1538,14 @@ CLASS zcl_ai_call_hierarchy IMPLEMENTATION.
         ENDIF.
         IF inactive IS NOT INITIAL. <ctx>-issue = 'INACTIVE_COMPILER_CONTEXT'.
         ELSE.
-          CREATE OBJECT <ctx>-instance EXPORTING p_name = master EXCEPTIONS OTHERS = 1.
-          IF sy-subrc <> 0. <ctx>-issue = 'COMPILER_UNAVAILABLE'. ENDIF.
+          " 复用只省去再次编译。成员关系、权限、活动版本和上下文限额均按原路径复核。
+          READ TABLE prepared INTO DATA(prior) WITH TABLE KEY master = master.
+          IF sy-subrc = 0 AND prior-instance IS BOUND.
+            <ctx>-instance = prior-instance.
+          ELSE.
+            CREATE OBJECT <ctx>-instance EXPORTING p_name = master EXCEPTIONS OTHERS = 1.
+            IF sy-subrc <> 0. <ctx>-issue = 'COMPILER_UNAVAILABLE'. ENDIF.
+          ENDIF.
         ENDIF.
       ENDIF.
     ENDIF.
@@ -1921,3 +1979,4 @@ CLASS zcl_ai_call_hierarchy IMPLEMENTATION.
     ENDWHILE.
   ENDMETHOD.
 ENDCLASS.
+

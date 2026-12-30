@@ -71,10 +71,17 @@ ZAI_CHAT_ASYNC
 
 ## PROG
 
+前台报表直接引入 SESSION、STORE、VIEW、APP。SESSION 按下列顺序引入五个必需的共享 Include，后台函数池通过 TOP 共用同一入口。导出时将共享入口和五个依赖取自同一活动版本，每个 Include 都应同时有 `.prog.abap` 和 `.prog.xml`。逐项核对 XML 中的对象名和 `SUBC=I`，保留原生文本池。核对清单时分别计算活动源码、交付源码和对象描述的指纹。
+
 ```text
 ZLLM_CHAT
 ZLLM_CHAT_APP
 ZLLM_CHAT_SESSION
+ZLLM_CHAT_S_EVIDENCE
+ZLLM_CHAT_S_INPUT
+ZLLM_CHAT_S_TOOLS
+ZLLM_CHAT_S_KNOWLEDGE
+ZLLM_CHAT_S_FORMAT
 ZLLM_CHAT_STORE
 ZLLM_CHAT_VIEW
 ```

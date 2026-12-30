@@ -57,7 +57,9 @@ CLASS lcl_chat_worker IMPLEMENTATION.
     ENDIF.
 
     TRY.
-        DATA(request) = zcl_ai_chat_async_pipe=>decode_request( payload ).
+        DATA request TYPE zcl_ai_chat_async_pipe=>ty_request.
+        zcl_ai_chat_async_pipe=>decode_request( EXPORTING payload = payload
+          IMPORTING binding = DATA(binding) RECEIVING request = request ).
       CATCH cx_root.
         error = '无法读取异步问题参数。'. RETURN.
     ENDTRY.
@@ -87,7 +89,7 @@ CLASS lcl_chat_worker IMPLEMENTATION.
     ENDIF.
     IF action <> 'RESUME' AND zcl_ai_chat_async_pipe=>consume_skill_snapshot( request_id = request_id
         skill_snapshot_json = request-skill_snapshot_json snapshot_json = request-snapshot_json
-        binding = zcl_ai_chat_async_pipe=>deep_binding( request ) ) = abap_false.
+        binding = binding ) = abap_false.
       error = '本题技能或历史快照已失效，请重新发起问题。'. RETURN.
     ENDIF.
     zcl_ai_chat_async_pipe=>set_worker_context( ).
@@ -242,7 +244,7 @@ CLASS lcl_chat_worker IMPLEMENTATION.
           zcl_ai_chat_async_pipe=>publish_progress( request_id = gv_progress_id phase = 'PREPARE' ).
         ENDIF.
         result-error = go_session->send( iv_prompt = prompt iv_request_id = gv_request
-          iv_image_context = result-image_context it_frozen_skills = frozen iv_review_enabled = request-review_enabled ).
+          iv_image_context = result-image_context it_frozen_skills = frozen ).
       ENDIF.
       result-skill_notice = go_session->get_skill_notice( ).
     ENDIF.

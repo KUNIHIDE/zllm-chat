@@ -18,7 +18,6 @@ CLASS zcl_ai_chat_async_pipe DEFINITION PUBLIC FINAL CREATE PRIVATE.
              resume_of_request TYPE sysuuid_c32,
              conversation_id TYPE sysuuid_c32,
              finish_from_checkpoint TYPE abap_bool,
-             review_enabled TYPE abap_bool,
              image_mime TYPE string,
              image_context TYPE string,
              snapshot_json TYPE string,
@@ -76,7 +75,8 @@ CLASS zcl_ai_chat_async_pipe DEFINITION PUBLIC FINAL CREATE PRIVATE.
            END OF ty_deep_link.
 
     CLASS-METHODS encode_request IMPORTING request TYPE ty_request RETURNING VALUE(payload) TYPE xstring.
-    CLASS-METHODS decode_request IMPORTING payload TYPE xstring RETURNING VALUE(request) TYPE ty_request.
+    CLASS-METHODS decode_request IMPORTING payload TYPE xstring EXPORTING binding TYPE string
+                                 RETURNING VALUE(request) TYPE ty_request.
     CLASS-METHODS encode_result IMPORTING result TYPE ty_result RETURNING VALUE(payload) TYPE xstring.
     CLASS-METHODS decode_result IMPORTING payload TYPE xstring RETURNING VALUE(result) TYPE ty_result.
     CLASS-METHODS wire_messages IMPORTING messages TYPE zllm_msgs RETURNING VALUE(result) TYPE ty_messages.
@@ -157,7 +157,15 @@ CLASS zcl_ai_chat_async_pipe IMPLEMENTATION.
   METHOD decode_request.
     CHECK payload IS NOT INITIAL.
     DATA(json) = cl_abap_codepage=>convert_from( source = payload codepage = 'UTF-8' ).
-    zcl_llm_common=>from_json( EXPORTING json = json CHANGING data = request ).
+    " 旧请求按原封存串核验一次。旧标志只参与绑定校验，不进入会话及新请求。
+    DATA BEGIN OF wire.
+    INCLUDE TYPE ty_request.
+    DATA review_enabled TYPE abap_bool.
+    DATA END OF wire.
+    zcl_llm_common=>from_json( EXPORTING json = json CHANGING data = wire ).
+    MOVE-CORRESPONDING wire TO request.
+    binding = deep_binding( request ).
+    IF wire-review_enabled = abap_true. binding = binding && '/REVIEW'. ENDIF.
   ENDMETHOD.
 
   METHOD encode_result.
@@ -555,8 +563,6 @@ CLASS zcl_ai_chat_async_pipe IMPLEMENTATION.
     IF request-conversation_id IS NOT INITIAL.
       binding = |{ request-conversation_id }/{ request-resume_of_request }/{ request-finish_from_checkpoint }|.
     ENDIF.
-    " 保留旧请求的封存口径，仅显式开启时追加标志。
-    IF request-review_enabled = abap_true. binding = binding && '/REVIEW'. ENDIF.
   ENDMETHOD.
 
   METHOD lock_deep_link.
@@ -628,3 +634,4 @@ CLASS zcl_ai_chat_async_pipe IMPLEMENTATION.
     IF gv_worker_context = abap_true. result = 'ZAI'. ENDIF.
   ENDMETHOD.
 ENDCLASS.
+

@@ -9,7 +9,6 @@ CLASS lcl_chat_store DEFINITION FINAL CREATE PRIVATE.
              revision TYPE i,
              pinned TYPE abap_bool,
              deep_mode TYPE abap_bool,
-             review_enabled TYPE abap_bool,
            END OF ty_entry,
            ty_entries TYPE STANDARD TABLE OF ty_entry WITH EMPTY KEY.
 
@@ -36,7 +35,6 @@ CLASS lcl_chat_store DEFINITION FINAL CREATE PRIVATE.
         it_muted_deployments TYPE lcl_chat_session=>ty_skill_names OPTIONAL
       EXPORTING es_entry TYPE ty_entry ev_error TYPE string.
     CLASS-METHODS set_deep_mode IMPORTING iv_id TYPE sysuuid_c32 iv_deep TYPE abap_bool
-        iv_review_enabled TYPE abap_bool OPTIONAL
       RETURNING VALUE(rv_error) TYPE string.
     CLASS-METHODS get_font_scale RETURNING VALUE(rv_scale) TYPE i.
     CLASS-METHODS save_font_scale IMPORTING iv_scale TYPE i RETURNING VALUE(rv_error) TYPE string.
@@ -175,11 +173,10 @@ CLASS lcl_chat_store IMPLEMENTATION.
       INTO CORRESPONDING FIELDS OF rs_entry WHERE relid = 'CH' AND owner = sy-uname AND conv_id = iv_id AND srtf2 = 0.
     CHECK sy-subrc = 0.
     DATA(ls_key) = VALUE ty_key( owner = sy-uname conv_id = iv_id ).
-    " 偏好与消息快照分开保存。旧档只恢复已有字段，缺省关闭复核。
-    IMPORT deep_mode = rs_entry-deep_mode review_enabled = rs_entry-review_enabled
+    " 按名称只读取查证模式，兼容旧档中的其他偏好。
+    IMPORT deep_mode = rs_entry-deep_mode
       FROM DATABASE zllm_chat_hist(ch) ID ls_key.
     rs_entry-deep_mode = boolc( rs_entry-deep_mode = abap_true ).
-    rs_entry-review_enabled = boolc( rs_entry-review_enabled = abap_true ).
   ENDMETHOD.
 
   METHOD read_run_logs.
@@ -250,7 +247,7 @@ CLASS lcl_chat_store IMPLEMENTATION.
     DATA muted TYPE lcl_chat_session=>ty_skill_names.
     IF it_muted_deployments IS SUPPLIED. muted = it_muted_deployments.
     ELSE. muted = read_muted_deployments( is_entry-conv_id ). ENDIF.
-    EXPORT format = gc_format snapshot = ls_saved deep_mode = is_entry-deep_mode review_enabled = is_entry-review_enabled
+    EXPORT format = gc_format snapshot = ls_saved deep_mode = is_entry-deep_mode
       run_logs = logs muted_deployments = muted
       TO DATABASE zllm_chat_hist(ch) FROM ls_row ID ls_key COMPRESSION ON.
     IF sy-subrc <> 0. rv_error = '会话存档写入失败，请重试。'. ENDIF.
@@ -296,7 +293,9 @@ CLASS lcl_chat_store IMPLEMENTATION.
     DATA blobs TYPE zcl_ai_chat_files=>ty_blobs.
     DATA staged TYPE STANDARD TABLE OF sysuuid_c32 WITH EMPTY KEY.
     DATA(bytes) = 0.
+    DATA fresh TYPE abap_bool.
     LOOP AT cards INTO DATA(card).
+      CLEAR fresh.
       READ TABLE existing WITH TABLE KEY file-id = card-file-id INTO DATA(blob).
       IF sy-subrc <> 0.
         READ TABLE copied WITH TABLE KEY file-id = card-file-id INTO blob.
@@ -308,10 +307,11 @@ CLASS lcl_chat_store IMPLEMENTATION.
           blob-body = zcl_ai_chat_files=>make_text( answer ).
         ELSE.
           blob = zcl_ai_chat_files=>pending( card-file-id ).
-          APPEND card-file-id TO staged.
+          fresh = abap_true.
         ENDIF.
       ENDIF.
-      IF blob-file-id <> card-file-id OR blob-body IS INITIAL.
+      IF blob-file-id <> card-file-id OR blob-body IS INITIAL
+         OR ( fresh = abap_true AND blob-file-from_answer <> card-file-from_answer ).
         rv_error = '无法归档下载文件，文件内容为空、超限或已过期。'. RETURN.
       ENDIF.
       blob-file-bytes = xstrlen( blob-body ).
@@ -319,6 +319,7 @@ CLASS lcl_chat_store IMPLEMENTATION.
       IF bytes > zcl_ai_chat_files=>max_archive_bytes.
         rv_error = '此会话的文件已超过 8 MiB。'. RETURN.
       ENDIF.
+      IF fresh = abap_true. APPEND card-file-id TO staged. ENDIF.
       INSERT blob INTO TABLE blobs.
     ENDLOOP.
     IF blobs <> existing.
@@ -332,7 +333,7 @@ CLASS lcl_chat_store IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD download_file.
-    CLEAR: es_file, ev_error.
+    CLEAR es_file.
     ev_error = '此会话中没有可下载的文件。'.
     CHECK zcl_ai_chat_files=>valid_id( iv_id ) = abap_true AND zcl_ai_chat_files=>valid_id( iv_file ) = abap_true.
     DATA(lock_error) = lock_owner( 'S' ).
@@ -617,12 +618,11 @@ CLASS lcl_chat_store IMPLEMENTATION.
         DATA(entry) = read_header( iv_id ).
         IF entry-revision <= 0.
           rv_error = '当前会话已被删除，无法保存查证模式。'.
-        ELSEIF entry-deep_mode <> iv_deep OR ( iv_review_enabled IS SUPPLIED AND entry-review_enabled <> iv_review_enabled ).
+        ELSEIF entry-deep_mode <> iv_deep.
           read_snapshot( EXPORTING iv_id = iv_id IMPORTING es_snapshot = DATA(snapshot) ev_error = rv_error ).
           IF rv_error IS INITIAL.
             " 偏好变更不改聊天时间和版本，聊天与技能保存沿用数据库中的最新选择。
             entry-deep_mode = iv_deep.
-            IF iv_review_enabled IS SUPPLIED. entry-review_enabled = iv_review_enabled. ENDIF.
             rv_error = write_snapshot( is_entry = entry is_snapshot = snapshot ).
           ENDIF.
         ENDIF.

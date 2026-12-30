@@ -37,6 +37,28 @@ def error(code: str, status: int):
     return json_response({"error": {"code": code}}, status_code=status)
 
 
+def rank_fenginfo_hits(query, hits):
+    """Rank only evidence returned by the search. Never infer a full article from a hit."""
+    if not isinstance(hits, list) or not 2 <= len(hits) <= 20:
+        return
+    if not all(isinstance(hit, dict) and isinstance(hit.get("title"), str)
+               and isinstance(hit.get("excerpt", ""), str) for hit in hits):
+        return
+    # Preserve word boundaries around technical codes, allow space at script boundaries.
+    parts = re.findall(r"[A-Z0-9_]+|[^A-Z0-9_\s]+", query)
+    left = r"(?<![A-Z0-9_])" if query[0].isascii() else ""
+    right = r"(?![A-Z0-9_])" if query[-1].isascii() else ""
+    token = re.compile(left + r"\s*".join(map(re.escape, parts)) + right, re.I | re.ASCII)
+
+    def score(hit):
+        title = bool(token.search(hit["title"]))
+        # REST may omit the excerpt. The HTML fallback extracts the article fragment.
+        excerpt = bool(token.search(hit.get("excerpt", "")[:500]))
+        return title + excerpt, title
+
+    hits.sort(key=score, reverse=True)
+
+
 def normalize_completion(data):
     """只接受本次推理的结束字段，桥接状态不由上游指定。"""
     choice = data["choices"][0]
@@ -213,6 +235,13 @@ class ZllmChatBridge(Star):
                 document = json.loads(raw_result)
                 if not isinstance(document, dict) or document.get("status") not in {"OK", "PARTIAL", "NO_MATCH", "ERROR"}:
                     return error("INVALID_FENGINFO_RESPONSE", 502)
+                if document["status"] in {"OK", "PARTIAL"}:
+                    if field == "query":
+                        rank_fenginfo_hits(value, document.get("hits"))
+                    elif document.get("url", value) != value:
+                        return error("INVALID_FENGINFO_RESPONSE", 502)
+                    elif document.get("missing_pages") or document.get("content_state") == "PARTIAL":
+                        document["status"] = document["content_state"] = "PARTIAL"
                 return json_response(document, headers={"Cache-Control": "no-store"})
             except TimeoutError:
                 return error("FENGINFO_TIMEOUT", 504)

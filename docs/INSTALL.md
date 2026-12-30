@@ -20,6 +20,20 @@ SQL 样例重查还需要目标系统具备 ZMM020 对应的活动报表、DDIC 
 
 `zllm_chat.prog.screen_0100.abap` 保存屏幕流程逻辑。流程引用的四个模块均出现在主报表中。报表 XML 包含屏幕 0100、GUI 状态 `STATUS_0100` 和文本池。事务 XML 指向 `ZLLM_CHAT` 的屏幕 0100。后续重新导出时可复用按类型整理的名单。[按对象导出](EXPORT.md)
 
+### 共享会话依赖
+
+前台报表 `ZLLM_CHAT` 依次直接引入 `ZLLM_CHAT_SESSION`、`ZLLM_CHAT_STORE`、`ZLLM_CHAT_VIEW`、`ZLLM_CHAT_APP`。后台函数池 `SAPLZAI_CHAT_ASYNC` 通过 `LZAI_CHAT_ASYNCTOP` 依次引入 SESSION 和 STORE。两个入口共用同一套本地类，在 SESSION 中按以下顺序各引入一次。
+
+1. `ZLLM_CHAT_S_EVIDENCE`
+2. `ZLLM_CHAT_S_INPUT`
+3. `ZLLM_CHAT_S_TOOLS`
+4. `ZLLM_CHAT_S_KNOWLEDGE`
+5. `ZLLM_CHAT_S_FORMAT`
+
+导入前按[对象清单](OBJECTS.csv)核对共享入口及五个依赖的源码和原生 XML。六件均为独立的 `R3TR PROG` 对象，子类型为 `I`，源包为 `Z001`。先备齐同版依赖，再成套激活。缺件、重复、顺序不符或混版时停止。分别对前后台宿主执行整程序语法检查和生成，确认可按指定宿主定位五个 Include 的活动源码。
+
+回退时先恢复原共享入口，生成并核对两个宿主，确认没有剩余引用后再按变更流程处置新增 Include。保留 STORE 和现有用户存档。
+
 ## 1. 准备安装包与目标包
 
 准备 JSON 库、`llm_client` 的 `702` 分支和本应用三个独立的安装包。按上游版本记录选择已验证或准备在沙箱验证的版本。应用 ZIP 应保留根目录的 `.abapgit.xml` 和完整的 `src/`，源码使用 LF 换行。[依赖与兼容性](DEPENDENCIES.md)
@@ -30,7 +44,7 @@ SQL 样例重查还需要目标系统具备 ZMM020 对应的活动报表、DDIC 
 
 1. 用英语登录目标开发系统，运行已安装的 abapGit。在 **New Offline** 中指定项目名称和目标包，选择 **Import ZIP**，检查对象列表，再执行 **Pull ZIP**。[abapGit 离线导入](https://docs.abapgit.org/user-guide/projects/offline/import-zip.html)
 2. 依次安装并激活 JSON 库、LLM 客户端，再导入聊天应用。对于已安装的依赖，先核实版本与活动状态。每次 Pull 后处理激活错误，再继续下一个仓库。
-3. 在 SE24 核实 `Z_UI2_JSON`、`ZCL_LLM_FACTORY`、`ZCL_LLM_CLIENT_BASE` 和 `ZCL_LLM_SO_JS_OA` 已活动。激活 `ZCL_AI_ASTRBOT_CLIENT` 后激活聊天应用。先激活 `ZLLM_CHAT_HIST` 透明表，再激活 `EZLLM_CHAT_OWNER` 锁对象，由 SAP 生成锁函数。在 SE80 检查 `ZLLM_CHAT`、四个 Include、屏幕 `0100` 和 GUI 状态 `STATUS_0100`，在 SE93 检查事务 `ZAI` 指向程序 `ZLLM_CHAT` 的屏幕 `0100`。传输包含表定义，目标客户端留存本地会话数据。
+3. 在 SE24 核实 `Z_UI2_JSON`、`ZCL_LLM_FACTORY`、`ZCL_LLM_CLIENT_BASE` 和 `ZCL_LLM_SO_JS_OA` 已活动。激活 `ZCL_AI_ASTRBOT_CLIENT` 后激活聊天应用。先激活 `ZLLM_CHAT_HIST` 透明表，再激活 `EZLLM_CHAT_OWNER` 锁对象，由 SAP 生成锁函数。在 SE80 检查 `ZLLM_CHAT`、四个直接 Include 和五个共享间接依赖、屏幕 `0100` 和 GUI 状态 `STATUS_0100`，在 SE93 检查事务 `ZAI` 指向程序 `ZLLM_CHAT` 的屏幕 `0100`。传输包含表定义，目标客户端留存本地会话数据。
 4. 安装或更新后确认 abapGit 差异中没有遗漏的类，并检查所有改动对象已激活。若 ZAI 只提示「未能接收后台查证结果」，先查同一时刻的 ST22。若 `ZCL_AI_TRANSPORT_READER` 的转储指出 `MAY_READ_DIRECTORY` 不存在，比较 `ZCL_AI_TRANSPORT_READER` 与 `ZCL_AI_REPOSITORY`，将旧版对象同步到同一提交后重新激活。
 
 ## 3. 配置目标客户端

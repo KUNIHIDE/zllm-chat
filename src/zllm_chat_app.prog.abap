@@ -17,8 +17,7 @@ CLASS lcl_chat_app DEFINITION FINAL.
                                 iv_ticket TYPE string OPTIONAL
                                 iv_font_scale TYPE i OPTIONAL
                                 iv_chat_mode TYPE string OPTIONAL
-                                iv_mode_revision TYPE i OPTIONAL
-                                iv_review_mode TYPE string OPTIONAL.
+                                iv_mode_revision TYPE i OPTIONAL.
     " aRFC 只允许公开的回调方法。该方法只接收和暂存结果。
     METHODS receive_run IMPORTING p_task TYPE clike.
 
@@ -59,7 +58,6 @@ CLASS lcl_chat_app DEFINITION FINAL.
     DATA mv_ticket_used TYPE abap_bool.
     DATA mv_font_scale TYPE i VALUE 100.
     DATA mv_deep_mode TYPE abap_bool.
-    DATA mv_review_enabled TYPE abap_bool.
     DATA mv_mode_revision TYPE i.
     DATA mv_paused TYPE abap_bool.
     DATA mv_retry_available TYPE abap_bool.
@@ -79,7 +77,6 @@ CLASS lcl_chat_app DEFINITION FINAL.
     DATA mv_link_task TYPE sysuuid_c32.
     DATA mv_link_restored TYPE abap_bool.
     DATA mv_run_prompt TYPE string.
-    DATA mv_run_review_enabled TYPE abap_bool.
     DATA mt_run_skills TYPE lcl_chat_session=>ty_skill_names.
     DATA mv_run_skill_snapshot_json TYPE string.
     DATA mv_run_skill_notice TYPE string.
@@ -127,8 +124,8 @@ CLASS lcl_chat_app DEFINITION FINAL.
     METHODS preview_skill IMPORTING iv_content TYPE xstring.
     METHODS skill_page RETURNING VALUE(rs_page) TYPE zcl_ai_skill_manager=>ty_result.
     METHODS skill_panel RETURNING VALUE(rs_panel) TYPE lcl_chat_view=>ty_skill_panel.
-    METHODS send_prompt IMPORTING iv_prompt TYPE string iv_deep TYPE abap_bool iv_review_enabled TYPE abap_bool.
-    METHODS apply_chat_mode IMPORTING iv_deep TYPE abap_bool iv_revision TYPE i iv_review_enabled TYPE abap_bool
+    METHODS send_prompt IMPORTING iv_prompt TYPE string iv_deep TYPE abap_bool.
+    METHODS apply_chat_mode IMPORTING iv_deep TYPE abap_bool iv_revision TYPE i
       RETURNING VALUE(rv_error) TYPE string.
     METHODS run_action IMPORTING iv_action TYPE string.
     METHODS register_deep RETURNING VALUE(rv_error) TYPE string.
@@ -200,7 +197,6 @@ CLASS lcl_chat_app IMPLEMENTATION.
       ms_saved = snapshot.
       ms_live_snapshot = snapshot.
       mv_deep_mode = entry-deep_mode.
-      mv_review_enabled = entry-review_enabled.
       mt_run_logs = run_logs.
       mt_muted_deployments = muted.
       restore_deep_link( ).
@@ -210,7 +206,7 @@ CLASS lcl_chat_app IMPLEMENTATION.
   METHOD reset_session.
     IF mv_busy = abap_false AND mv_link_task IS INITIAL. zcl_ai_chat_async_pipe=>clear_progress( mv_progress_id ). ENDIF.
     close_worker( ).
-    CLEAR: ms_entry, ms_saved, mv_history_page, mv_save_error, mv_skill_panel, mv_deep_mode, mv_review_enabled,
+    CLEAR: ms_entry, ms_saved, mv_history_page, mv_save_error, mv_skill_panel, mv_deep_mode,
       mt_muted_deployments,
       mv_skill_owner, mv_skill_keyword, mv_skill_state, mv_skill_after.
     mv_skill_scope = 'P'.
@@ -219,7 +215,7 @@ CLASS lcl_chat_app IMPLEMENTATION.
       mv_paused, mv_paused_request_id, mv_retry_available,
       mv_deep_task_id, mv_deep_reconnects, mv_reconnect_pending, mv_link_task, mv_link_restored,
       mv_progress_id, ms_run_log, mt_run_logs,
-      mv_run_prompt, mv_run_review_enabled, mt_run_skills, mv_run_skill_snapshot_json, mv_run_skill_notice, ms_run_base, mt_run_base_messages.
+      mv_run_prompt, mt_run_skills, mv_run_skill_snapshot_json, mv_run_skill_notice, ms_run_base, mt_run_base_messages.
     clear_skill_preview( ).
   ENDMETHOD.
 
@@ -237,7 +233,6 @@ CLASS lcl_chat_app IMPLEMENTATION.
     ENDIF.
     IF entry-conv_id IS INITIAL.
       entry-deep_mode = mv_deep_mode.
-      entry-review_enabled = mv_review_enabled.
     ENDIF.
     DATA(source) = COND sysuuid_c32( WHEN iv_copy = abap_true THEN ms_entry-conv_id ).
     DATA muted TYPE lcl_chat_session=>ty_skill_names.
@@ -391,14 +386,11 @@ CLASS lcl_chat_app IMPLEMENTATION.
     ENDIF.
     CLEAR mv_entry_new_pending.
 
-    " 两项偏好共用同一页面修订号。发送时使用随表单提交的值，即使新一轮切换已先到达。
-    DATA(review_enabled) = mv_review_enabled.
-    IF iv_review_mode IS NOT INITIAL. review_enabled = boolc( iv_review_mode = 'on' ). ENDIF.
+    " 查证模式按页面修订号更新。发送时使用随表单提交的值，即使新一轮切换已先到达。
     IF iv_action = 'CHAT_MODE'.
       CHECK iv_chat_mode = 'normal' OR iv_chat_mode = 'deep'.
-      CHECK iv_review_mode IS INITIAL OR iv_review_mode = 'on' OR iv_review_mode = 'off'.
       DATA(mode_error) = apply_chat_mode( iv_deep = boolc( iv_chat_mode = 'deep' )
-        iv_revision = iv_mode_revision iv_review_enabled = review_enabled ).
+        iv_revision = iv_mode_revision ).
       IF mode_error IS NOT INITIAL. MESSAGE mode_error TYPE 'S' DISPLAY LIKE 'E'. ENDIF.
       RETURN.
     ENDIF.
@@ -431,15 +423,14 @@ CLASS lcl_chat_app IMPLEMENTATION.
         refresh( iv_patch = 'STATUS' ).
         RETURN.
       ENDIF.
-      IF iv_chat_mode IS NOT INITIAL OR iv_review_mode IS NOT INITIAL.
-        IF ( iv_chat_mode IS NOT INITIAL AND iv_chat_mode <> 'normal' AND iv_chat_mode <> 'deep' )
-          OR ( iv_review_mode IS NOT INITIAL AND iv_review_mode <> 'on' AND iv_review_mode <> 'off' ).
+      IF iv_chat_mode IS NOT INITIAL.
+        IF iv_chat_mode <> 'normal' AND iv_chat_mode <> 'deep'.
           mv_status = '无法识别查证模式，请重新选择。'.
           refresh( iv_patch = 'STATUS' ).
           RETURN.
         ENDIF.
-        IF iv_chat_mode IS NOT INITIAL. deep = boolc( iv_chat_mode = 'deep' ). ENDIF.
-        mode_error = apply_chat_mode( iv_deep = deep iv_revision = iv_mode_revision iv_review_enabled = review_enabled ).
+        deep = boolc( iv_chat_mode = 'deep' ).
+        mode_error = apply_chat_mode( iv_deep = deep iv_revision = iv_mode_revision ).
         IF mode_error IS NOT INITIAL.
           mv_status = mode_error.
           refresh( iv_patch = 'STATUS' ).
@@ -479,13 +470,13 @@ CLASS lcl_chat_app IMPLEMENTATION.
           CLEAR ls_draft-draft_prompt.
           reuse_action( action = 'REUSE_FROM_CHAT' payload = iv_prompt token = '' draft = ls_draft ).
         ELSE.
-          send_prompt( iv_prompt = iv_prompt iv_deep = deep iv_review_enabled = review_enabled ).
+          send_prompt( iv_prompt = iv_prompt iv_deep = deep ).
         ENDIF.
       WHEN 'Q2'.
         quick_prompt( EXPORTING iv_program = iv_program iv_detail = iv_prompt
                       IMPORTING ev_prompt = lv_prompt ev_error = mv_status ).
         IF mv_status IS INITIAL.
-          send_prompt( iv_prompt = lv_prompt iv_deep = deep iv_review_enabled = review_enabled ).
+          send_prompt( iv_prompt = lv_prompt iv_deep = deep ).
         ELSE.
           refresh( iv_patch = 'STATUS' ).
         ENDIF.
@@ -1006,14 +997,12 @@ CLASS lcl_chat_app IMPLEMENTATION.
   METHOD apply_chat_mode.
     CHECK iv_revision >= mv_mode_revision.
     mv_mode_revision = iv_revision.
-    CHECK mv_deep_mode <> iv_deep OR mv_review_enabled <> iv_review_enabled.
+    CHECK mv_deep_mode <> iv_deep.
     IF ms_entry-conv_id IS NOT INITIAL.
-      rv_error = lcl_chat_store=>set_deep_mode( iv_id = ms_entry-conv_id iv_deep = iv_deep
-        iv_review_enabled = iv_review_enabled ).
+      rv_error = lcl_chat_store=>set_deep_mode( iv_id = ms_entry-conv_id iv_deep = iv_deep ).
     ENDIF.
     IF rv_error IS INITIAL.
       mv_deep_mode = iv_deep.
-      mv_review_enabled = iv_review_enabled.
     ENDIF.
   ENDMETHOD.
 
@@ -1065,8 +1054,6 @@ CLASS lcl_chat_app IMPLEMENTATION.
     CLEAR ms_run_log.
     CLEAR mv_history_page.
     mv_run_prompt = prompt.
-    " 重试仍使用这次提交时的复核选择。运行中切换只影响下一题。
-    mv_run_review_enabled = iv_review_enabled.
     mv_run_skill_snapshot_json = skills_json.
     mv_run_skill_notice = selector->get_skill_notice( ).
     ms_run_base = base.
@@ -1101,7 +1088,6 @@ CLASS lcl_chat_app IMPLEMENTATION.
     DATA(entry) = ms_entry.
     IF entry-conv_id IS INITIAL.
       entry-deep_mode = mv_deep_mode.
-      entry-review_enabled = mv_review_enabled.
     ENDIF.
     lcl_chat_store=>save( EXPORTING is_snapshot = snapshot is_deep_start = link it_muted_deployments = mt_muted_deployments
       IMPORTING ev_error = rv_error CHANGING cs_entry = entry ).
@@ -1328,9 +1314,6 @@ CLASS lcl_chat_app IMPLEMENTATION.
         ELSEIF iv_new_turn = abap_false.
           action = 'RESUME'.
           request-resume_of_request = mv_paused_request_id.
-        ELSE.
-          " 只有 TURN 提供本题开关，续跑和接回由后台读取原请求。
-          request-review_enabled = mv_run_review_enabled.
         ENDIF.
         IF mv_link_task IS NOT INITIAL.
           request-conversation_id = ms_entry-conv_id.
@@ -1667,7 +1650,7 @@ CLASS lcl_chat_app IMPLEMENTATION.
   METHOD finish_ticket.
     zcl_ai_chat_async_pipe=>clear_progress( mv_progress_id ).
     CLEAR: mv_ticket_used, mv_paused, mv_paused_request_id,
-      mv_retry_available, mv_run_prompt, mv_run_review_enabled, mt_run_skills, mv_run_skill_snapshot_json,
+      mv_retry_available, mv_run_prompt, mt_run_skills, mv_run_skill_snapshot_json,
       mv_deep_task_id, mv_deep_reconnects, mv_reconnect_pending, mv_link_task, mv_link_restored,
       mv_progress_id, ms_run_log,
       mv_run_skill_notice, ms_run_base, mt_run_base_messages.
@@ -1809,7 +1792,6 @@ CLASS lcl_chat_app IMPLEMENTATION.
         ls_history-retry_available = mv_retry_available.
         ls_history-font_scale = mv_font_scale.
         ls_history-deep_mode = mv_deep_mode.
-        ls_history-review_enabled = mv_review_enabled.
         ls_history-run_logs = mt_run_logs.
         IF mv_ticket_used = abap_true.
           ls_history-show_live_run = abap_true.
