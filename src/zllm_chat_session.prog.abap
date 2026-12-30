@@ -69,8 +69,9 @@ CLASS lcl_chat_session DEFINITION.
              selected_skills TYPE ty_skill_names,
            END OF ty_snapshot.
     DATA registered_tools TYPE string READ-ONLY.
+    " 0 表示不限制单题累计用量。单次模型窗口和输出预留独立检查。
     METHODS initialize IMPORTING iv_round_ceiling TYPE i DEFAULT 40
-                                 iv_max_total_tokens TYPE i DEFAULT 1000000
+                                 iv_max_total_tokens TYPE i DEFAULT 0
                                   is_transcript TYPE ty_snapshot OPTIONAL
                        RETURNING VALUE(rv_error) TYPE string.
     CLASS-METHODS validate_image IMPORTING iv_image TYPE xstring
@@ -127,7 +128,7 @@ CLASS lcl_chat_session DEFINITION.
     CONSTANTS gc_calls_per_round TYPE i VALUE 5.
     CONSTANTS gc_same_call_limit TYPE i VALUE 2.
     CONSTANTS gc_tool_ms TYPE i VALUE 60000.
-    CONSTANTS gc_total_ms TYPE i VALUE 240000.
+    CONSTANTS gc_total_ms TYPE i VALUE 360000.
     CONSTANTS gc_deep_total_ms TYPE i VALUE 1800000.
     " 仅深度路由使用实测上下文。单次请求保留输出空间，另为 8 MiB 桥接请求预留转义及工具描述。
     CONSTANTS gc_deep_context TYPE i VALUE 1048576.
@@ -138,6 +139,8 @@ CLASS lcl_chat_session DEFINITION.
     CONSTANTS gc_summary_ms TYPE i VALUE 15000.
     CONSTANTS gc_model_request_ms TYPE i VALUE 90000.
     CONSTANTS gc_context_tokens TYPE i VALUE 1000000.
+    " 旧版恢复要求 token_limit 为正数，是否免除累计限制由 token_waived 表示。
+    CONSTANTS gc_legacy_token_limit TYPE i VALUE 1000000.
     CONSTANTS gc_output_reserve TYPE i VALUE 32000.
     CONSTANTS gc_compact_at_percent TYPE i VALUE 85.
     CONSTANTS gc_source_receipt_chars TYPE i VALUE 32000.
@@ -544,8 +547,8 @@ CLASS lcl_chat_session IMPLEMENTATION.
     DATA ls_details TYPE zif_llm_tool=>tool_details.
     DATA lv_names TYPE string.
 
-    IF iv_max_total_tokens <= 0.
-      rv_error = '累计 Token 上限必须为正数。'.
+    IF iv_max_total_tokens < 0.
+      rv_error = '累计 Token 上限不能为负数。'.
       RETURN.
     ENDIF.
     TRY.
@@ -780,6 +783,7 @@ CLASS lcl_chat_session IMPLEMENTATION.
         registered_tools = lv_names.
         mv_round_ceiling = round_ceiling.
         mv_max_total_tokens = iv_max_total_tokens.
+        mv_token_waived = boolc( mv_max_total_tokens = 0 ).
         CLEAR: mv_pause_message, mv_source_scope.
         ms_restored = is_transcript.
         mv_restored_count = restored_count.
@@ -1361,8 +1365,7 @@ CLASS lcl_chat_session IMPLEMENTATION.
       ms_metrics-stop_reason = 'CONTEXT_LIMIT'.
       ev_error = '本题问题和所选规则超出模型上下文，请取消一部分规则或缩短问题后重发。'. RETURN.
     ENDIF.
-    DATA(token_budget) = COND i( WHEN mv_max_total_tokens > 0 THEN mv_max_total_tokens ELSE gc_context_tokens ).
-    IF estimate >= token_budget - token_budget DIV 10.
+    IF mv_max_total_tokens > 0 AND estimate >= mv_max_total_tokens - mv_max_total_tokens DIV 10.
       ms_metrics-stop_reason = 'TOKEN_BUDGET'.
       ev_error = '本题问题和所选规则超出首轮 Token 预算，请取消一部分规则或缩短问题后重发。'. RETURN.
     ENDIF.
@@ -1933,9 +1936,13 @@ CLASS lcl_chat_session IMPLEMENTATION.
   METHOD check_budget.
     ms_metrics-elapsed_ms = active_elapsed( ).
     CHECK ms_metrics-stop_reason IS INITIAL.
-    " 保留完整收尾时间。最后一轮未作答仍可能需要一次主模型汇总。
-    DATA(summary_reserve) = COND i( WHEN needs_evidence_cards( ) = abap_true
-      THEN gc_model_request_ms + 2 * gc_summary_ms ELSE gc_summary_ms ).
+    " 普通常规路径预留一次汇总请求，证据卡路径保留额外的整理时间。深度预算独立。
+    DATA(with_cards) = needs_evidence_cards( ).
+    DATA(summary_reserve) = COND i(
+      WHEN mv_deep_id IS INITIAL AND with_cards = abap_true THEN 2 * gc_model_request_ms
+      WHEN mv_deep_id IS INITIAL THEN gc_model_request_ms
+      WHEN with_cards = abap_true THEN gc_model_request_ms + 2 * gc_summary_ms
+      ELSE gc_summary_ms ).
     " 新开深度查证轮前，为本轮请求和最终答复各保留一次完整的请求时间。
     " 已在执行的批次沿用原收尾判断，避免在批次中间提前截断。
     IF iv_between_rounds = abap_true AND mv_deep_id IS NOT INITIAL AND mv_sql_scope = abap_false
@@ -2096,9 +2103,12 @@ CLASS lcl_chat_session IMPLEMENTATION.
       DATA(details) = tool->get_tool_details( ).
       DATA(name) = details-name.
       IF skill_tool_allowed( name ) = abap_false OR scope_allowed( name ) = abap_false. CONTINUE. ENDIF.
-      " 自动读首页后及恢复时，深度查证仍可在目标中定位后续源码并核实字典类型。
+      " 入口源码不一定包含实际实现。普通开放调查保留已通过本题范围及技能检查的定位工具。
       IF mv_source_scope = abap_true AND name <> 'READ_SOURCE' AND name <> 'GET_OBJECT_INFO'
          AND name <> 'TRACE_DATA_FLOW' AND name <> 'TRACE_EXECUTION_PATH'
+         AND NOT ( mv_deep_id IS INITIAL AND ms_scope-mode = 'OPEN'
+                   AND ( name = 'SEARCH_SOURCE' OR name = 'QUERY_ADT' OR name = 'READ_DDIC'
+                      OR name = 'FIND_ENHANCEMENT' OR name = 'GET_ENHANCEMENT_INFO' ) )
          AND NOT ( name = 'GET_CALL_HIERARCHY' AND one_procedure = abap_true )
          AND NOT ( ( name = 'READ_DDIC' OR name = 'SEARCH_SOURCE' OR name = 'GET_CALL_HIERARCHY' ) AND mv_deep_id IS NOT INITIAL ).
         IF name <> zcl_ai_tool_generate_file=>gc_name OR file_requested( ) = abap_false. CONTINUE. ENDIF.
@@ -3349,7 +3359,7 @@ CLASS lcl_chat_session IMPLEMENTATION.
         router->add_message( VALUE #( role = zif_llm_client=>role_user content = structure ) ).
       ENDIF.
       " 仅重试一次无工具分类。识别仍失败时保留已有约束，不转入开放式查证。
-      IF sy-index > 1 AND ( ms_metrics-tokens >= mv_max_total_tokens
+      IF sy-index > 1 AND ( ( mv_max_total_tokens > 0 AND ms_metrics-tokens >= mv_max_total_tokens )
           OR active_elapsed( ) + gc_model_request_ms > total_time_limit( ) ). EXIT. ENDIF.
       DATA(reply) = router->execute( user_message = request auto_add_response = abap_false auto_retries = 0 ).
       add_usage( reply ).
@@ -5154,7 +5164,8 @@ CLASS lcl_chat_session IMPLEMENTATION.
       ENDIF.
     ENDLOOP.
     DATA(state) = VALUE ty_deep_state( base = ms_turn_base messages = wire metrics = ms_metrics trace = mt_tool_trace
-      route = ms_action_intent requested_tools = mt_requested_tools round_limit = mv_round_ceiling token_limit = mv_max_total_tokens
+      route = ms_action_intent requested_tools = mt_requested_tools round_limit = mv_round_ceiling
+      token_limit = COND i( WHEN mv_max_total_tokens = 0 THEN gc_legacy_token_limit ELSE mv_max_total_tokens )
       segments = mv_deep_segments token_waived = mv_token_waived compact = mv_compact
       mixed_write = mv_mixed_write source_scope = mv_source_scope sql_scope = mv_sql_scope replay_scope_limited = mv_replay_scope_limited
       sql_plan_round = mv_sql_plan_round sql_checked = mv_sql_sample_checked verified_sql_call = mv_verified_sql_call
@@ -5372,7 +5383,7 @@ CLASS lcl_chat_session IMPLEMENTATION.
           DATA restored_pref TYPE ty_turn_pref.
           IMPORT turn_pref = restored_pref FROM DATA BUFFER payload.
         ENDIF.
-        IF state-messages IS INITIAL OR state-messages[ 1 ]-role <> zif_llm_client=>role_user
+        IF state-token_limit <= 0 OR state-messages IS INITIAL OR state-messages[ 1 ]-role <> zif_llm_client=>role_user
           OR ( restored_pref IS NOT INITIAL AND ( restored_pref-client <> sy-mandt OR restored_pref-owner <> sy-uname
             OR restored_pref-request_id <> iv_id ) ).
           rv_error = '当前账号没有这个可用的查证检查点。'.
@@ -5486,7 +5497,8 @@ CLASS lcl_chat_session IMPLEMENTATION.
           CLEAR: mv_deep_paused, mv_deep_saved_at_call, mv_deep_saved_at_round, mv_last_prompt_chars, mv_last_prompt_tokens.
           mv_elapsed_before = state-metrics-elapsed_ms. mv_started = get_time( ).
           mv_deep_slice_started_ms = mv_elapsed_before.
-          mv_token_waived = state-token_waived. mv_compact = state-compact.
+          mv_token_waived = boolc( mv_max_total_tokens = 0 OR state-token_waived = abap_true ).
+          mv_compact = state-compact.
           mv_mixed_write = state-mixed_write. mv_source_scope = state-source_scope. mv_sql_scope = state-sql_scope.
           mv_replay_scope_limited = state-replay_scope_limited. mv_sql_plan_round = state-sql_plan_round.
           mv_sql_sample_checked = state-sql_checked. mv_verified_sql_call = state-verified_sql_call.
@@ -5642,7 +5654,7 @@ CLASS lcl_chat_session IMPLEMENTATION.
            mv_deep_remote, mv_deep_resume_transport, ms_deep_inflight,
            mv_deep_saved_at_call, mv_deep_saved_at_round, mv_deep_paused,
            mt_requested_tools, mv_tool_catalog_changed,
-           mv_token_waived, mv_source_scope, mv_sql_scope, mv_replay_scope_limited, mv_sql_plan_round,
+           mv_source_scope, mv_sql_scope, mv_replay_scope_limited, mv_sql_plan_round,
            mv_sql_sample_checked, mv_investigation_retried, mv_verified_sql_call,
            mv_group_scope, mv_group_program, mv_group_package, mt_group_nodes, mv_text_sample_checked,
            mv_compact, mv_deep_density, mv_elapsed_before, mv_mixed_write,
@@ -5650,6 +5662,7 @@ CLASS lcl_chat_session IMPLEMENTATION.
            mv_turn_skill_context, mv_candidate_tcode, mv_candidate_status, mt_skill_candidates,
            mt_skill_first, mt_skill_completed, mt_skill_allowed, mt_used_skills, mt_skill_receipts, mv_skill_receipt_withheld,
            mv_skill_restricted, mv_skill_retry.
+    mv_token_waived = boolc( mv_max_total_tokens = 0 ).
     configure_deep_transport( ).
     mv_started = get_time( ).
     DATA(before_turn) = mo_client->get_messages( ).
@@ -6069,6 +6082,12 @@ CLASS lcl_chat_session IMPLEMENTATION.
   METHOD compact_history.
     rt_messages = it_history.
     DATA(context) = action_context( ).
+    IF mv_source_scope = abap_true AND mv_deep_id IS INITIAL AND ms_scope-mode = 'OPEN'
+       AND mt_skill_first IS INITIAL AND read_only_tool( 'SEARCH_SOURCE' ) IS BOUND
+       AND NOT line_exists( mt_tool_trace[ name = 'SEARCH_SOURCE' ] ).
+      context = context && cl_abap_char_utilities=>newline
+        && `入口程序可能只负责挂接。查客户实现时，优先沿已知标题、接口或赋值位置定位，核实实际宿主。仅在范围允许且确需跨程序检索客户源码时，用 CUSTOMER、global_search=true，不带入口程序或包。证据足够即答。`.
+    ENDIF.
     " 只提示本轮确实开放且尚未取得回执的追踪类型，不越过技能首查。
     IF mv_deep_id IS NOT INITIAL AND mt_skill_first IS INITIAL AND ms_scope-object_type <> 'FORM'
        AND ms_action_intent-investigation <> zcl_ai_po_iv_scenario=>gc_investigation.
