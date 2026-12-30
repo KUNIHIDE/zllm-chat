@@ -69,7 +69,7 @@ CLASS lcl_chat_session DEFINITION.
              selected_skills TYPE ty_skill_names,
            END OF ty_snapshot.
     DATA registered_tools TYPE string READ-ONLY.
-    METHODS initialize IMPORTING iv_round_ceiling TYPE i DEFAULT 20
+    METHODS initialize IMPORTING iv_round_ceiling TYPE i DEFAULT 40
                                  iv_max_total_tokens TYPE i DEFAULT 1000000
                                   is_transcript TYPE ty_snapshot OPTIONAL
                        RETURNING VALUE(rv_error) TYPE string.
@@ -120,8 +120,8 @@ CLASS lcl_chat_session DEFINITION.
 
   PRIVATE SECTION.
     CONSTANTS gc_initial_rounds TYPE i VALUE 10.
-    CONSTANTS gc_round_ceiling TYPE i VALUE 20.
-    CONSTANTS gc_max_calls TYPE i VALUE 50.
+    CONSTANTS gc_round_ceiling TYPE i VALUE 40.
+    CONSTANTS gc_max_calls TYPE i VALUE 100.
     CONSTANTS gc_deep_round_ceiling TYPE i VALUE 40.
     CONSTANTS gc_deep_max_calls TYPE i VALUE 100.
     CONSTANTS gc_calls_per_round TYPE i VALUE 5.
