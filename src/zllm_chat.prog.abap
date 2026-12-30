@@ -37,6 +37,7 @@ CLASS lcl_event_receiver IMPLEMENTATION.
     DATA lv_draft_action TYPE string.
     DATA lv_session_id TYPE string.
     DATA lv_file_id TYPE string.
+    DATA lv_url TYPE string.
     DATA lv_skill_payload TYPE string.
     DATA lv_skill_etag TYPE string.
     DATA lv_encoded TYPE string.
@@ -49,7 +50,12 @@ CLASS lcl_event_receiver IMPLEMENTATION.
     DATA lv_mode_revision TYPE i.
     lv_action = action.
     " 先解码完整的 POST 数据，再将动作和正文交给应用层。
-    IF lv_action = 'FILE_DOWNLOAD'.
+    IF lv_action = 'OPEN_URL'.
+      PERFORM get_post_value USING postdata `url_b64` CHANGING lv_encoded.
+      IF strlen( lv_encoded ) BETWEEN 1 AND 16384 AND lv_encoded CO 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'.
+        PERFORM decode_b64url USING lv_encoded CHANGING lv_url.
+      ENDIF.
+    ELSEIF lv_action = 'FILE_DOWNLOAD'.
       PERFORM get_post_value USING postdata `file_id` CHANGING lv_file_id.
     ELSEIF lv_action = 'SEND'.
       PERFORM read_submission USING postdata CHANGING lv_action lv_program lv_prompt lv_error.
@@ -113,7 +119,7 @@ CLASS lcl_event_receiver IMPLEMENTATION.
       ENDIF.
     ENDIF.
     go_app->on_action( iv_action = lv_action iv_program = lv_program iv_prompt = lv_prompt iv_error = lv_error
-      iv_draft_action = lv_draft_action iv_session_id = lv_session_id iv_file_id = lv_file_id
+      iv_draft_action = lv_draft_action iv_session_id = lv_session_id iv_file_id = lv_file_id iv_url = lv_url
       iv_skill_payload = lv_skill_payload iv_skill_etag = lv_skill_etag
       iv_view_token = lv_view_token iv_entry_new = CONV abap_bool( boolc( lv_entry_new = '1' ) )
       iv_ticket = lv_ticket iv_font_scale = lv_font_scale iv_chat_mode = lv_chat_mode

@@ -10,6 +10,7 @@ CLASS lcl_chat_app DEFINITION FINAL.
                                 iv_draft_action TYPE string OPTIONAL
                                 iv_session_id TYPE string OPTIONAL
                                 iv_file_id TYPE string OPTIONAL
+                                iv_url TYPE string OPTIONAL
                                 iv_skill_payload TYPE string OPTIONAL
                                 iv_skill_etag TYPE string OPTIONAL
                                 iv_view_token TYPE string OPTIONAL
@@ -113,6 +114,7 @@ CLASS lcl_chat_app DEFINITION FINAL.
     METHODS read_local_file IMPORTING path TYPE string max_bytes TYPE i
       EXPORTING filename TYPE string content TYPE xstring error TYPE string.
     METHODS clear_attachment.
+    CLASS-METHODS open_url IMPORTING iv_url TYPE string.
     METHODS download_file IMPORTING iv_file TYPE string.
     METHODS skill_action IMPORTING iv_action TYPE string iv_payload TYPE string iv_etag TYPE string.
     METHODS change_deployment_selection IMPORTING iv_skill_id TYPE string iv_active TYPE abap_bool.
@@ -363,9 +365,13 @@ CLASS lcl_chat_app IMPLEMENTATION.
       close( ).
       LEAVE PROGRAM.
     ENDIF.
-    IF iv_action = 'FILE_DOWNLOAD'.
+    IF iv_action = 'FILE_DOWNLOAD' OR iv_action = 'OPEN_URL'.
       CHECK mv_open = abap_true AND mv_view_token IS NOT INITIAL AND iv_view_token = mv_view_token.
-      download_file( iv_file_id ).
+      IF iv_action = 'OPEN_URL'.
+        open_url( iv_url ).
+      ELSE.
+        download_file( iv_file_id ).
+      ENDIF.
       RETURN.
     ENDIF.
     DATA(is_send) = CONV abap_bool( boolc( iv_action = 'SEND' OR iv_action = 'Q2' ) ).
@@ -955,6 +961,25 @@ CLASS lcl_chat_app IMPLEMENTATION.
   METHOD clear_attachment.
     FREE: mt_attachments, mv_image_context.
     CLEAR mv_image_bytes.
+  ENDMETHOD.
+
+  METHOD open_url.
+    " 前端只接收网页地址，不传程序名或命令行参数，不重新装载聊天页面。
+    DATA port TYPE string.
+    IF strlen( iv_url ) BETWEEN 1 AND 4096 AND iv_url NA cl_abap_char_utilities=>cr_lf.
+      FIND REGEX '^https?://[a-z0-9]([a-z0-9-]*[a-z0-9])?([.][a-z0-9]([a-z0-9-]*[a-z0-9])?)*(:([0-9]{1,5}))?([/?#][^[:space:][:cntrl:]<>"\\]*)?$'
+        IN iv_url IGNORING CASE MATCH LENGTH DATA(matched) SUBMATCHES DATA(part1) DATA(part2) DATA(part3) DATA(part4) port.
+      IF sy-subrc = 0 AND matched = strlen( iv_url ) AND ( port IS INITIAL OR CONV i( port ) BETWEEN 1 AND 65535 ).
+        CALL METHOD cl_gui_frontend_services=>execute
+          EXPORTING document = iv_url operation = 'OPEN'
+          EXCEPTIONS OTHERS = 1.
+        IF sy-subrc <> 0.
+          MESSAGE '无法打开网页，请检查 SAP GUI 前端设置和默认浏览器。' TYPE 'S' DISPLAY LIKE 'E'.
+        ENDIF.
+        RETURN.
+      ENDIF.
+    ENDIF.
+    MESSAGE '无法打开该链接，仅支持有效的 HTTP 或 HTTPS 网页地址。' TYPE 'S' DISPLAY LIKE 'E'.
   ENDMETHOD.
 
   METHOD download_file.

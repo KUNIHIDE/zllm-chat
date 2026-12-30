@@ -256,6 +256,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
                         iv_registered_tools = iv_registered_tools )
       && '</div>'
       && '<iframe id="chatEventFrame" name="chatEventFrame" title="" class="chatBridge" tabindex="-1" aria-hidden="true"></iframe>'
+      && '<iframe id="chatLinkFrame" name="chatLinkFrame" title="" class="chatBridge" tabindex="-1" aria-hidden="true"></iframe>'
       && '<iframe id="chatFontFrame" name="chatFontFrame" title="" class="chatBridge" tabindex="-1" aria-hidden="true"></iframe>'
       && '<iframe id="chatModeFrame" name="chatModeFrame" title="" class="chatBridge" tabindex="-1" aria-hidden="true"></iframe>'
       && '<iframe id="chatUpdateFrame" name="chatUpdateFrame" title="" class="chatBridge" tabindex="-1" aria-hidden="true"></iframe>'
@@ -424,7 +425,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
   METHOD reuse_content.
     DATA(heading) = COND string( WHEN history-reuse_dialog = abap_true THEN '从对话生成技能' ELSE '需求管理' ).
     rv_html = |<div class="skillBox" role="region" aria-labelledby="skillHeading"><h2 id="skillHeading">{ heading }</h2>|
-      && '<button type="button" onclick="return requestReuseAction(&quot;REUSE_CLOSE&quot;)">返回聊天</button>'.
+      && '<button type="button" class="smallButton chatReturn" onclick="return requestReuseAction(&quot;REUSE_CLOSE&quot;)">返回聊天</button>'.
     IF history-reuse_detail-request_id IS NOT INITIAL.
       rv_html = rv_html && reuse_detail( history ) && '</div>'.
       RETURN.
@@ -535,7 +536,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
   METHOD skill_content.
     DATA(lv_title) = COND string( WHEN is_panel-mode = 'ADMIN' THEN '技能管理' ELSE '本会话技能' ).
     rv_html = |<div class="skillBox" role="region" aria-labelledby="skillHeading"><h2 id="skillHeading">{ lv_title }</h2>|
-      && '<button type="button" class="smallButton" onclick="return requestSkillAction(&quot;SKILL_CLOSE&quot;)">返回对话</button>'.
+      && '<button type="button" class="smallButton chatReturn" onclick="return requestSkillAction(&quot;SKILL_CLOSE&quot;)">返回对话</button>'.
     IF is_panel-list_error IS NOT INITIAL.
       rv_html = rv_html && |<div class="skillNotice" role="alert">{ escape_text( is_panel-list_error ) }</div>|.
     ENDIF.
@@ -982,7 +983,8 @@ CLASS lcl_chat_view IMPLEMENTATION.
     DATA rows TYPE i.
     IF is_run-progress-image_started = abap_true. APPEND '已发起附件读取' TO steps. ENDIF.
     IF is_run-progress-model_started = abap_true. APPEND '已请求模型回复' TO steps. ENDIF.
-    IF is_run-deep = abap_true.
+    " 存档只含按轮次和名称去重的进度，不能还原实时消息中的工具参数和提案顺序。
+    IF is_run-deep = abap_true OR iv_live = abap_false.
       DATA round TYPE i.
       DATA names TYPE string_table.
       LOOP AT is_run-progress-tools INTO DATA(tool).
@@ -1011,6 +1013,9 @@ CLASS lcl_chat_view IMPLEMENTATION.
       rv_html = rv_html && |<button type="button" class="executionToggle" data-detail-key="execution-{ is_run-question }"|
         && | aria-expanded="false" onclick="return toggleToolDetails(this)">{ title }</button>|
         && '<div class="executionDetails" style="display:none" aria-hidden="true">'.
+      IF rows > 0.
+        rv_html = rv_html && '<div class="executionStatus">工具进度摘要，同轮同名工具已合并，不含参数和执行结果。</div>'.
+      ENDIF.
       IF steps IS INITIAL. APPEND '后台请求已结束' TO steps. ENDIF.
     ENDIF.
     IF steps IS NOT INITIAL.
@@ -1133,7 +1138,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '<input type="hidden" id="skill_etag" name="skill_etag" value="">'
       && '<div id="quickOptions" class="quickOptions" style="display:none">'
       && '<div class="quickHeading"><strong id="quickTitle"></strong>'
-      && '<button type="button" class="quickCancel" onclick="chooseQuick(&quot;&quot;)">返回普通聊天</button></div>'
+      && '<button type="button" class="smallButton chatReturn quickCancel" onclick="chooseQuick(&quot;&quot;)">返回普通聊天</button></div>'
       && '<label for="programName" id="programLabel">程序名</label> '
       && '<input type="text" id="programName" class="programName" maxlength="40" oninput="draftEdited();" placeholder="例如 ZLLM_CHAT" value="'
       && escape_text( iv_text = is_history-draft_program iv_line_break = '&#10;' ) && '">'
@@ -1193,9 +1198,10 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '<div class="contextTitle">Context</div>'
       && '<div class="card">'
       && '<div class="cardTitle">Session</div>'
-      && '<div class="cardValue">Session '
-      && iv_session_no
-      && '</div>'
+      && '<div class="cardValue sessionLine">'
+      && '<span class="runTime" id="chatElapsed" role="timer" aria-live="off"'
+      && ' title="本次页面计时，包含排队和等待刷新时间"></span>'
+      && 'Session ' && iv_session_no && '</div>'
       && '</div>'
       && '<div class="card">'
       && '<div class="cardTitle">Model</div>'
@@ -1206,7 +1212,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '<div class="card">'
       && '<div class="cardTitle">Provider</div>'
       && '<div class="cardValue">'
-      && 'AstrBot'
+      && 'AstrBot<br>192.168.30.64'
       && '</div>'
       && '</div>'
       && '<div class="card">'
@@ -1380,6 +1386,10 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '.pendingPrompt{white-space:pre-wrap;}'
       && '.bubbleAi{background:#fff;border:1px solid #dce2e9;}'
       && '.markdownReply{overflow:hidden;}'
+      && '.replyLink{background:transparent;border:0;padding:0;margin:0;font:inherit;color:#175bbb;cursor:pointer;'
+      && 'max-width:100%;white-space:normal;word-break:break-all;text-align:left;vertical-align:baseline;}'
+      && '.replyLink:after{content:"\2197";margin-left:2px;font-size:.88em;}'
+      && '.replyLink:hover,.replyLink:focus{color:#0a398b;text-decoration:underline;}'
       && '.markdownReply .replyRaw{margin:0;white-space:pre-wrap;overflow:auto;}'
       && '.markdownReply h1,.markdownReply h2,.markdownReply h3,.markdownReply h4,.markdownReply h5,.markdownReply h6'
       && '{margin:.65em 0 .25em;color:#24354b;line-height:1.35;}'
@@ -1426,6 +1436,8 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && 'border:0;font:inherit;cursor:pointer;text-decoration:none;}'
       && '.imageAttachment{margin:4px 0 0;color:#344154;font-size:12px;word-wrap:break-word;}'
       && '.imageAttachment button{margin-left:8px;background:transparent;border:0;color:#2457b8;cursor:pointer;}'
+      && '.sessionLine{overflow:hidden;zoom:1;}'
+      && '.runTime{float:right;margin-left:.5em;white-space:nowrap;color:#284d7e;font-variant-numeric:tabular-nums;}'
       && '.status{margin-left:12px;color:#6d788a;font-size:11px;}'
       && '.executionRecord{margin:4px 0 12px 18%;padding:6px 10px;border-left:2px solid #cbd5e1;color:#465773;'
       && 'background:#f4f7fb;font-size:12px;overflow-wrap:break-word;}'
@@ -1434,7 +1446,10 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '.executionToggle:focus{outline:1px solid #2563eb;}.executionDetails{margin-top:3px;}'
       && '.quickButton{width:100%;text-align:left;border:0;background:transparent;font:inherit;cursor:pointer;}'
       && '.quickOptions{margin-bottom:6px;}.quickHeading{margin-bottom:5px;color:#203b63;}'
-      && '.quickCancel{margin-left:12px;border:0;background:transparent;color:#2457b8;cursor:pointer;}'
+      && '.chatReturn{background:#1d4ed8;color:#fff;font-weight:bold;white-space:nowrap;}'
+      && '.chatReturn:hover,.chatReturn:focus{background:#1e40af;}'
+      && '.chatReturn:focus{outline:2px solid #17356b;outline-offset:2px;}'
+      && '.quickCancel{margin-left:12px;padding:5px 12px;}'
       && '.programName{width:56%;max-width:32em;box-sizing:border-box;padding:4px 6px;border:1px solid #9eafc4;}'
       && '.promptLabel{font-size:12px;color:#394c63;margin:3px 0;}.quickError{margin-left:10px;color:#a32b32;}'
       && '.rightInner{padding:17px 14px;}'
@@ -1456,10 +1471,51 @@ CLASS lcl_chat_view IMPLEMENTATION.
       '  function putText(parent,text){'
       && '    if(text){parent.appendChild(document.createTextNode(text));}'
       && '  }'
+      " 只识别回答正文中的网页。代码和转义字符仍直接写入文本节点。
+      && '  function webLink(parent,label,url){'
+      && '    if(/^www\./i.test(url)){url="https://"+url;}'
+      && '    var match=/^https?:\/\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?::(\d{1,5}))?(?:[/?#][^\s\x00-\x1f\x7f<>"\\]*)?$/i.exec(url);'
+      && '    if(url.length>4096||!match||(match[1]&&(+match[1]<1||+match[1]>65535))){return false;}'
+      && '    var link=document.createElement("button");'
+      " 旧版 HTML Viewer 的 button.type 为只读。与复制按钮一样，链接位于发送表单外。
+      && '    link.className="replyLink";link.setAttribute("role","link");link.title=url;'
+      && '    var caption=label||url;'
+      && '    if(caption.length>56&&(caption===url||"https://"+caption===url)){'
+      && '      var path=url.replace(/^https?:\/\//i,"").split(/[?#]/)[0].split("/");'
+      && '      caption=path[0]+(path[1]&&path[1].length<=24?"/"+path[1]:"")+"/…";'
+      && '    }'
+      && '    putText(link,caption);'
+      && '    link.onclick=function(){'
+      && '      if(!postLive("OPEN_URL",{url_b64:utf8ToBase64Url(url)})){'
+      && '        labelText(field("chatRunStatus"),"无法打开链接，请重试。");'
+      && '      }'
+      && '      return false;'
+      && '    };'
+      && '    parent.appendChild(link);return true;'
+      && '  }'
+      && '  function linkText(parent,text){'
+      && '    var links=/\[([^\[\]\r\n]*)\]\(\s*<?((?:https?:\/\/|www\.)(?:[^\s<>"()]|\([^\s<>"()]*\))+)>?(?:\s+"[^"]*")?\s*\)|(?:https?:\/\/|www\.)[^\s<>"\x60，。！？；、：（）【】《》“”‘’]+/ig;'
+      && '    var from=0,m,url;'
+      && '    while((m=links.exec(text))!==null){'
+      && '      url=m[2];'
+      && '      if(!url){'
+      && '        if(m.index&&/[a-z0-9_@/:.]/i.test(text.charAt(m.index-1))){continue;}'
+      && '        url=m[0].replace(/[.,;:!?''\]}]+$/g,"");'
+      && '        var extra=(url.match(/\)/g)||[]).length-(url.match(/\(/g)||[]).length;'
+      && '        while(extra>0&&url.slice(-1)===")"){extra--;url=url.slice(0,-1);}'
+      && '      }'
+      && '      putText(parent,text.slice(from,m.index));'
+      && '      from=m.index+(m[2]?m[0]:url).length;'
+      " 单个链接不可用时保留原文，继续渲染同一条回答。
+      && '      try{if(webLink(parent,m[2]?m[1]:url,url)){continue;}}catch(noLink){}'
+      && '      putText(parent,text.slice(m.index,from));'
+      && '    }'
+      && '    putText(parent,text.slice(from));'
+      && '  }'
       && '  function inline(parent,text){'
       && '    var tokens=/\\([\\*\x60])|\x60+|\*\*/g, from=0, host=parent, strong=null, m;'
       && '    while((m=tokens.exec(text))!==null){'
-      && '      putText(host,text.slice(from,m.index));'
+      && '      linkText(host,text.slice(from,m.index));'
       && '      from=tokens.lastIndex;'
       && '      if(m[1]){putText(host,m[1]);continue;}'
       && '      if(m[0]!=="**"){'
@@ -1480,7 +1536,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '        putText(host,m[0]);'
       && '      }'
       && '    }'
-      && '    putText(host,text.slice(from));'
+      && '    linkText(host,text.slice(from));'
       " 单独出现的粗体标记和其后的内容按原文保留。
       && '    if(strong){'
       && '      putText(parent,"**");'
@@ -1877,6 +1933,27 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && 'var livePollTimer=null,pendingRunPatch=null,pendingDraft=null,draftVersion=0;'
       && 'var pendingQuestion="";'
       && 'var composerQuietUntil=0,composerInIme=false;'
+      " 不用轮询次数估算时间，输入法、失焦或忙碌时也能计时。重新接入只计本页等待。
+      && 'var runStarted=null,runTimer=null,runSeconds=null,viewerFocusSeen=false;'
+      && 'function showElapsed(){'
+      && '  if(runStarted!==null){runSeconds=Math.max(0,Math.floor((new Date().getTime()-runStarted)/1000));}'
+      && '  var node=field("chatElapsed");if(!node||runSeconds===null){return;}'
+      && '  var seconds=runSeconds,minutes=Math.floor(seconds/60);'
+      && '  labelText(node,(minutes<10?"0":"")+minutes+":"+(seconds%60<10?"0":"")+(seconds%60));'
+      && '}'
+      && 'function startElapsed(){'
+      && '  if(runTimer!==null){window.clearInterval(runTimer);}'
+      && '  runStarted=new Date().getTime();showElapsed();'
+      && '  runTimer=window.setInterval(showElapsed,1000);'
+      && '}'
+      && 'function stopElapsed(){'
+      && '  if(runTimer!==null){window.clearInterval(runTimer);runTimer=null;showElapsed();runStarted=null;}'
+      && '}'
+      " 聊天页失焦时避免 SAPEVENT 往返重置 SAP 命令框。无焦点接口或从未取得焦点的接回页仍能轮询。
+      && 'function viewerActive(){'
+      && '  try{if(!document.hasFocus){return true;}if(document.hasFocus()){viewerFocusSeen=true;return true;}}'
+      && '  catch(e){return true;}return !viewerFocusSeen;'
+      && '}'
       && 'function composerActivity(e){'
       && '  e=e||window.event;'
       && '  if(e&&e.type==="compositionstart"){composerInIme=true;}'
@@ -1904,18 +1981,18 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '  livePollTimer=null;'
       && '  var delay=composerDelay();if(delay>0){scheduleLivePoll(delay);return;}'
       && '  if(pendingRunPatch){var packet=pendingRunPatch;pendingRunPatch=null;applyRunPatch(packet);}'
-      && '  else if(liveBusy){postLive("RUN_POLL");}'
+      && '  else if(liveBusy&&viewerActive()){postLive("RUN_POLL");}'
       && '  scheduleLivePoll(950);'
       && '}'
       && 'function postLive(action,data){'
       && '  if(!liveViewToken){return false;}'
       && '  var form=document.createElement("form");form.method="post";form.action="SAPEVENT:"+action;'
-      && '  form.target=action==="FONT_SCALE"?"chatFontFrame":action==="CHAT_MODE"?"chatModeFrame":"chatEventFrame";form.className="chatBridge";'
+      && '  form.target=action==="OPEN_URL"?"chatLinkFrame":action==="FONT_SCALE"?"chatFontFrame":action==="CHAT_MODE"?"chatModeFrame":"chatEventFrame";form.className="chatBridge";'
       && '  data=data||{};data.view_token=liveViewToken;data.send_ticket=liveTicket;'
       && '  for(var name in data){if(Object.prototype.hasOwnProperty.call(data,name)){'
       && '    var input=document.createElement("input");input.type="hidden";input.name=name;input.value=data[name];form.appendChild(input);'
       && '  }}document.body.appendChild(form);'
-      && '  if(action!=="FONT_SCALE"&&action!=="CHAT_MODE"){watchHostFontScale();}'
+      && '  if(action!=="FONT_SCALE"&&action!=="CHAT_MODE"&&action!=="OPEN_URL"){watchHostFontScale();}'
       && '  var posted=false;try{form.submit();posted=true;}catch(e){}'
       && '  window.setTimeout(function(){if(form.parentNode){form.parentNode.removeChild(form);}},0);return posted;'
       && '}'
@@ -1979,10 +2056,12 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '}'
       && 'function beginChat(action,data){'
       && '  if(liveBusy||!liveTicket){return false;}var prompt=field("prompt");'
+      && '  viewerActive();'
       && '  if(action==="SEND"){'
       && '    pendingDraft={ticket:liveTicket,prompt:prompt.value,program:field("programName").value,mode:field("quick_mode").value,version:draftVersion};'
       && '  }'
       && '  if(!postLive(action,data)){pendingDraft=null;labelText(field("chatRunStatus"),"无法发起请求，请重试。");return false;}'
+      && '  if(action!=="RUN_FINISH"||!liveRetry){startElapsed();}'
       && '  liveBusy=true;labelText(field("chatRunStatus"),action==="SEND"?"正在提交问题……":"正在处理……");'
       && '  if(action==="SEND"){'
       && '    var parts=[],title=field("quickTitle");'
@@ -2030,7 +2109,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '  if(typeof renderReplyMarkdown==="function"){renderReplyMarkdown(h);}'
       && '  detail=h.getElementsByTagName("button");for(var j=0;j<detail.length;j++){'
       && '    var current=detail[j].getAttribute("data-detail-key");if(current&&open["$"+current]){toggleToolDetails(detail[j]);}'
-      && '    if(focusKey&&focusKey===current){detail[j].focus();}'
+      && '    if(focusKey&&focusKey===current&&viewerActive()){detail[j].focus();}'
       && '  }fitChat();h.scrollTop=bottom?h.scrollHeight:scroll;'
       && '}'
       && 'function receiveZaiPatch(data,source){'
@@ -2041,6 +2120,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '  if(kind==="FONT"){if(!liveBusy){labelText(field("chatRunStatus"),decodeLive(packet[8]));}return;}'
       && '  if(!(revision>liveRevision)||(kind!=="STATUS"&&kind!=="RESULT")){return;}'
       && '  if(pendingRunPatch&&revision<=Number(pendingRunPatch[2])){return;}'
+      && '  if(packet[4]==="0"){stopElapsed();}'
       && '  if(kind==="STATUS"&&liveBusy&&packet[4]==="1"){updateRunProgress(decodeLive(packet[17]));}'
       && '  var delay=composerDelay();'
       && '  if(delay>0){pendingRunPatch=packet;scheduleLivePoll(delay);return;}'
@@ -2053,7 +2133,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '    if(kind==="RESULT"){'
       && '      replaceHistory(packet[10],decodeLive(packet[11]),decodeLive(packet[12]),packet[6]==="1"&&packet[7]===liveTicket);'
       && '      replacePanel("chatNav",decodeLive(packet[13]));'
-      && '      replacePanel("chatContext",decodeLive(packet[14]));'
+      && '      replacePanel("chatContext",decodeLive(packet[14]));showElapsed();'
       && '      field("chatAttachment").innerHTML=decodeLive(packet[15]);'
       && '      labelText(field("chatSkillButton"),"本会话技能 ("+Number(packet[16])+")");'
       && '    }'
@@ -2071,6 +2151,7 @@ CLASS lcl_chat_view IMPLEMENTATION.
       && '  liveViewToken=document.body.getAttribute("data-view-token")||"";liveTicket=document.body.getAttribute("data-send-ticket")||"";'
       && '  liveBusy=document.body.getAttribute("data-busy")==="X";livePaused=document.body.getAttribute("data-paused")==="X";'
       && '  liveRetry=document.body.getAttribute("data-retry")==="X";'
+      && '  if(liveBusy){viewerActive();startElapsed();}'
       && '  watchComposer(field("prompt"));watchComposer(field("programName"));'
       && '  var incoming=function(e){e=e||window.event;receiveZaiPatch(e.data,e.source);};'
       && '  if(window.addEventListener){window.addEventListener("message",incoming,false);'
